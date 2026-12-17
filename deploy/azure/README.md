@@ -4,7 +4,38 @@ Three Tenon seeds in separate zones run the coordinators, storage, API,
 global Mortise and Azure executors. You can add storage nodes, Mortise
 workers and Blip hosts independently. Tenant controllers run in Blip VMs.
 
-## Bootstrap
+## Deploy from the repo root
+
+On Linux amd64, sign in with the Azure CLI and install `uv`, Python 3.11+,
+Rust, a C toolchain, OpenSSL 3, kubectl, curl, xz, Docker, cpio and zstd.
+Copy [`.deploy.env.example`](../../.deploy.env.example) to `.deploy.env` once.
+Set the tenant and subscription UUIDs, region, dedicated resource group, unique
+vault name and allowed IPv4 CIDR. Review the VM counts and sizes before running:
+
+```sh
+make deploy
+```
+
+The root `.deploy.env` is ignored by Git. Use literal `KEY=value` lines without
+quotes or shell expansion. Blank lines and whole-line `#` comments are allowed.
+Keys correspond to `up` flags in uppercase with underscores; use `true` or
+`false` for `CREATE_GROUP` and `DEFER_GRANTS`, and comma-separated CIDRs or IDs
+for `ALLOWED_CIDR` and `ADMIN`. The build supplies the kernel, initramfs,
+hypervisor and `--skip-build` automatically. Keep credentials out of this file.
+
+`make deploy` prepares the local Python environment and runs `tenon-azure deploy`.
+On a fresh target it builds the release and guest assets, then bootstraps the
+cluster. On interruption, rerun with the same file and artifacts. When the
+tagged vault already contains the cluster connection, it refreshes the admin
+kubeconfig and reports live state. Changing the file does not resize an existing
+pool or roll out a new binary. See [manage pools](#manage-pools) and
+[roll out a release](#roll-out-a-release) for those operations.
+
+The final check waits for the pools and control plane to be Ready, then shows
+the requested, ready and updated VM counts. Use `make deploy WAIT=45m` to change
+the default 30-minute wait or `make deploy WAIT=` for an immediate report.
+
+## Manual bootstrap
 
 Use a dedicated resource group in a region with three zones. Pick a unique
 Key Vault name. Without hyphens it must also be a free storage account name.
@@ -49,6 +80,41 @@ before adding storage for a busy tenant.
 If interrupted, repeat `up` with the same inputs. Keep the pending file in
 `~/.local/state/tenon-azure` private: it contains bootstrap credentials and
 the workload signing key. `up` removes it on success.
+
+### Repeatable workstation setup
+
+For a Linux amd64 workstation with `uv`, Rust, a C toolchain, curl, Docker,
+cpio, zstd and the Azure CLI and kubectl prerequisites above, run from the repo root:
+
+```sh
+make -C deploy/azure venv build guest-assets
+blip/deploy/agent/build.sh joinery:base
+export PATH="$PWD/deploy/azure/.local/venv/bin:$PATH"
+make -C deploy/azure check test  # also requires Lua 5.4
+```
+
+`guest-assets` downloads the Ubuntu 24.04 virtual kernel and matching modules
+in a disposable container, builds the vsock initramfs and builds KVM Cloud
+Hypervisor from the checksum-pinned source release. Keep the ignored `.local/`
+cache, release binaries, initramfs and image intact for interrupted runs.
+
+For direct CLI use, `deploy` defaults to the repo-root `.deploy.env` and
+accepts `--config PATH` to select another file. The lower-level `up @FILE`
+form accepts literal CLI arguments, one per line, rather than `KEY=value` settings.
+
+`--expected-tenant` rejects a mismatched Azure CLI subscription before provisioning.
+`--create-group` requires both IDs and creates a tagged group. On retry, the
+group must have the matching location and `tenon-deploy` tag. Omit this flag
+for a dedicated group you provisioned separately. `down` leaves the group intact by default.
+
+```sh
+KUBECONFIG=$(deploy/azure/tenon-azure deploy)
+make -C deploy/azure status KUBECONFIG="$KUBECONFIG" WAIT=30m
+```
+
+Omit `WAIT` for an immediate report. Check that each pool's ready and updated counts reach the desired count.
+The status target reads the control plane, pools, slots and operations without
+starting the disruptive smoke workload.
 
 ### Storage
 
@@ -163,7 +229,10 @@ $tool down -g "$rg" --vault "$vault" --yes
 ```
 
 This deletes tagged resources, including disks, the vault and the identity,
-even if pre-created. The resource group stays. For external RBAC, include
+even if pre-created. To also delete a group created with `--create-group`, add
+`--subscription "$SUBSCRIPTION" --delete-empty-group`. This last step checks
+the group's ID and deployment tag and refuses to delete a nonempty group.
+For external RBAC, include
 `--defer-grants` and remove the surviving group assignment separately.
 
 Run `make -C deploy/azure test` for offline tests or the [Azure smoke test](../../smoke)

@@ -352,6 +352,18 @@ def install_api(config, boot, admins):
         rollout_api(config, apply)
 
 
+def ensure_group(config, name):
+    if az('group', 'exists', '--name', name):
+        group = az('group', 'show', '--name', name)
+    else:
+        log(f'Creating resource group {name} in {config["location"]}')
+        group = az('group', 'create', '--name', name, '--location', config['location'],
+                   '--tags', 'tenon-deploy=' + config['vault'])
+    if (group['id'].lower() != config['rg_id'].lower() or group['location'] != config['location']
+            or (group.get('tags') or {}).get('tenon-deploy') != config['vault']):
+        raise ValueError('resource group does not match the requested deployment')
+
+
 def up(args, account):
     assets = fleet.assets(args)
     caller = admin.caller_oid()
@@ -359,6 +371,8 @@ def up(args, account):
                   vault_id=args.rg_id + '/providers/Microsoft.KeyVault/vaults/' + args.vault,
                   image='Canonical:ubuntu-24_04-lts:server:latest', groups=args.groups, cells=args.cells,
                   cores=1, size=args.node_size, cidrs=args.allowed_cidr, **args.fleet)
+    if args.create_group:
+        ensure_group(config, args.resource_group)
     if vault(config, caller, account):
         raise ValueError('this cluster is already bootstrapped; run kubeconfig or edit AzureVMPool objects')
     seed = args.rg_id + '/providers/Microsoft.Compute/virtualMachines/tenon-0'
@@ -415,6 +429,17 @@ def refresh(args):
     identity(config, refresh=True)
 
 
+def delete_empty_group(args):
+    group = az('group', 'show', '--name', args.resource_group)
+    if (group['id'].lower() != args.rg_id.lower()
+            or (group.get('tags') or {}).get('tenon-deploy') != args.vault):
+        raise ValueError('refusing to delete an unowned resource group')
+    if az('resource', 'list', '-g', args.resource_group) != []:
+        raise ValueError('refusing to delete a nonempty resource group')
+    log('Deleting empty resource group ' + args.resource_group)
+    az('group', 'delete', '--name', args.resource_group, '--yes')
+
+
 def down(args):
     config = dict(rg_id=args.rg_id, defer_grants=args.defer_grants)
 
@@ -450,10 +475,70 @@ def down(args):
         args.pending.unlink()
 
 
+def deployment_args(path):
+    # Read literal settings, never source the file as shell or Make code.
+    if not path.is_file():
+        raise ValueError(f'missing {path}; copy .deploy.env.example to .deploy.env and set the target')
+    settings = {}
+    for n, line in enumerate(path.read_text().splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        key, sep, value = (part.strip() for part in line.partition('='))
+        if not sep or not re.fullmatch('[A-Z][A-Z0-9_]*', key) or not value or key in settings:
+            raise ValueError(f'{path}:{n}: expected a unique KEY=value')
+        settings[key] = value
+    for key in ('EXPECTED_TENANT', 'SUBSCRIPTION'):
+        if not settings.get(key):
+            raise ValueError(f'{path}: {key} is required')
+        settings[key] = str(uuid.UUID(settings[key]))
+    flags = []
+    for key, value in settings.items():
+        option = '--' + key.lower().replace('_', '-')
+        if key in ('CREATE_GROUP', 'DEFER_GRANTS'):
+            if value not in ('true', 'false'):
+                raise ValueError(f'{path}: {key} must be true or false')
+            if value == 'true':
+                flags.append(option)
+        elif key in ('ALLOWED_CIDR', 'ADMIN'):
+            flags.extend(f'{option}={item.strip()}' for item in value.split(','))
+        else:
+            flags.append(f'{option}={value}')
+    if int(settings.get('BLIP_REPLICAS', 0)):
+        flags.extend([f'--guest-kernel={HERE}/.local/kernel/vmlinuz',
+                      f'--guest-initramfs={REPO}/blip/shim/target/guest.cpio',
+                      f'--cloud-hypervisor={HERE}/.local/cloud-hypervisor'])
+    return flags
+
+
+def deploy(args, account):
+    vault_id = args.rg_id + '/providers/Microsoft.KeyVault/vaults/' + args.vault
+    obj = cloud.get_resource(vault_id, KEYVAULT, {'tenon-deploy': args.vault}, optional=True)
+    if obj:
+        if obj['location'] != args.location:
+            raise ValueError('existing vault is in a different region')
+        if vault_request({'vault': args.vault}, 'secrets/tenon-cluster'):
+            log(f'{args.vault} already bootstrapped; refreshing admin access and checking live state')
+            print(admin.kubeconfig(args.vault))
+            return
+
+    # A pending bootstrap pins the exact binary and guest digests. Never rebuild over them.
+    if not args.pending.exists():
+        targets = ['build', 'guest-assets'] if args.blip_replicas else ['build']
+        subprocess.run(['make', '-C', HERE, *targets], check=True, stdout=sys.stderr)
+        if args.base_image:
+            subprocess.run([REPO / 'blip/deploy/agent/build.sh', args.base_image], check=True, stdout=sys.stderr)
+    up(args, account)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    create = commands.add_parser('up', help='bootstrap a new control plane in an existing resource group')
+    automatic = commands.add_parser('deploy', help='prepare and bootstrap or reconnect using the repo-root .deploy.env')
+    automatic.add_argument('--config', type=Path, default=REPO / '.deploy.env')
+    create = commands.add_parser('up', fromfile_prefix_chars='@', allow_abbrev=False, help='bootstrap a new control plane',
+                                 description='Read additional arguments from @FILE, one argument per line.')
+    create.add_argument('--expected-tenant', type=uuid.UUID, help='require this Azure tenant ID before bootstrap')
+    create.add_argument('--create-group', action='store_true', help='create a dedicated deployment-tagged group or resume it')
     create.add_argument('--location', required=True, help='Azure region with three availability zones')
     create.add_argument('--allowed-cidr', type=lambda x: str(ipaddress.IPv4Network(x)), action='append',
                         required=True, help='source for the public API; repeat for other networks')
@@ -486,6 +571,7 @@ def main():
             command.add_argument('--user', type=uuid.UUID, required=True, help='user object ID in this directory')
     destroy = commands.add_parser('down', help='delete the tagged deployment, including all disks')
     destroy.add_argument('--yes', action='store_true', required=True)
+    destroy.add_argument('--delete-empty-group', action='store_true', help='also delete the matching tagged group once empty')
     destroy.add_argument('--defer-grants', action='store_true', help='remove Azure roles externally')
     for command in (create, destroy, kube, add, grant, revoke, upload, renew):
         command.add_argument('--vault', required=True, help='Key Vault name identifying this deployment')
@@ -493,9 +579,16 @@ def main():
     for command in (create, destroy, upload, renew):
         command.add_argument('--resource-group', '-g', required=True)
     args = parser.parse_args()
+    configured = args.command == 'deploy'
+    if configured:
+        args = parser.parse_args(['up', '--skip-build', *deployment_args(args.config)])
+    if args.command == 'down' and args.delete_empty_group and not args.subscription:
+        parser.error('--delete-empty-group requires --subscription')
     if not re.fullmatch(r'[a-z][a-z0-9-]{1,22}[a-z0-9]', args.vault) or '--' in args.vault:
         parser.error('expected a lowercase Key Vault name')
     if args.command == 'up':
+        if args.create_group and not (args.subscription and args.expected_tenant):
+            parser.error('--create-group requires --subscription and --expected-tenant')
         args.fleet = fleet.configure(args)
         if args.cells is None:
             args.cells = 3 if args.blip_replicas else 1
@@ -507,12 +600,16 @@ def main():
     if args.subscription:
         account += ['--subscription', args.subscription]
     account = json.loads(subprocess.check_output(account))
+    if args.command == 'up' and args.expected_tenant and account.get('tenantId', '').lower() != str(args.expected_tenant):
+        raise ValueError('subscription is not in the expected Azure tenant')
     cloud.CLI = account['id']
     if args.command in ('up', 'down', 'publish', 'refresh'):
         os.umask(0o077)
         args.rg_id = f'/subscriptions/{cloud.CLI}/resourceGroups/{args.resource_group}'
         args.pending = Path.home() / '.local/state/tenon-azure' / (args.vault + '.pending')
-        if args.command == 'up':
+        if configured:
+            deploy(args, account)
+        elif args.command == 'up':
             up(args, account)
         elif args.command == 'publish':
             publish(args)
@@ -520,6 +617,8 @@ def main():
             refresh(args)
         else:
             down(args)
+            if args.delete_empty_group:
+                delete_empty_group(args)
     elif args.command == 'kubeconfig':
         print(admin.kubeconfig(args.vault))
     elif args.action == 'add':

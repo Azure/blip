@@ -26,6 +26,48 @@ loader.exec_module(cli)
 
 
 class FleetTest(unittest.TestCase):
+    def test_deploy_uses_config_and_reconnects_without_building_or_writing(self):
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tenant = 'fbfacfea-8ea1-466d-b438-0a8bc30fdac4'
+        sub = '82585e4c-afaf-47a5-a0b1-ea305c626209'
+        path = temp / '.deploy.env'
+        example = (cli.REPO / '.deploy.env.example').read_text()
+        path.write_text(example.replace('replace-with-tenant-uuid', tenant).replace('replace-with-subscription-uuid', sub))
+        self.enterContext(patch.object(cli, 'REPO', temp))
+        self.enterContext(patch.object(sys, 'argv', ['tenon-azure', 'deploy']))
+        self.enterContext(patch.object(cloud, 'CLI', None))
+        self.enterContext(patch.object(cli.os, 'umask'))
+        account = self.enterContext(patch.object(cli.subprocess, 'check_output', return_value=json.dumps({'id': sub, 'tenantId': tenant})))
+        vault = self.enterContext(patch.object(cloud, 'get_resource', return_value={'location': 'canadacentral'}))
+        self.enterContext(patch.object(cli, 'vault_request', return_value={'value': 'configured'}))
+        kube = self.enterContext(patch.object(admin, 'kubeconfig', return_value='admin.conf'))
+        build = self.enterContext(patch.object(cli.subprocess, 'run'))
+        up = self.enterContext(patch.object(cli, 'up'))
+        cli.main()
+        self.assertEqual(account.call_args.args[0][-2:], ['--subscription', sub])
+        self.assertEqual(vault.call_args.args[0], f'/subscriptions/{sub}/resourceGroups/rg-blip-stable-canadacentral/providers/Microsoft.KeyVault/vaults/replace-with-unique-name')
+        kube.assert_called_once_with('replace-with-unique-name')
+        build.assert_not_called()
+        up.assert_not_called()
+        vault.return_value = {'location': 'westus'}
+        with self.assertRaisesRegex(ValueError, 'different region'):
+            cli.main()
+        up.assert_not_called()
+
+    def test_deploy_builds_once_and_preserves_pending_artifacts(self):
+        args = self.parse('--blip-replicas', '3', '--guest-kernel', 'kernel', '--base-image', 'joinery:base')
+        args.pending = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'pending'
+        with patch.object(cloud, 'get_resource', return_value=None), patch.object(cli.subprocess, 'run') as build, \
+                patch.object(cli, 'up') as up:
+            cli.deploy(args, {})
+            self.assertEqual(build.call_args_list[0].args[0][-2:], ['build', 'guest-assets'])
+            self.assertEqual(build.call_args_list[1].args[0][-1], 'joinery:base')
+            args.pending.touch()
+            build.reset_mock()
+            cli.deploy(args, {})
+            build.assert_not_called()
+            self.assertEqual(up.call_count, 2)
+
     def parse(self, *args):
         argv = ['tenon-azure', 'up', '--location', 'eastus', '--vault', 'demo', '-g', 'rg',
                 '--allowed-cidr', '192.0.2.23/32', *args]
@@ -33,6 +75,46 @@ class FleetTest(unittest.TestCase):
                 patch.object(cloud, 'CLI', None), patch.object(cli.subprocess, 'check_output', return_value='{"id":"s"}'):
             cli.main()
             return up.call_args.args[0]
+
+    def test_target_file_rejects_wrong_tenant_before_bootstrap(self):
+        tenant = 'fbfacfea-8ea1-466d-b438-0a8bc30fdac4'
+        args = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'target.args'
+        args.write_text(f'--create-group\n--subscription=sub\n--expected-tenant={tenant}\n')
+        with patch.object(sys, 'argv', ['tenon-azure', 'up', '@' + str(args), '-g', 'rg', '--vault', 'demo',
+                                       '--location', 'eastus', '--allowed-cidr', '192.0.2.23/32']), \
+                patch.object(cli.subprocess, 'check_output', return_value=b'{"id":"sub","tenantId":"other"}'), \
+                patch.object(cli, 'up') as up:
+            with self.assertRaisesRegex(ValueError, 'expected Azure tenant'):
+                cli.main()
+            up.assert_not_called()
+
+    def test_create_group_only_resumes_owned_group(self):
+        config = dict(rg_id='/subscriptions/sub/resourceGroups/rg', location='eastus', vault='demo')
+        group = dict(id=config['rg_id'], location='eastus', tags={'tenon-deploy': 'demo'})
+        with patch.object(cli, 'az', side_effect=[False, group]) as az:
+            cli.ensure_group(config, 'rg')
+            az.assert_called_with('group', 'create', '--name', 'rg', '--location', 'eastus', '--tags', 'tenon-deploy=demo')
+        for change in [{}, {'tags': None}, {'location': 'westus'}, {'id': '/other'}]:
+            with patch.object(cli, 'az', side_effect=[True, group | change]) as az:
+                if change:
+                    with self.assertRaisesRegex(ValueError, 'resource group'):
+                        cli.ensure_group(config, 'rg')
+                else:
+                    cli.ensure_group(config, 'rg')
+                az.assert_called_with('group', 'show', '--name', 'rg')
+
+    def test_group_deletion_checks_ownership_and_unfiltered_inventory(self):
+        args = Mock(resource_group='rg', rg_id='/subscriptions/sub/resourceGroups/rg', vault='demo')
+        group = dict(id=args.rg_id, tags={'tenon-deploy': 'demo'})
+        for info, items in [(group | {'tags': {}}, []), (group | {'id': '/other'}, []),
+                            (group, [{'name': 'unrelated'}]), (group, None)]:
+            with patch.object(cli, 'az', side_effect=[info, items]) as az:
+                with self.assertRaisesRegex(ValueError, 'refusing to delete'):
+                    cli.delete_empty_group(args)
+                self.assertFalse(any('delete' in call.args for call in az.call_args_list))
+        with patch.object(cli, 'az', side_effect=[group, [], None]) as az:
+            cli.delete_empty_group(args)
+            az.assert_called_with('group', 'delete', '--name', 'rg', '--yes')
 
     def test_minimal_and_full_rollout(self):
         for flags, cells, replicas, capacity in [([], 1, {'tenon': 3}, 0),

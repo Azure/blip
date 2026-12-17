@@ -16,7 +16,7 @@ set `DIRECTORY` to the customer's directory ID and `USER_OID` to the user's
 
 ```sh
 tool=deploy/azure/tenon-azure
-vault=tenon-prod-example
+vault=tenon-stable-example
 $tool tenant add acme --vault "$vault" --directory "$DIRECTORY" --client-id "$JOINERY_CLIENT_ID"
 $tool tenant grant acme --vault "$vault" --directory "$DIRECTORY" --user "$USER_OID" > acme.kubeconfig
 ```
