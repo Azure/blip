@@ -1,0 +1,855 @@
+# THIS FILE IS GENERATED. DO NOT MODIFY. Edit controllers/agent-control.yaml.in and controllers/agent-control.lua, then run make controllers.
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: blip-agent-control}
+spec:
+  fleet: true
+  serve: true
+  watches:
+  - {name: transcripts, apiVersion: compute.tenon.io/v1alpha1, resource: transcripts, scope: all}
+  - {name: streams, apiVersion: tenon.io/v1, resource: tenonstreams, passive: true}
+  - {name: sandboxes, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxes, metadataOnly: true}
+  - {name: sandboxplacements, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxplacements, passive: true}
+  - {name: sandboxdeployments, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxdeployments, passive: true}
+  - {name: sandboxfabrics, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxfabrics, passive: true}
+  script: |
+    do -- controllers/lib/inventory.lua
+    -- The deployment selects one immutable root. Only generation() follows a
+    -- subsequent activation; a load never substitutes another root or part.
+    do
+      local function nonempty(s)
+        return type(s) == "string" and s ~= ""
+      end
+
+      local function live(obj)
+        local deleted = obj and obj.metadata and obj.metadata.deletionTimestamp
+        return obj and (deleted == nil or deleted == "")
+      end
+
+      local function active()
+        local deployment = begin(""):get("sandboxdeployments", "default")
+        if live(deployment) and type(deployment.status) == "table" then
+          local ref = deployment.status.active
+          if type(ref) == "table" and nonempty(ref.uid) then return ref end
+        end
+      end
+
+      function generation()
+        local ref = active()
+        return ref and ref.uid or ""
+      end
+
+      local function chunk(ref)
+        local obj = begin(""):get("sandboxfabrics", ref.name)
+        local m = obj and obj.metadata
+        assert(m and m.name == ref.name and m.uid == ref.uid and live(obj),
+          "missing, stale or deleting SandboxFabric " .. ref.name)
+        assert(type(obj.spec) == "table", "invalid SandboxFabric spec: " .. ref.name)
+        return obj.spec
+      end
+
+      -- ipairs alone would silently drop rows after a hole or in a map.
+      local function row_count(rows)
+        assert(type(rows) == "table", "expected SandboxFabric array")
+        local n = 0
+        for _ in pairs(rows) do n = n + 1 end
+        for i = 1, n do
+          assert(type(rows[i]) == "table", "invalid SandboxFabric array")
+        end
+        return n
+      end
+
+      local function decimal(s, first, last, limit)
+        if first > last then return nil end
+        local n = 0
+        for i = first, last do
+          local digit = s:byte(i) - 48
+          if digit < 0 or digit > 9 then return nil end
+          n = n * 10 + digit
+          if n > limit then return nil end
+        end
+        return n
+      end
+
+      local function ipv4(s)
+        assert(type(s) == "string" and #s <= 15, "invalid IPv4 address")
+        local ip, start = 0, 1
+        for i = 1, 4 do
+          local stop = i == 4 and #s + 1 or plain_find(s, ".", start)
+          local octet = stop and decimal(s, start, stop - 1, 255)
+          assert(octet and (stop == start + 1 or s:byte(start) ~= 48), "invalid IPv4 address: " .. s)
+          ip = (ip << 8) | octet
+          start = stop + 1
+        end
+        return ip
+      end
+
+      local function private(ip)
+        local a, b = ip >> 24, (ip >> 16) & 255
+        return a == 10 or (a == 172 and b >= 16 and b <= 31) or (a == 192 and b == 168)
+      end
+
+      local function endpoint(s)
+        local colon = type(s) == "string" and plain_find(s, ":", 1)
+        local port = colon and decimal(s, colon + 1, #s, 65535)
+        assert(port and port > 0, "invalid WireGuard endpoint")
+        local ip = ipv4(s:sub(1, colon - 1))
+        local a = ip >> 24
+        assert(a > 0 and a < 224 and a ~= 127 and ip >> 16 ~= 0xa9fe, "invalid WireGuard endpoint: " .. s)
+        return ip, port
+      end
+
+      local function network(cidr)
+        local slash = type(cidr) == "string" and plain_find(cidr, "/", 1)
+        assert(slash, "invalid CIDR")
+        -- Like Rust's unsigned prefix parser, allow an explicit plus sign.
+        local start = slash + 1
+        if cidr:sub(start, start) == "+" then start = start + 1 end
+        local len = decimal(cidr, start, #cidr, 30)
+        assert(len and len > 0, "invalid fabric prefix: " .. cidr)
+        local ip = ipv4(cidr:sub(1, slash - 1))
+        local size = 1 << (32 - len)
+        local last = ip + size - 1
+        assert(ip % size == 0 and private(ip) and private(last), "expected a private network address: " .. cidr)
+        return ip, last
+      end
+
+      local function validate(f)
+        -- Sort just the numeric starts, reserving both ends of every guest
+        -- network and a single address for each host, endpoint and gateway.
+        local starts, ends = {}, {}
+        local overlap = "overlapping fabric networks or host addresses"
+        local function reserve(first, last)
+          assert(not ends[first], overlap)
+          starts[#starts + 1], ends[first] = first, last or first
+        end
+
+        for _, h in ipairs(f.ordered_hosts) do
+          local ip = ipv4(h.address)
+          local addr, port = endpoint(h.endpoint)
+          assert(nonempty(h.name) and nonempty(h.uid) and not f.by_name[h.name] and not f.hosts[h.uid]
+            and type(h.ring) == "string" and math.type(h.cell) == "integer" and h.cell >= 0 and h.cell <= 0xffffffff
+            and port == 51820 and private(ip), "invalid or duplicate fabric host: " .. tostring(h.name))
+          f.by_name[h.name], f.hosts[h.uid] = h, h
+          reserve(ip)
+          reserve(addr)
+        end
+
+        local pools, gateways, keys = {}, {}, {}
+        local zero_key = string.pack("c32", "")
+        for _, t in ipairs(f.ordered_tenants) do
+          assert(nonempty(t.uid) and not f.hosts[t.uid] and not f.tenants[t.uid]
+            and nonempty(t.pool) and not pools[t.pool] and nonempty(t.image) and nonempty(t.class)
+            and type(t.networks) == "table" and next(t.networks)
+            and (t.egress == "MeshOnly" or t.egress == "Internet" or t.egress == "Peer"
+              or (t.egress == "Isolated" and not t.clientCASha256))
+            and (t.egress == "Peer") == (t.peer ~= nil), "invalid or duplicate fabric tenant: " .. tostring(t.uid))
+          f.tenants[t.uid], pools[t.pool] = t, true
+          if t.egress == "Peer" then
+            local p = t.peer
+            assert(type(p) == "table" and nonempty(p.publicKey), "invalid fabric peer")
+            local ip = endpoint(p.endpoint)
+            -- Peers may share an outer destination IP, but never a public key.
+            if not gateways[ip] then
+              reserve(ip)
+              gateways[ip] = true
+            end
+            local key = base64_decode(p.publicKey)
+            assert(key and #key == 32 and key ~= zero_key and not keys[key], "invalid or shared peer public key")
+            keys[key] = true
+          end
+          for host, cidr in pairs(t.networks) do
+            assert(f.by_name[host], "unknown fabric host: " .. tostring(host))
+            reserve(network(cidr))
+          end
+        end
+        table.sort(starts)
+        for i = 2, #starts do assert(ends[starts[i - 1]] < starts[i], overlap) end
+      end
+
+      function load_fabric()
+        local ref = active()
+        assert(ref and nonempty(ref.name), "missing active sandbox deployment reference")
+        local root = chunk(ref)
+        local hosts, tenants = array({}), array({})
+        local function append(spec)
+          table.move(spec.hosts, 1, row_count(spec.hosts), #hosts + 1, hosts)
+          table.move(spec.tenants, 1, row_count(spec.tenants), #tenants + 1, tenants)
+        end
+        append(root)
+        assert(#hosts > 0, "SandboxFabric root has no hosts")
+        if root.parts ~= nil then
+          assert(row_count(root.parts) <= 127, "too many SandboxFabric parts")
+          local seen = {[ref.uid] = true}
+          for i, part in ipairs(root.parts) do
+            assert(part.name == ref.name .. "-" .. i and nonempty(part.uid) and not seen[part.uid],
+              "invalid or duplicate SandboxFabric part: " .. tostring(part.name))
+            seen[part.uid] = true
+          end
+          for _, part in ipairs(root.parts) do
+            local spec = chunk(part)
+            assert(spec.parts == nil, "nested SandboxFabric parts in " .. part.name)
+            append(spec)
+          end
+        end
+        local f = {hosts = {}, by_name = {}, tenants = {}, ordered_hosts = hosts,
+          ordered_tenants = tenants, generation = ref.uid}
+        validate(f)
+        return f
+      end
+    end
+    end
+    do -- controllers/lib/seal.lua
+    -- Only a platform writer can create a managed stream. Check that before
+    -- pinning the server-assigned UID; a tenant can copy names and labels.
+    function transcript_stream(tx, record)
+      local st, uid = record.status, record.metadata.name
+      local name = "log-" .. uid
+      local stream = tx:get("streams", "default/" .. name)
+      if not stream or not stream.spec.managed or stream.metadata.deletionTimestamp
+          or (stream.metadata.labels or {})["compute.tenon.io/transcript"] ~= "true" then return end
+      local ref = st.streamRef
+      if ref and (ref.name ~= name or ref.uid ~= stream.metadata.uid) then return end
+      return {name = name, uid = stream.metadata.uid}
+    end
+
+    -- Fence in-flight appends in the same transaction that revokes the offer.
+    function transcript_seal(tx, uid, phase, record)
+      local k = "default/" .. uid
+      record = record or tx:get("transcripts", k)
+      if not record or (record.status or {}).phase ~= "Open" then return end
+      local ref = transcript_stream(tx, record)
+      if ref then tx:patch("streams", "default/" .. ref.name, {spec = {sealed = true}}) end
+      tx:patch("transcripts", k, {status = {phase = phase, streamRef = ref}})
+    end
+    end
+    do -- controllers/transcripts.lua
+    -- The Transcript and its managed TenonStream live in the Sandbox tenant.
+    do
+      local VERSION = "compute.tenon.io/v1alpha1"
+      local FINALIZER, LABEL = "compute.tenon.io/events", "compute.tenon.io/transcript"
+
+      function transcript_open(tx, sandbox)
+        local m, parent = sandbox.metadata, (sandbox.status or {}).parent or {}
+        local spec = {sandbox = {name = m.name, uid = m.uid}}
+        if type(parent.uid) == "string" then spec.parent = parent.uid end
+        tx:create("transcripts", {apiVersion = VERSION, kind = "Transcript",
+          metadata = {name = m.uid, namespace = "default", finalizers = {FINALIZER}}, spec = spec,
+          status = {phase = "Open", startedAt = rfc3339(now())}})
+        tx:create("streams", {apiVersion = "tenon.io/v1", kind = "TenonStream",
+          metadata = {name = "log-" .. m.uid, namespace = "default", labels = {[LABEL] = "true"}},
+          spec = {managed = true, retention = {maxBytes = 1073741824, whenFull = "Reject"}, sealed = false}})
+      end
+
+      local function page(origin, ref, after, headers, limit)
+        return begin(origin):reads({"stream", "streams", "default/" .. ref.name,
+          {uid = ref.uid, after = after, limit = limit or 1, headersOnly = headers}})
+      end
+
+      -- Read only the last header, even for a long session. Never combine a
+      -- newer position with an older dispatch marker.
+      local function stream_cursor(origin, ref)
+        local p = page(origin, ref, 0, true)
+        if p.code or p.sealed then return 410, "stream unavailable" end
+        local tail = p.latest
+        if tail > 1 then p = page(origin, ref, tail - 1, true) end
+        if p.code or p.sealed then return 410, "stream unavailable" end
+        if p.latest ~= tail then return 409, "stream advanced" end
+        local last = p.records[1]
+        if tail > 0 and (not last or last.position ~= tail or not last.headers) then
+          return 503, "missing transcript cursor"
+        end
+        return 200, {streamRef = ref, tail = tail, headers = last and last.headers}
+      end
+
+      function transcript_storage(tx, origin, uid, input, active)
+        local k = "default/" .. uid
+        local record = tx:get("transcripts", k)
+        local st = record and record.status or {}
+        if st.phase ~= "Open" or record.metadata.deletionTimestamp then return 410, "transcript closed" end
+        local ref = st.streamRef
+        if input.op == "cursor" then
+          if not ref then
+            ref = transcript_stream(tx, record)
+            if not ref then return 410, "stream unavailable" end
+            tx:patch("transcripts", k, {status = {streamRef = ref}})
+            local ok, code = tx:commit()
+            if not ok then
+              if code == 409 then return nil end
+              return 503, "backend unavailable"
+            end
+          end
+          return stream_cursor(origin, ref)
+        end
+        if not ref or ref.uid ~= input.uid then return 409, "stale stream" end
+        if math.type(input.expectedTail) ~= "integer" or input.expectedTail < 0
+            or type(input.records) ~= "table" or #input.records == 0 then return 400, "invalid batch" end
+        for _, r in ipairs(input.records) do
+          local h = type(r) == "table" and r.headers
+          if type(h) ~= "table" or type(h.type) ~= "string" or type(r.payload) ~= "string"
+              or plain_find(r.payload, "\n") ~= #r.payload then
+            return 400, "invalid record"
+          end
+          if active then
+            if h.turn ~= active.turn then return 409, "stale turn" end
+            h.id, h.revision = active.id, active.revision
+          elseif h.turn ~= 0 or h.dispatch then return 409, "no active turn" end
+        end
+        local receipt, code, message = append(origin, "streams", "default/" .. ref.name,
+          {uid = ref.uid, expectedTail = input.expectedTail, records = input.records})
+        if receipt then return 200, receipt end
+        return code, message, record
+      end
+
+      -- Check the unsigned range before conversion: Lua integers are signed.
+      local function cursor(s)
+        if s:sub(1, 1) == "+" then s = s:sub(2) end
+        if #s > 4096 or not s:match("^%d+$") then return end
+        local start = 1
+        while s:byte(start) == 48 do start = start + 1 end
+        s = s:sub(start)
+        if #s > 20 or (#s == 20 and s > "18446744073709551615") then return end
+        return math.min(tonumber(s) or 0, math.maxinteger)
+      end
+
+      local function events(req, origin, ref, after, follow, started)
+        while true do
+          -- A single large ACP frame can exceed the normal multi-record page.
+          local ok, p = pcall(page, origin, ref, after, false, 100)
+          if not ok then p = page(origin, ref, after, false) end
+          if p.code then return p.code, "stream unavailable" end
+          if not started then
+            if req:start(200, "application/x-ndjson") == false then return end
+            started = true
+          end
+          for _, r in ipairs(p.records) do
+            if req:send(r.payload) == false then return end
+            after = r.position
+          end
+          if after >= p.latest then
+            if not follow or p.sealed then return end
+            sleep(0.25)
+          end
+        end
+      end
+
+      function transcript_read(req, origin, name, uid)
+        local after, follow = 0, false
+        for k, v in pairs(req.query or {}) do
+          local n = k == "after" and cursor(v)
+          if n then
+            after = n
+          elseif k == "follow" and (v == "true" or v == "false") then
+            follow = v == "true"
+          else
+            return 400, "expected after=N and follow=true|false"
+          end
+        end
+
+        local k = "default/" .. name
+        local record = begin(origin):get("transcripts", k)
+        if not record then return 503, "backend unavailable" end
+        if record.metadata.uid ~= uid or record.metadata.deletionTimestamp then
+          return 409, "stale transcript"
+        end
+        -- A reader can arrive before the first writer pins the stream UID.
+        local started = false
+        if not record.status.streamRef then
+          if req:start(200, "application/x-ndjson") == false then return end
+          started = true
+          repeat
+            if not follow or record.status.phase ~= "Open" then return end
+            sleep(0.25)
+            record = begin(origin):get("transcripts", k)
+            if not record or record.metadata.uid ~= uid or record.metadata.deletionTimestamp then return end
+          until record.status.streamRef
+        end
+        return events(req, origin, record.status.streamRef, after, follow, started)
+      end
+
+      local function commit(tx)
+        local ok, code = tx:commit()
+        if not ok then error("transcript reconciliation: " .. code) end
+      end
+
+      function transcript_reconcile(origin, k)
+        if not fabric.tenants[origin] or not k:match("^default/") then return end
+        local tx = begin(origin)
+        local record = tx:get("transcripts", k)
+        if not record then return end
+        local m, st = record.metadata, record.status or {}
+        local deleting, keep = false, {}
+        if m.deletionTimestamp then
+          for _, f in ipairs(m.finalizers or {}) do
+            if f == FINALIZER then deleting = true else keep[#keep + 1] = f end
+          end
+        end
+
+        if st.phase == "Open" then
+          local sk = "default/" .. record.spec.sandbox.name
+          local s = tx:get("sandboxes", sk)
+          if deleting or not s or s.metadata.uid ~= m.name then
+            if deleting and s and s.metadata.uid == m.name and ((s.status or {}).control or {}).ready then
+              local p = tx:get("sandboxplacements", sk)
+              local spec = p and p.spec or {}
+              if (spec.offer or {}).sandbox == m.name and spec.phase == "Offered" then
+                tx:patch("sandboxplacements", sk, {spec = {phase = "Closing"}})
+              end
+              tx:patch("sandboxes", sk, {status = {control = {failure = "TranscriptDeleted", ready = false}}})
+            end
+            transcript_seal(tx, m.name, "Interrupted", record)
+            return commit(tx)
+          elseif not st.streamRef then
+            local ref = transcript_stream(tx, record)
+            if ref then tx:patch("transcripts", k, {status = {streamRef = ref}}) end
+            return commit(tx)
+          end
+        end
+        if not deleting then return end
+        if st.streamRef then
+          local ref = transcript_stream(tx, record)
+          if ref then tx:delete("streams", "default/" .. ref.name) end
+        end
+        tx:patch("transcripts", k, {metadata = {finalizers = array(keep)}})
+        commit(tx)
+      end
+    end
+    end
+    do -- controllers/lib/agent-watch.lua
+    -- The runtime wakes long polls by object UID. Recheck open transcripts
+    -- on replay and on sandbox deletion, including after a missed delete.
+    function init()
+      fabric = load_fabric()
+      return fabric.generation
+    end
+
+    function changed(resource, cell, tenant, obj, deleted)
+      if resource == 'transcripts' and not deleted and
+          (obj.metadata.deletionTimestamp or (obj.status or {}).phase == 'Open') then
+        queue(tenant .. '/' .. key(obj))
+      elseif resource == 'sandboxes' and deleted and (obj.metadata.uid or '') ~= '' then
+        queue(tenant .. '/default/' .. obj.metadata.uid)
+      end
+    end
+
+    function reconcile(k)
+      local tenant, name = k:match('^([^/]+)/(.+)$')
+      transcript_reconcile(tenant, name)
+    end
+    end
+    -- Only steering instructions advance the control revision. Turn boundaries, the
+    -- parent's busy slots and transcript lifetime are fenced by the same reads.
+    local MAX_CHILDREN, MAX_BUSY, MAX_DEPTH = 16, 8, 3
+
+    local function unsigned(n)
+      return math.type(n) == "integer" and n >= 0
+    end
+
+    local function is_array(v)
+      return type(v) == "table" and (#v > 0 or (not next(v) and json_encode(v) == "[]"))
+    end
+
+    -- Limits are bytes. Match str::trim's Unicode whitespace test without
+    -- trimming the value itself: prompts and IDs are hashed verbatim.
+    local function short(s, limit)
+      if type(s) ~= "string" or #s > limit then return end
+      for _, cp in utf8.codes(s) do
+        if not ((cp >= 9 and cp <= 13) or cp == 32 or cp == 0x85 or cp == 0xa0 or cp == 0x1680
+            or (cp >= 0x2000 and cp <= 0x200a) or cp == 0x2028 or cp == 0x2029
+            or cp == 0x202f or cp == 0x205f or cp == 0x3000) then return s end
+      end
+    end
+
+    local defaults = {revision = 0, ready = false, runner = "", host = "", turn = 0, transcript = false}
+    local strings = {"session", "failure", "pending", "result"}
+    local lists = {"requests", "answers", "receipts", "children", "reports"}
+    local function control(s)
+      local c = (s.status or {}).control
+      if c == nil then c = {} end
+      assert(type(c) == "table" and not is_array(c), "invalid sandbox control")
+      c = copy(c)
+      for k, v in pairs(defaults) do
+        if c[k] == nil then c[k] = v end
+        assert(type(c[k]) == type(v), "invalid control field: " .. k)
+      end
+      assert(unsigned(c.revision) and unsigned(c.turn) and (c.cancel == nil or unsigned(c.cancel)),
+        "invalid control counter")
+      for _, k in ipairs(strings) do
+        assert(c[k] == nil or type(c[k]) == "string", "invalid control field: " .. k)
+      end
+      for _, k in ipairs(lists) do
+        if c[k] == nil then c[k] = array({}) else assert(is_array(c[k]), "invalid control list: " .. k) end
+      end
+      return c
+    end
+
+    local function save(tx, k, c)
+      -- These fields can be consumed. Omitting them from a merge patch would
+      -- resurrect a finished turn or dispatch a queued prompt twice.
+      c.active, c.pending, c.cancel = c.active or null, c.pending or null, c.cancel or null
+      c.pendingReceipt = c.pendingReceipt or null
+      tx:patch("sandboxes", k, {status = {control = c}})
+    end
+
+    -- Only a transaction conflict asks the caller to reread and retry. A 409
+    -- returned by validation is a definitive reply to this request.
+    local function commit(tx, out)
+      local ok, code = tx:commit()
+      if ok then return 200, out end
+      if code ~= 409 then return 503, "backend unavailable" end
+    end
+
+    local function find(rows, field, value)
+      for _, row in ipairs(rows) do
+        if type(row) == "table" and row[field] == value then return row end
+      end
+    end
+
+    local function offered(requests, answer)
+      for _, r in ipairs(requests) do
+        if type(r) == "table" and r.id == answer.request and is_array(r.options)
+            and find(r.options, "optionId", answer.option) then return true end
+      end
+      return false
+    end
+
+    local fields = {uid = 0, revision = 0, id = 0, prompt = 1, cancel = 1, answer = 1}
+    local function instruction(c, input)
+      if type(input) ~= "table" or is_array(input) then return 400, "expected instruction" end
+      local count = 0
+      for k in pairs(input) do
+        if fields[k] == nil then return 400, "expected revision and one instruction" end
+        count = count + fields[k]
+      end
+      if count ~= 1 or not unsigned(input.revision) then return 400, "expected revision and one instruction" end
+
+      -- Hash the complete canonical instruction, including an explicit ID. A
+      -- retry must still succeed after the revision or runner has moved on.
+      local digest = sha256(json_encode(input))
+      local id = input.id
+      if id == nil then id = digest elseif not short(id, 128) then return 400, "invalid id" end
+      local old = find(c.receipts, "id", id)
+      if old then
+        if old.hash ~= digest then return 409, "id reused" end
+        return 200, {revision = old.revision, id = id}
+      end
+      if input.revision ~= c.revision or not c.ready then return 409, "stale revision or runner not ready" end
+
+      if input.prompt ~= nil then
+        if not short(input.prompt, 32768) then return 400, "invalid prompt" end
+        if c.pending then return 409, "next turn occupied" end
+        c.pending = input.prompt
+        c.pendingReceipt = {id = id, revision = c.revision + 1}
+      elseif input.cancel ~= nil then
+        if not c.active or not unsigned(input.cancel) or input.cancel ~= c.turn or c.cancel then
+          return 409, "turn is not active"
+        end
+        c.cancel = c.turn
+      else
+        local a = input.answer
+        if type(a) ~= "table" or type(a.request) ~= "string" or type(a.option) ~= "string" then
+          return 400, "expected request and option"
+        end
+        for k in pairs(a) do
+          if k ~= "request" and k ~= "option" then return 400, "expected request and option" end
+        end
+        if not offered(c.requests, a) or find(c.answers, "request", a.request) then
+          return 409, "unknown request or option"
+        end
+        c.answers[#c.answers + 1] = a
+      end
+      assert(c.revision < math.maxinteger, "control revision overflow")
+      c.revision = c.revision + 1
+      c.receipts[#c.receipts + 1] = {id = id, hash = digest, revision = c.revision}
+      if #c.receipts > 16 then table.remove(c.receipts, 1) end
+      return 200, {revision = c.revision, id = id}
+    end
+
+    local function parent(tx, s)
+      local ref = (s.status or {}).parent
+      if type(ref) ~= "table" or type(ref.name) ~= "string" then return end
+      local k = "default/" .. ref.name
+      local p = tx:get("sandboxes", k)
+      if p and p.metadata.uid == ref.uid and not p.metadata.deletionTimestamp then return control(p), k end
+    end
+
+    local function full(c)
+      local busy = 0
+      for _, row in ipairs(c.children) do
+        if type(row) == "table" and row.busy == true then busy = busy + 1 end
+      end
+      return busy >= MAX_BUSY
+    end
+
+    local function reserve(c, name)
+      local row = find(c.children, "name", name)
+      if not row or (row.busy ~= true and full(c)) then return false end
+      row.busy = true
+      return true
+    end
+
+    local function report(tx, s, c)
+      local pc, pk = parent(tx, s)
+      if not pc then return end
+      local name = s.metadata.name
+      local row = find(pc.children, "name", name)
+      if not row or (unsigned(row.reported) and row.reported >= c.turn) then return end
+      row.reported, row.busy = c.turn, c.pending ~= nil or #c.reports > 0
+      -- At most one unread summary per child; the transcript holds full turns.
+      local reports = array({})
+      for _, r in ipairs(pc.reports) do
+        if type(r) ~= "table" or r.child ~= name then reports[#reports + 1] = r end
+      end
+      reports[#reports + 1] = {child = name, uid = s.metadata.uid, turn = c.turn, text = c.result}
+      pc.reports = reports
+      save(tx, pk, pc)
+    end
+
+    local function steer(origin, name, uid, input)
+      local k = "default/" .. name
+      for _ = 1, 5 do
+        local tx = begin(origin)
+        local s = tx:get("sandboxes", k)
+        if not s then return 404, "sandbox gone" end
+        if input.uid ~= uid or s.metadata.uid ~= uid or s.metadata.deletionTimestamp then return 409, "stale sandbox" end
+        local c = control(s)
+        local old = c.revision
+        local status, receipt = instruction(c, input)
+        if status ~= 200 or c.revision == old then return status, receipt end
+        if input.prompt then
+          local pc, pk = parent(tx, s)
+          if pc then
+            if not reserve(pc, name) then return 429, "fan-out limit" end
+            save(tx, pk, pc)
+          end
+        end
+        if not c.transcript then
+          transcript_open(tx, s)
+          c.transcript = true
+        end
+        save(tx, k, c)
+        local code, out = commit(tx, receipt)
+        if code then return code, out end
+      end
+      return 409, "concurrent steering"
+    end
+
+    local function spawn(tx, s, c, input)
+      local id, prompt = short(input.key, 128), short(input.prompt, 32768)
+      if not id or not prompt then return 400, "expected key and prompt" end
+      local uid, name = s.metadata.uid, s.metadata.name
+      local child = "worker-" .. sha256(uid .. "/" .. id):sub(1, 32)
+      local fingerprint = sha256(prompt)
+      local row = find(c.children, "name", child)
+      if row then
+        if row.hash ~= fingerprint then return 409, "key reused" end
+        return 200, {name = child}
+      end
+      local depth = (s.status.parent or {}).depth
+      if not unsigned(depth) then depth = 0 end
+      if depth >= MAX_DEPTH or #c.children >= MAX_CHILDREN or full(c) then return 429, "fan-out limit" end
+      -- Children start from exactly the same immutable inputs, never the live
+      -- writable devices, parent session or its reserved output names.
+      local spec = copy(s.spec)
+      spec.save = nil
+      for _, d in ipairs(spec.disks or {}) do d.save = nil end
+      tx:create("sandboxes", {apiVersion = "compute.tenon.io/v1alpha1", kind = "Sandbox",
+        metadata = {name = child, namespace = "default", finalizers = {"compute.tenon.io/sandbox"}},
+        spec = spec,
+        status = {parent = {name = name, uid = uid, depth = depth + 1},
+          control = {pending = prompt, pendingReceipt = {id = id, revision = 0}}, sources = s.status.sources}})
+      c.children[#c.children + 1] = {name = child, key = id, hash = fingerprint, busy = true}
+      save(tx, "default/" .. name, c)
+      return commit(tx, {name = child})
+    end
+
+    local function child_request(tx, k, uid, c, input)
+      local name = input.name
+      if type(name) ~= "string" or not find(c.children, "name", name) then return 403, "not a child" end
+      local ck = "default/" .. name
+      local child = tx:get("sandboxes", ck)
+      if not child then return 404, "child gone" end
+      if ((child.status or {}).parent or {}).uid ~= uid then return 409, "child replaced" end
+      local child_uid = child.metadata.uid
+      assert(type(child_uid) == "string", "missing UID")
+      local sc = control(child)
+      if input.op == "inspect" then
+        return 200, {uid = child_uid, phase = child.status.phase or null, revision = sc.revision, turn = sc.turn,
+          busy = sc.active ~= nil or sc.pending ~= nil, requests = sc.requests, result = sc.result or null}
+      end
+      local args = input.instruction
+      if type(args) ~= "table" or args.uid ~= child_uid or child.metadata.deletionTimestamp then return 409, "stale child" end
+      local old = sc.revision
+      local status, receipt = instruction(sc, args)
+      if status ~= 200 then return status, receipt end
+      if old ~= sc.revision and args.prompt then
+        if not reserve(c, name) then return 429, "fan-out limit" end
+        save(tx, k, c)
+      end
+      save(tx, ck, sc)
+      return commit(tx, receipt)
+    end
+
+    local function guest(tenant, destination, name, uid, attempt, input)
+      local k = "default/" .. name
+      local tx = begin(tenant.uid)
+      local s, p = tx:reads({"sandboxes", k}, {"sandboxplacements", k})
+      if not s or not p then return 409, "placement gone" end
+      local spec = p.spec or {}
+      local offer = spec.offer or {}
+      if offer.origin ~= tenant.uid or offer.destination ~= destination or offer.sandbox ~= uid
+          or not unsigned(attempt) or offer.attempt ~= attempt or s.metadata.uid ~= uid
+          or spec.phase ~= "Offered" or (s.status or {}).phase ~= "Ready" then return 409, "stale placement" end
+
+      local op, closing = input.op, s.metadata.deletionTimestamp ~= nil
+      local c = control(s)
+      if c.failure then return 409, "terminal sandbox failure" end
+      if op == "hello" then return 200, {session = c.session or null, closing = closing} end
+      local runner = short(input.runner, 64)
+      if not runner then return 400, "missing runner" end
+      if c.runner ~= "" and c.runner ~= runner then return 409, "runner replaced" end
+      if op == "ready" and not closing then
+        local session = short(input.session, 256)
+        if not session then return 503, "backend unavailable" end
+        c.runner, c.host, c.session, c.ready = runner, destination, session, true
+        -- Permission IDs belong to the old ACP connection.
+        c.requests, c.answers = array({}), array({})
+        if not c.transcript and c.pending then
+          transcript_open(tx, s)
+          c.transcript = true
+        end
+      elseif not c.ready then return 409, "runner not ready" end
+      if closing and op ~= "fail" and op ~= "close" and op ~= "finish" and op ~= "append" then
+        return 200, {closing = true}
+      end
+
+      local out = {}
+      local overflow
+      if c.transcript and (op == "cursor" or op == "append") then
+        if c.host ~= destination then return 409, "stale host" end
+        local code, reply, record = transcript_storage(tx, tenant.uid, uid, input, c.active)
+        if code ~= 413 then return code, reply end
+        -- Persist exhaustion even if the writer dies before it receives the 413.
+        overflow, op = record, "fail"
+      end
+      if op == "ready" or op == "poll" then
+        -- A poll already in flight when finish commits must not start another
+        -- turn before the runner receives the finish acknowledgement.
+        if op == "poll" and unsigned(input.turn) and not c.active then return 200, out end
+        local start = not c.active and (c.pending ~= nil or #c.reports > 0)
+        if start then
+          assert(c.turn < math.maxinteger, "control turn overflow")
+          c.turn = c.turn + 1
+          local receipt = c.pendingReceipt or {}
+          c.active = {turn = c.turn, prompt = c.pending or null, reports = c.reports,
+            id = receipt.id, revision = receipt.revision}
+          c.pending, c.pendingReceipt, c.reports = nil, nil, array({})
+        end
+        -- Blip serializes its idle Option<turn> as JSON null.
+        local turn = input.turn
+        if turn == null then turn = nil end
+        if op == "poll" and turn == (c.active or {}).turn then
+          local cancelled = unsigned(input.cancelled) and input.cancelled == c.turn
+          if #c.answers == 0 and (not c.cancel or cancelled) then return 204, "" end
+          return 200, {cancel = c.cancel or null, answers = c.answers}
+        end
+        out = {active = c.active or null, cancel = c.cancel or null, answers = c.answers}
+        if op == "poll" and not start then return 200, out end
+      elseif op == "fail" then
+        -- Wake placement reconciliation even if this worker dies before its ack.
+        tx:patch("sandboxplacements", k, {spec = {phase = "Closing"}})
+        c.ready = false
+        c.failure = (overflow or input.reason == "TranscriptFull") and "TranscriptFull" or "TranscriptUnavailable"
+        transcript_seal(tx, uid, "Interrupted", overflow)
+      elseif op == "requests" then
+        if not is_array(input.requests) then return 400, "expected requests" end
+        if #input.requests > 32 or #json_encode(input) > 65536 then return 413, "too many requests" end
+        c.requests = input.requests
+        local answers = array({})
+        for _, a in ipairs(c.answers) do
+          if find(c.requests, "id", a.request) then answers[#answers + 1] = a end
+        end
+        c.answers = answers
+      elseif op == "finish" then
+        if not unsigned(input.turn) or input.turn ~= c.turn then return 409, "stale turn" end
+        if not c.active then return 200, out end
+        c.active, c.cancel, c.requests, c.answers = nil, nil, array({}), array({})
+        c.result = short(input.text, 4096) or "Turn ended"
+        report(tx, s, c)
+      elseif op == "close" then
+        if not closing then return 409, "sandbox is live" end
+        c.ready = false
+        if c.transcript then transcript_seal(tx, uid, c.active and "Interrupted" or "Closed") end
+      elseif op == "spawn" then
+        return spawn(tx, s, c, input)
+      elseif op == "inspect" or op == "steer" then
+        return child_request(tx, k, uid, c, input)
+      else
+        return 400, "unknown operation"
+      end
+      save(tx, k, c)
+      local code, reply = commit(tx, out)
+      if overflow and code == 200 then return 413, "TranscriptFull" end
+      return code, reply
+    end
+
+    local function route(req)
+      local parts, start = {}, 2
+      if req.path:sub(1, 1) ~= "/" then return end
+      while true do
+        if #parts == 12 then return end
+        local stop = plain_find(req.path, "/", start) or #req.path + 1
+        if stop == start then return end
+        parts[#parts + 1] = req.path:sub(start, stop - 1)
+        if stop > #req.path then break end
+        start = stop + 1
+      end
+      if req.listener == "edge" and #parts == 12
+          and parts[1] == "tenants" and parts[3] == "objects" and parts[5] == "apis"
+          and parts[6] == "compute.tenon.io" and parts[7] == "v1alpha1"
+          and parts[8] == "namespaces" and parts[9] == "default" then
+        local origin, uid, resource, name, op = parts[2], parts[4], parts[10], parts[11], parts[12]
+        if (req.method == "POST" and resource == "sandboxes" and op == "steer")
+            or (req.method == "GET" and resource == "transcripts" and op == "events") then
+          return origin, name, uid
+        end
+      elseif req.listener == "worker" and req.method == "POST" and #parts == 4 and parts[1] == "guest" then
+        return parts[2], parts[3], parts[4]
+      end
+    end
+
+    function request(req)
+      local origin, name, uid = route(req)
+      if not origin then return 404, "unknown route" end
+      local tenant = fabric.tenants[origin]
+      if not tenant or tenant.egress == "Isolated" then return 404, "unknown tenant" end
+      if req.method == "GET" then return transcript_read(req, origin, name, uid) end
+      local body = req.body
+      if type(body) ~= "table" then return 400, "expected JSON" end
+      if req.listener == "edge" then
+        if #json_encode(body) > 512 * 1024 then return 413, "request too large" end
+        return steer(origin, name, uid, body)
+      end
+
+      local host = fabric.by_name[req.peer]
+      if not host then return 403, "unknown worker" end
+      if not tenant.networks[host.name] then return 403, "wrong host" end
+      local input = type(body.input) == "table" and body.input or {}
+      -- Mortise bounds the pinned worker listener at 32 MiB. Avoid making a
+      -- second encoded copy of a batch of ACP lines in the shared Lua heap.
+      if input.op ~= "append" and #json_encode(body) > 512 * 1024 then return 413, "request too large" end
+      -- Subscribe before reading. Notifications are hints; even on timeout
+      -- recheck the placement, runner and turn in a fresh transaction.
+      local wait = input.op == "poll" and subscribe(uid)
+      for _ = 1, 8 do
+        local status, out = guest(tenant, host.uid, name, uid, body.attempt, input)
+        if status == 204 then
+          if not wait then return 200, {} end
+          wait(5)
+          wait = nil
+        elseif status then
+          return status, out
+        end
+      end
+      return 409, "concurrent update"
+    end

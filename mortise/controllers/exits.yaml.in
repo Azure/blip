@@ -1,0 +1,9 @@
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: exits}
+spec:
+  fleet: true
+  homeShard: 17
+  watches:
+  - {name: items, apiVersion: smoke.tenon.io/v1, resource: items, namespace: watched, selector: live=true, scope: all}
+  script: |

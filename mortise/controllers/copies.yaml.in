@@ -1,0 +1,12 @@
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: copies}
+spec:
+  perTenant: true
+  cellReplay: true
+  tenantSelector: {smoke.tenon.io/items: "true"}
+  homeShard: 17
+  watches:
+  - {name: targets, apiVersion: smoke.tenon.io/v1, resource: items, namespace: other, scope: all}
+  - {name: sources, apiVersion: smoke.tenon.io/v1, resource: items, namespace: watched, selector: live=true, scope: all}
+  script: |

@@ -1,0 +1,4 @@
+# Blip opens its private devices by name. Avoid speculative reads from
+# sparse shards and remote devices during setup and teardown.
+SUBSYSTEM=="block", KERNEL=="dm-*", ENV{DM_NAME}=="blip-*", ENV{DM_UDEV_DISABLE_DISK_RULES_FLAG}="1", ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1"
+SUBSYSTEM=="block", KERNEL=="nvme*", ATTRS{subsysnqn}=="nqn.2024-01.io.tenon.blip:*", ENV{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}="1", ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1"

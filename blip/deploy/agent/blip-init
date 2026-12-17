@@ -1,0 +1,76 @@
+#!/usr/bin/python3 -IS
+"""Report userspace, run one boot command, replay its result on a Blip restart."""
+import json
+import socket
+import time
+
+
+def setup(command, network, state):
+    import hashlib
+    import os
+    import subprocess
+
+    # /run is per boot, including on a restored root. An interrupted setup is
+    # indeterminate (125); never run a potentially destructive command twice.
+    key = hashlib.sha256(command.encode()).hexdigest()
+    try:
+        with open(state, 'x') as f:
+            f.write(key + '\n')
+    except FileExistsError:
+        with open(state) as f:
+            result = f.read().splitlines()
+        return int(result[1]) if len(result) == 2 and result[0] == key else 125
+
+    wait = '/usr/lib/systemd/systemd-networkd-wait-online'
+    if network and os.path.exists(wait):
+        subprocess.run([wait, '--any', '--ipv4', '--timeout=10'])
+    try:
+        rc = subprocess.run(['/bin/sh', '-c', command]).returncode
+        if rc < 0:
+            rc = 128 - rc
+    except (OSError, ValueError):
+        rc = 126
+    # A controller may immediately delete the claim to save these disks.
+    os.sync()
+    with open(state, 'a') as f:
+        f.write(f'{rc}\n')
+    return rc
+
+
+def report(conn, state, greeted=False):
+    conn.settimeout(5)
+    if not greeted:
+        conn.sendall(b'BLIP/1\n')
+    with conn.makefile('rb') as f:
+        line = f.readline()
+    if not line.endswith(b'\n'):
+        return
+    request = json.loads(line)
+    if request['init'] is not None:
+        code = setup(request['init'], request['network'], state)
+        conn.sendall(f'{code}\n'.encode())
+    conn.settimeout(None)
+    conn.recv(1)  # Reconnect and report again only when the host goes away.
+
+
+if __name__ == '__main__':
+    # On first boot the root init already opened this channel and the
+    # request is queued. Reconnect below if either side restarts.
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+            peer.settimeout(5)
+            peer.connect('/dev/.blip-init')
+            _, fds, _, _ = socket.recv_fds(peer, 1, 1, socket.MSG_CMSG_CLOEXEC)
+        if fds:
+            with socket.socket(fileno=fds[0]) as conn:
+                report(conn, '/run/blip-init', greeted=True)
+    except OSError:
+        pass
+    while True:
+        try:
+            with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as conn:
+                conn.connect((socket.VMADDR_CID_HOST, 29796))
+                report(conn, '/run/blip-init')
+        except OSError:
+            pass
+        time.sleep(0.25)

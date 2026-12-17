@@ -1,0 +1,41 @@
+# A single placement writer for physical Sandbox disks. Node agents need access
+# only to their own infrastructure tenant and its copy of the Snapshot.
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata: {name: blip-fabric-stripes}
+rules:
+- apiGroups: [tenon.io]
+  resources: [tenontenants]
+  verbs: [aggregate, use]
+- apiGroups: [compute.tenon.io]
+  resources: [sandboxdeployments, sandboxfabrics, volumes]
+  verbs: [get]
+- apiGroups: [compute.tenon.io]
+  resources: [bliphosts, diskpools]
+  verbs: [get, list, watch]
+- apiGroups: [compute.tenon.io]
+  resources: [snapshots]
+  namespaces: [default]
+  verbs: [get, list, watch, create, patch, delete]
+---
+apiVersion: tenon.io/v1
+kind: TenonRoleBinding
+metadata: {name: blip-fabric-stripes}
+roleRef: {name: blip-fabric-stripes}
+subjects:
+- {kind: Group, name: mortise}
+---
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: blip-fabric-stripes}
+spec:
+  fleet: true
+  homeShard: 3
+  watches:
+  - {name: snapshots, apiVersion: compute.tenon.io/v1alpha1, resource: snapshots, scope: all, namespace: default, metadataOnly: true}
+  - {name: hosts, apiVersion: compute.tenon.io/v1alpha1, resource: bliphosts, scope: all}
+  - {name: pools, apiVersion: compute.tenon.io/v1alpha1, resource: diskpools, scope: all}
+  - {name: volumes, apiVersion: compute.tenon.io/v1alpha1, resource: volumes, passive: true}
+  - {name: sandboxdeployments, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxdeployments, passive: true}
+  - {name: sandboxfabrics, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxfabrics, passive: true}
+  script: |

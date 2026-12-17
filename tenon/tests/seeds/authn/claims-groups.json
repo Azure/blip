@@ -1,0 +1,1 @@
+{"claims":{"iss":"https://issuer.example","aud":"tenon","sub":"bob","email":"bob@example.com","groups":"dev"}}

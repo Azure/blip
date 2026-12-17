@@ -1,0 +1,10 @@
+[Unit]
+After=systemd-modules-load.service systemd-networkd.service systemd-resolved.service
+
+[Service]
+Environment=HOME=/root
+ExecStart=/usr/local/bin/blip-init
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

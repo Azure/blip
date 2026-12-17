@@ -1,0 +1,3 @@
+# The shim is all of its initramfs, so it links statically.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))']
+rustflags = ["-C", "target-feature=+crt-static"]

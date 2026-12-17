@@ -1,0 +1,24 @@
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata: {name: sandbox-user}
+rules:
+- apiGroups: [compute.tenon.io]
+  resources: [sandboxes]
+  namespaces: [default]
+  verbs: [get, list, watch, create, delete]
+- apiGroups: [compute.tenon.io]
+  resources: [sandboxes/steer]
+  namespaces: [default]
+  verbs: [create]
+- apiGroups: [compute.tenon.io]
+  resources: [transcripts]
+  namespaces: [default]
+  verbs: [get, list, watch, delete]
+- apiGroups: [compute.tenon.io]
+  resources: [transcripts/events]
+  namespaces: [default]
+  verbs: [get]
+- apiGroups: [compute.tenon.io]
+  resources: [snapshots]
+  namespaces: [default]
+  verbs: [get, list, watch]

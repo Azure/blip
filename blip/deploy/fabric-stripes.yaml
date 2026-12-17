@@ -1,0 +1,724 @@
+# THIS FILE IS GENERATED. DO NOT MODIFY. Edit controllers/fabric-stripes.yaml.in and controllers/fabric-stripes.lua, then run make controllers.
+# A single placement writer for physical Sandbox disks. Node agents need access
+# only to their own infrastructure tenant and its copy of the Snapshot.
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata: {name: blip-fabric-stripes}
+rules:
+- apiGroups: [tenon.io]
+  resources: [tenontenants]
+  verbs: [aggregate, use]
+- apiGroups: [compute.tenon.io]
+  resources: [sandboxdeployments, sandboxfabrics, volumes]
+  verbs: [get]
+- apiGroups: [compute.tenon.io]
+  resources: [bliphosts, diskpools]
+  verbs: [get, list, watch]
+- apiGroups: [compute.tenon.io]
+  resources: [snapshots]
+  namespaces: [default]
+  verbs: [get, list, watch, create, patch, delete]
+---
+apiVersion: tenon.io/v1
+kind: TenonRoleBinding
+metadata: {name: blip-fabric-stripes}
+roleRef: {name: blip-fabric-stripes}
+subjects:
+- {kind: Group, name: mortise}
+---
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: blip-fabric-stripes}
+spec:
+  fleet: true
+  homeShard: 3
+  watches:
+  - {name: snapshots, apiVersion: compute.tenon.io/v1alpha1, resource: snapshots, scope: all, namespace: default, metadataOnly: true}
+  - {name: hosts, apiVersion: compute.tenon.io/v1alpha1, resource: bliphosts, scope: all}
+  - {name: pools, apiVersion: compute.tenon.io/v1alpha1, resource: diskpools, scope: all}
+  - {name: volumes, apiVersion: compute.tenon.io/v1alpha1, resource: volumes, passive: true}
+  - {name: sandboxdeployments, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxdeployments, passive: true}
+  - {name: sandboxfabrics, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxfabrics, passive: true}
+  script: |
+    do -- controllers/lib/inventory.lua
+    -- The deployment selects one immutable root. Only generation() follows a
+    -- subsequent activation; a load never substitutes another root or part.
+    do
+      local function nonempty(s)
+        return type(s) == "string" and s ~= ""
+      end
+
+      local function live(obj)
+        local deleted = obj and obj.metadata and obj.metadata.deletionTimestamp
+        return obj and (deleted == nil or deleted == "")
+      end
+
+      local function active()
+        local deployment = begin(""):get("sandboxdeployments", "default")
+        if live(deployment) and type(deployment.status) == "table" then
+          local ref = deployment.status.active
+          if type(ref) == "table" and nonempty(ref.uid) then return ref end
+        end
+      end
+
+      function generation()
+        local ref = active()
+        return ref and ref.uid or ""
+      end
+
+      local function chunk(ref)
+        local obj = begin(""):get("sandboxfabrics", ref.name)
+        local m = obj and obj.metadata
+        assert(m and m.name == ref.name and m.uid == ref.uid and live(obj),
+          "missing, stale or deleting SandboxFabric " .. ref.name)
+        assert(type(obj.spec) == "table", "invalid SandboxFabric spec: " .. ref.name)
+        return obj.spec
+      end
+
+      -- ipairs alone would silently drop rows after a hole or in a map.
+      local function row_count(rows)
+        assert(type(rows) == "table", "expected SandboxFabric array")
+        local n = 0
+        for _ in pairs(rows) do n = n + 1 end
+        for i = 1, n do
+          assert(type(rows[i]) == "table", "invalid SandboxFabric array")
+        end
+        return n
+      end
+
+      local function decimal(s, first, last, limit)
+        if first > last then return nil end
+        local n = 0
+        for i = first, last do
+          local digit = s:byte(i) - 48
+          if digit < 0 or digit > 9 then return nil end
+          n = n * 10 + digit
+          if n > limit then return nil end
+        end
+        return n
+      end
+
+      local function ipv4(s)
+        assert(type(s) == "string" and #s <= 15, "invalid IPv4 address")
+        local ip, start = 0, 1
+        for i = 1, 4 do
+          local stop = i == 4 and #s + 1 or plain_find(s, ".", start)
+          local octet = stop and decimal(s, start, stop - 1, 255)
+          assert(octet and (stop == start + 1 or s:byte(start) ~= 48), "invalid IPv4 address: " .. s)
+          ip = (ip << 8) | octet
+          start = stop + 1
+        end
+        return ip
+      end
+
+      local function private(ip)
+        local a, b = ip >> 24, (ip >> 16) & 255
+        return a == 10 or (a == 172 and b >= 16 and b <= 31) or (a == 192 and b == 168)
+      end
+
+      local function endpoint(s)
+        local colon = type(s) == "string" and plain_find(s, ":", 1)
+        local port = colon and decimal(s, colon + 1, #s, 65535)
+        assert(port and port > 0, "invalid WireGuard endpoint")
+        local ip = ipv4(s:sub(1, colon - 1))
+        local a = ip >> 24
+        assert(a > 0 and a < 224 and a ~= 127 and ip >> 16 ~= 0xa9fe, "invalid WireGuard endpoint: " .. s)
+        return ip, port
+      end
+
+      local function network(cidr)
+        local slash = type(cidr) == "string" and plain_find(cidr, "/", 1)
+        assert(slash, "invalid CIDR")
+        -- Like Rust's unsigned prefix parser, allow an explicit plus sign.
+        local start = slash + 1
+        if cidr:sub(start, start) == "+" then start = start + 1 end
+        local len = decimal(cidr, start, #cidr, 30)
+        assert(len and len > 0, "invalid fabric prefix: " .. cidr)
+        local ip = ipv4(cidr:sub(1, slash - 1))
+        local size = 1 << (32 - len)
+        local last = ip + size - 1
+        assert(ip % size == 0 and private(ip) and private(last), "expected a private network address: " .. cidr)
+        return ip, last
+      end
+
+      local function validate(f)
+        -- Sort just the numeric starts, reserving both ends of every guest
+        -- network and a single address for each host, endpoint and gateway.
+        local starts, ends = {}, {}
+        local overlap = "overlapping fabric networks or host addresses"
+        local function reserve(first, last)
+          assert(not ends[first], overlap)
+          starts[#starts + 1], ends[first] = first, last or first
+        end
+
+        for _, h in ipairs(f.ordered_hosts) do
+          local ip = ipv4(h.address)
+          local addr, port = endpoint(h.endpoint)
+          assert(nonempty(h.name) and nonempty(h.uid) and not f.by_name[h.name] and not f.hosts[h.uid]
+            and type(h.ring) == "string" and math.type(h.cell) == "integer" and h.cell >= 0 and h.cell <= 0xffffffff
+            and port == 51820 and private(ip), "invalid or duplicate fabric host: " .. tostring(h.name))
+          f.by_name[h.name], f.hosts[h.uid] = h, h
+          reserve(ip)
+          reserve(addr)
+        end
+
+        local pools, gateways, keys = {}, {}, {}
+        local zero_key = string.pack("c32", "")
+        for _, t in ipairs(f.ordered_tenants) do
+          assert(nonempty(t.uid) and not f.hosts[t.uid] and not f.tenants[t.uid]
+            and nonempty(t.pool) and not pools[t.pool] and nonempty(t.image) and nonempty(t.class)
+            and type(t.networks) == "table" and next(t.networks)
+            and (t.egress == "MeshOnly" or t.egress == "Internet" or t.egress == "Peer"
+              or (t.egress == "Isolated" and not t.clientCASha256))
+            and (t.egress == "Peer") == (t.peer ~= nil), "invalid or duplicate fabric tenant: " .. tostring(t.uid))
+          f.tenants[t.uid], pools[t.pool] = t, true
+          if t.egress == "Peer" then
+            local p = t.peer
+            assert(type(p) == "table" and nonempty(p.publicKey), "invalid fabric peer")
+            local ip = endpoint(p.endpoint)
+            -- Peers may share an outer destination IP, but never a public key.
+            if not gateways[ip] then
+              reserve(ip)
+              gateways[ip] = true
+            end
+            local key = base64_decode(p.publicKey)
+            assert(key and #key == 32 and key ~= zero_key and not keys[key], "invalid or shared peer public key")
+            keys[key] = true
+          end
+          for host, cidr in pairs(t.networks) do
+            assert(f.by_name[host], "unknown fabric host: " .. tostring(host))
+            reserve(network(cidr))
+          end
+        end
+        table.sort(starts)
+        for i = 2, #starts do assert(ends[starts[i - 1]] < starts[i], overlap) end
+      end
+
+      function load_fabric()
+        local ref = active()
+        assert(ref and nonempty(ref.name), "missing active sandbox deployment reference")
+        local root = chunk(ref)
+        local hosts, tenants = array({}), array({})
+        local function append(spec)
+          table.move(spec.hosts, 1, row_count(spec.hosts), #hosts + 1, hosts)
+          table.move(spec.tenants, 1, row_count(spec.tenants), #tenants + 1, tenants)
+        end
+        append(root)
+        assert(#hosts > 0, "SandboxFabric root has no hosts")
+        if root.parts ~= nil then
+          assert(row_count(root.parts) <= 127, "too many SandboxFabric parts")
+          local seen = {[ref.uid] = true}
+          for i, part in ipairs(root.parts) do
+            assert(part.name == ref.name .. "-" .. i and nonempty(part.uid) and not seen[part.uid],
+              "invalid or duplicate SandboxFabric part: " .. tostring(part.name))
+            seen[part.uid] = true
+          end
+          for _, part in ipairs(root.parts) do
+            local spec = chunk(part)
+            assert(spec.parts == nil, "nested SandboxFabric parts in " .. part.name)
+            append(spec)
+          end
+        end
+        local f = {hosts = {}, by_name = {}, tenants = {}, ordered_hosts = hosts,
+          ordered_tenants = tenants, generation = ref.uid}
+        validate(f)
+        return f
+      end
+    end
+    end
+    do -- controllers/lib/stripes.lua
+    -- A handoff keeps its storage; only permanent removal evacuates slots.
+    function stripe_removing(h)
+      local drain = h and (h.metadata.annotations or {})["compute.tenon.io/drain"]
+      return type(drain) == "string" and drain:match("^azurevm/remove/.") ~= nil
+    end
+
+    -- The same ring, coverage and repair protocol runs in a single Tenon tenant
+    -- and across the fabric. Only the source of the placement observations differs.
+    function stripe_layout(s, get, inspect, discover, image_source)
+      local st = s.status or {}
+      local layout = st.striping or {}
+      local slots, used, up, session = layout.slots or {}, {}, {}, {}
+      local removing = {}
+      local published = layout.phase == "Ready" or layout.phase == "Degraded" or layout.phase == "Unavailable"
+      local function ready(h)
+        local status = h and h.status or {}
+        return status.ready and (status.storage or {}).striping and not h.metadata.deletionTimestamp
+      end
+      local function observe(node, h)
+        up[node] = ready(h) or false
+        removing[node] = stripe_removing(h)
+        if up[node] then session[node] = h.status.session end
+      end
+      local function online(node)
+        if not node then return false end
+        if up[node] == nil then observe(node, get("hosts", node)) end
+        return up[node]
+      end
+      -- A second healthy pool on the same host cannot vouch for this device.
+      local function space(node, pools)
+        local uid = ((st.hosts or {})[node] or {}).shardPool
+        local free
+        for _, p in ipairs(pools) do
+          local ps = p.status or {}
+          if (not uid or uid == p.metadata.uid) and ps.phase == "Ready" and not p.metadata.deletionTimestamp then
+            free = math.max(free or 0, ps.freeMiB or 0)
+          end
+        end
+        return free
+      end
+      local capacity = {}
+      local function validate(nodes, count)
+        inspect(nodes, count, function(node, h, pools)
+          observe(node, h)
+          capacity[node] = space(node, pools)
+        end)
+      end
+      local change, stored = {}, {}
+      local function renew(i, node)
+        change.generation = (change.generation or layout.generation) + 1
+        slots[i] = {node = node, generation = change.generation, session = session[node]}
+        change.slots = slots
+      end
+      local nodes = {}
+      for i, slot in ipairs(slots) do nodes[i] = slot.node end
+      validate(nodes, #slots)
+      local valid = #slots >= 3 and st.origin == layout.source and st.origin ~= nil
+      for i, slot in ipairs(slots) do
+        local node = slot.node
+        local e = (st.hosts or {})[node] or {}
+        if used[node] then valid = false end
+        used[node] = true
+        if not up[node] or e.phase == "Failed" or not capacity[node] then
+          if not slot.offline then
+            slot.offline, change.slots = true, slots
+          end
+        elseif slot.offline or slot.session ~= session[node] then
+          -- Even the first observed session may follow a missed replacement.
+          renew(i, node)
+        else
+          if e.shardPool and e.shard == slot.generation and
+              (e.phase == "Stored" or e.phase == "Ready" or e.phase == "Hydrating" or e.phase == "Copying") then
+            stored[i] = true
+          end
+        end
+      end
+      -- Each primary has exactly one mirror, including the last-to-first pair.
+      local complete, covered = valid, valid
+      for i = 1, #slots do
+        if not stored[i] then
+          complete = false
+          if not stored[i % #slots + 1] then covered = false end
+        end
+      end
+      change.phase = complete and "Ready" or not published and "Distributing" or
+        covered and "Degraded" or "Unavailable"
+      -- Host readiness alone doesn't mean this Snapshot's seed survived.
+      -- The source can be outside the ring for a Volume capture.
+      local seeded = not published and valid and online(st.origin) and
+        ((st.hosts or {})[st.origin] or {}).phase ~= "Failed"
+      local missing
+      for i, slot in ipairs(slots) do
+        -- Don't evict a returning mirror while its neighbour is half rebuilt.
+        local mirrors = published and stored[(i-2) % #slots + 1] and stored[i % #slots + 1]
+        if mirrors or (seeded and slot.node ~= st.origin) then
+          -- Repair failures first. A live departing owner can still be the
+          -- only source for a neighbour; keep serving until a spare is bound.
+          if slot.offline then missing = i; break end
+          if removing[slot.node] then missing = missing or i end
+        end
+      end
+      local labels, pin = {}, nil
+      local volumeUID = "compute.tenon.io/volume-uid"
+      local function assign(node)
+        local label = "hosts.compute.tenon.io/" .. node
+        if (s.metadata.labels or {})[label] ~= "true" then
+          labels[label] = "true"
+          change.automatic = change.automatic or {}
+          change.automatic[node] = true
+        end
+      end
+      if #slots == 0 or missing then
+        local candidates, free = {}, {}
+        discover(function(h)
+          local node = key(h)
+          local e = (st.hosts or {})[node] or {}
+          return ready(h) and not stripe_removing(h) and not used[node] and e.phase ~= "Failed"
+        end, function(node, pools)
+          free[node] = space(node, pools) or 0
+          if free[node] > 0 then candidates[#candidates + 1] = node end
+        end)
+        local function eligible(node)
+          return up[node] and not removing[node] and (capacity[node] or 0) > 0
+        end
+        table.sort(candidates, function(a, b)
+          if free[a] == free[b] then return a < b end
+          return free[a] > free[b]
+        end)
+        if #slots == 0 then
+          local width = s.spec.striping.width or #candidates
+          local source = image_source or candidates[1]
+          if s.spec.volume then
+            local v = get("volumes", s.metadata.namespace .. "/" .. s.spec.volume)
+            local uid = st.volumeSource and st.volumeSource.uid or (s.metadata.annotations or {})[volumeUID]
+            if v and uid and uid ~= v.metadata.uid then v = nil end
+            source = st.volumeSource and st.volumeSource.node or v and (v.metadata.labels or {})["compute.tenon.io/node"]
+            -- Bind the UID in the transaction that reads the Volume, even
+            -- if we still need more hosts before assigning the first slots.
+            if source and not st.volumeSource then pin = {node = source, uid = v.metadata.uid} end
+            -- Preserve both mirrors when only free-space ordering changed.
+            -- This is a placement hint; blip verifies each local chunk.
+            local name = v and source and (v.spec or {}).snapshot
+            local parent = name and get("snapshots", s.metadata.namespace .. "/" .. name)
+            if parent and parent.metadata.uid == (v.status or {}).snapshotUID then
+              local old = ((parent.status or {}).striping or {}).slots or {}
+              if not s.spec.striping.width and #old >= 3 then width = math.min(#old, #candidates) end
+              if #old == width and #candidates >= width then
+                local order, seen = {}, {}
+                for i, slot in ipairs(old) do
+                  if (free[slot.node] or 0) > 0 and not seen[slot.node] then
+                    order[i], seen[slot.node] = slot.node, true
+                  end
+                end
+                local nextHost = 1
+                for i = 1, width do
+                  if not order[i] then
+                    while seen[candidates[nextHost]] do nextHost = nextHost + 1 end
+                    order[i] = candidates[nextHost]
+                    nextHost = nextHost + 1
+                  end
+                end
+                candidates = order
+              end
+            end
+          end
+          local place = width >= 3 and #candidates >= width and source ~= nil
+          if place then
+            validate(candidates, width)
+            place = online(source)
+          end
+          if place then
+            for i = 1, width do
+              if not eligible(candidates[i]) then place = false; break end
+            end
+          end
+          if not place then
+            change.phase = "Pending"
+          else
+            change.source, change.generation = source, 1
+            assign(source)
+            for i = 1, width do
+              local node = candidates[i]
+              slots[i] = {node = node, generation = 1, session = session[node]}
+              assign(node)
+            end
+            change.slots = slots
+          end
+        elseif candidates[1] then
+          validate(candidates, 1)
+          if eligible(candidates[1]) then
+            renew(missing, candidates[1])
+            assign(candidates[1])
+            -- Coverage above counted the old owner, not its replacement.
+            if complete then change.phase = published and "Degraded" or "Distributing" end
+          end
+        end
+      end
+      local meta = next(labels) and {labels = labels} or {}
+      if pin then meta.annotations = {[volumeUID] = pin.uid} end
+      return {metadata = next(meta) and meta, status = {striping = change, volumeSource = pin}}
+    end
+    end
+    -- The original Snapshot owns placement, the seed and the freeze of its Volume.
+    -- Every other object is a projection pinned to that Snapshot's UID. Never
+    -- accept a second-hand acknowledgement, reader request or storage key.
+    local REPLICA = "blip.tenon.io/stripe-uid"
+    local SEED = "blip.tenon.io/stripe-seed"
+    local FINAL = "blip.tenon.io/stripes"
+    local HOST = "hosts.compute.tenon.io/"
+    local NODE = "compute.tenon.io/node"
+    local VOLUME = "compute.tenon.io/volume-uid"
+    local INPUT = "compute.tenon.io/snapshot-uid"
+    local PARENT = "compute.tenon.io/save-parent"
+    local fabric, disks, inventory = nil, {}, {}
+
+    function init()
+      fabric = load_fabric()
+      return fabric.generation
+    end
+
+    local function wake()
+      for k in pairs(disks) do queue(k) end
+    end
+
+    -- Feeds are invalidations only. Re-read each authoritative row, including
+    -- absences, so a partial replay can neither publish a disk nor retire a slot.
+    function changed(w, cell, uid, obj, deleted)
+      local h = fabric.hosts[uid]
+      if not h or h.cell ~= cell or #fabric.ordered_hosts < 3 then return end
+      local m, st = obj.metadata, obj.status or {}
+      local labels = m.labels or {}
+      if w == "snapshots" then
+        if m.namespace == "default" and (disks[key(obj)] or labels[SEED] or labels[REPLICA] or m.name:match("^save%-%x+$")) then
+          queue(key(obj))
+        end
+        return
+      end
+      if w == "hosts" and m.name ~= h.name or w == "pools" and not deleted and labels[NODE] ~= h.name then return end
+      -- Capacity fluctuations affect new placement, not an established ring.
+      local id = uid .. "/" .. w .. "/" .. m.name
+      local version = not deleted and json_encode({uid=m.uid, deleting=m.deletionTimestamp,
+        phase=st.phase, ready=st.ready, session=st.session, storage=st.storage, removing=w == "hosts" and stripe_removing(obj)})
+      if inventory[id] ~= version then inventory[id] = version; wake() end
+    end
+
+    function lifecycle(w, cell, phase)
+      if phase == "ready" then wake() end -- a delete may have been missed
+    end
+
+    local function commit(tx, k)
+      local ok, code = tx:commit()
+      if not ok then error("committing stripe " .. k .. ": " .. code) end
+    end
+
+    local function replica(s) return (s.metadata.labels or {})[REPLICA] end
+    local function identity(s)
+      local uid = replica(s) or s.metadata.uid
+      if ((s.status or {}).striping or {}).uid == uid then return uid end
+    end
+
+    local function has(m, finalizer)
+      for _, f in ipairs(m.finalizers or {}) do if f == finalizer then return true end end
+    end
+
+    -- JSON merge patch must explicitly withdraw stale keys, exports, offline
+    -- peers and temporary reuse records. Arrays are replaced as a unit.
+    local function diff(old, new)
+      if old == new then return end
+      if new == nil then return null end
+      if type(new) ~= "table" or type(old) ~= "table" then return new end
+      if #old > 0 or #new > 0 or not next(old) and not next(new) then
+        if json_encode(old) ~= json_encode(new) then return new end
+        return
+      end
+      local patch = {}
+      for k, v in pairs(new) do patch[k] = diff(old[k], v) end
+      for k in pairs(old) do if new[k] == nil then patch[k] = null end end
+      if next(patch) then return patch end
+    end
+
+    local function read(k)
+      local rows, root, keys = {}, nil, {}
+      for _, h in ipairs(fabric.ordered_hosts) do
+        local tx = begin(h.uid)
+        local s, host = tx:reads({"snapshots", k}, {"hosts", h.name})
+        local row = {tx=tx, name=h.name, snapshot=s, removing=stripe_removing(host)}
+        rows[h.name] = row
+        if s and not replica(s) and (s.spec or {}).striping and
+            (s.spec.volume and s.metadata.name:match("^save%-%x+$") and (s.metadata.annotations or {})[VOLUME]
+              or s.spec.image and (s.metadata.labels or {})[SEED] == "true") then
+          assert(not root, "multiple sources for " .. k)
+          root = row
+        end
+        local st = host and host.status or {}
+        local storage = st.storage or {}
+        local public = storage.publicKey
+        if st.ready and st.session and storage.striping and not host.metadata.deletionTimestamp
+            and (host.metadata.labels or {})[NODE] == h.name and public and #public == 64
+            and public:match("^[0-9a-f]+$") and not public:match("^0+$") then
+          -- Two node aliases with one storage identity cannot be mirrors.
+          keys[public] = (keys[public] or 0) + 1
+          row.host, row.peer = host, {endpoint=h.endpoint, publicKey=public, rdmaUnderlay=storage.rdmaUnderlay}
+        end
+      end
+      if not root then disks[k] = nil; return end
+      disks[k] = true
+      local source = root.snapshot
+      local hosts, peers, automatic = {}, {}, {}
+      for node, row in pairs(rows) do
+        local s = row.snapshot
+        if s then
+          assert(row == root or replica(s) == source.metadata.uid and ((s.status or {}).striping or {}).uid == source.metadata.uid
+            and json_encode(s.spec) == json_encode(source.spec),
+            "conflicting Snapshot " .. k .. " on " .. node)
+          if has(s.metadata, HOST .. node) then hosts[node] = ((s.status or {}).hosts or {})[node] end
+        end
+        -- Keep existing readers connected and automatic until Blip finalizes
+        -- them. Never assign a terminating projection, even after a resume.
+        if s or not row.removing then
+          automatic[node] = true
+          if row.peer and keys[row.peer.publicKey] == 1 then peers[node] = row.peer end
+        end
+        if not peers[node] or s and s.metadata.deletionTimestamp then row.host = nil end
+      end
+      return root, rows, hosts, peers, automatic
+    end
+
+    local function plan(root, rows, st)
+      local s = root.snapshot
+      local function get(w, k)
+        if w == "hosts" then return rows[k] and rows[k].host end
+        return root.tx:get(w, k)
+      end
+      local function pools(node)
+        local row = assert(rows[node], "unknown stripe host " .. node)
+        row.pools = row.pools or row.tx:list("pools", "node", node)
+        return row.pools
+      end
+      local function inspect(nodes, count, visit)
+        for i = 1, count do
+          local node = nodes[i]
+          visit(node, get("hosts", node), pools(node))
+        end
+      end
+      local function discover(eligible, visit)
+        for node, row in pairs(rows) do
+          if row.host and eligible(row.host) then visit(node, pools(node)) end
+        end
+      end
+      local change = stripe_layout({metadata=s.metadata, spec=s.spec, status=st}, get, inspect, discover, root.name)
+      -- Even a non-owner needs its local name before a save can close. A retry
+      -- after a partial fan-out may already have every required shard.
+      if st.striping.phase == "Distributing" and change.status.striping.phase == "Ready" then
+        for _, row in pairs(rows) do
+          if not row.snapshot and not row.removing then change.status.striping.phase = "Distributing"; break end
+        end
+      end
+      st.volumeSource = st.volumeSource or change.status.volumeSource
+      for field, value in pairs(change.status.striping) do st.striping[field] = value end
+      assert((not st.volumeSource or st.volumeSource.node == root.name) and
+        (not st.striping.source or st.striping.source == root.name), "wrong stripe source")
+    end
+
+    -- Pin the distributed parent independently of the short-lived comparison.
+    -- The claim's captured input survives Volume deletion and name reuse.
+    local function parent(root, st)
+      if not st.parentUID or not st.volumeSource then return end
+      local a = root.snapshot.metadata.annotations or {}
+      if a[INPUT] and a[INPUT] ~= st.parentUID then return end
+      local name = a[INPUT] and a[PARENT]
+      if not name then
+        local v = root.tx:get("volumes", "default/" .. root.snapshot.spec.volume)
+        if not v or v.metadata.uid ~= st.volumeSource.uid or not v.spec.snapshot then return end
+        name = v.spec.snapshot
+      end
+      local k = "default/" .. name
+      local proof, uid = st.striping.reuse, st.striping.parentUID
+      if not uid or proof then
+        local p = root.tx:get("snapshots", k)
+        if not p or p.metadata.uid ~= st.parentUID or p.metadata.deletionTimestamp then return end
+        local shared = identity(p)
+        if not shared or uid and uid ~= shared then return end
+        uid, st.striping.parentUID = shared, shared
+      end
+      return {key=k, uid=uid, proof=proof and proof.uid == st.parentUID and proof}
+    end
+
+    local function project(k, root, row, status, base, release)
+      local tx, s = row.tx, row.snapshot
+      local labels = {[HOST .. row.name] = "true"}
+      if row ~= root then
+        status = copy(status)
+        status.parentUID, status.striping.reuse = (s and s.status or {}).parentUID, nil
+        if base and (base.proof or not status.parentUID) then
+          local p = tx:get("snapshots", base.key)
+          if p and not p.metadata.deletionTimestamp and identity(p) == base.uid then
+            status.parentUID = p.metadata.uid
+            if base.proof then
+              status.striping.reuse = copy(base.proof)
+              status.striping.reuse.uid = p.metadata.uid
+            end
+          end
+        end
+      end
+      if not s then
+        labels[REPLICA] = root.snapshot.metadata.uid
+        tx:create("snapshots", {apiVersion="compute.tenon.io/v1alpha1", kind="Snapshot",
+          metadata={name=root.snapshot.metadata.name, namespace="default", labels=labels, finalizers={FINAL}},
+          spec=root.snapshot.spec, status=status})
+      else
+        local meta, m = {}, s.metadata
+        if not m.deletionTimestamp then
+          -- Evacuation waits for readers. Don't keep fetching an idle cache.
+          if row.removing and (m.annotations or {})["compute.tenon.io/prewarm"] then
+            meta.annotations = {["compute.tenon.io/prewarm"]=null}
+          end
+          if (m.labels or {})[HOST .. row.name] ~= "true" then meta.labels = labels end
+          if not has(m, FINAL) then
+            meta.finalizers = copy(m.finalizers or {})
+            table.insert(meta.finalizers, FINAL)
+          end
+        elseif release and has(m, FINAL) then
+          local rest = array({})
+          for _, f in ipairs(m.finalizers) do if f ~= FINAL then rest[#rest+1] = f end end
+          meta.finalizers = rest
+        end
+        local change = diff(s.status or {}, status)
+        if not change and not next(meta) then return end
+        tx:patch("snapshots", k, {metadata=next(meta) and meta, status=change})
+      end
+      commit(tx, k)
+    end
+
+    -- Require a freshly verified full ring elsewhere and publish it locally
+    -- before starting deletion. Only this projection's paths need to drain.
+    local function evacuated(row, st)
+      local old, layout = row.snapshot.status.striping, st.striping
+      if layout.phase ~= "Ready" or old.phase ~= "Ready" or old.generation ~= layout.generation
+          or not has(row.snapshot.metadata, FINAL) then return false end
+      for _, slot in ipairs(layout.slots) do if slot.node == row.name then return false end end
+      local e = st.hosts[row.name] or {}
+      if e.reading or next(e.exports or {}) then return false end
+      for _, peer in pairs(st.hosts) do
+        for _, export in ipairs(peer.exports or {}) do if export.host == row.name then return false end end
+      end
+      return true
+    end
+
+    function reconcile(k)
+      local root, rows, hosts, peers, automatic = read(k)
+      if not root then return end
+      local s = root.snapshot
+      local st = copy(s.status or {})
+      st.hosts, st.striping = hosts, st.striping or {}
+      local deleting = s.metadata.deletionTimestamp
+      if deleting then
+        if not has(s.metadata, FINAL) then disks[k] = nil; return end
+        -- Start every local drain before allowing *any* exporter to disappear.
+        local started = false
+        for _, row in pairs(rows) do
+          if row.snapshot and not row.snapshot.metadata.deletionTimestamp then
+            row.tx:delete("snapshots", k)
+            commit(row.tx, k)
+            started = true
+          end
+        end
+        if started then queue(k); return end
+      else
+        plan(root, rows, st)
+      end
+      st.striping.uid, st.striping.peers, st.striping.automatic = s.metadata.uid, peers, automatic
+      local base = not deleting and parent(root, st)
+      local release = deleting
+      for _, e in pairs(hosts) do if e.reading then release = false end end
+      local retry = deleting or st.striping.phase ~= "Ready"
+      -- Commit placement and the source finalizer before crossing tenants. A
+      -- retry after any partial fan-out always resumes from this durable layout.
+      if not deleting then project(k, root, root, st) end
+      for _, row in pairs(rows) do
+        if row ~= root and (row.snapshot or not deleting and not row.removing) then
+          local closing = row.snapshot and row.snapshot.metadata.deletionTimestamp
+          local leaving = not deleting and (row.removing or closing)
+          local safe = leaving and evacuated(row, st)
+          if leaving then retry = true end -- a spare may gain space without an inventory change
+          if safe and not closing then
+            row.tx:delete("snapshots", k)
+            commit(row.tx, k)
+          else
+            project(k, root, row, st, base, release or safe)
+          end
+        end
+      end
+      if deleting then project(k, root, root, st, nil, release) end
+      if retry then queue(k, 10) end
+    end

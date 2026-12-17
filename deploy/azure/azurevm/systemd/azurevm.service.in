@@ -1,0 +1,16 @@
+[Unit]
+Description=AzureVM controller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=azurevm
+Group=azurevm
+StateDirectory=azurevm
+WorkingDirectory=/opt/tenon/active/azurevm
+ExecStart=/usr/bin/python3 -m azurevm.controller
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

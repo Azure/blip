@@ -1,0 +1,100 @@
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata: {name: azurereleases.azure.tenon.io}
+spec:
+  group: azure.tenon.io
+  managed: true
+  platformOnly: true
+  scope: Cluster
+  names: {plural: azurereleases, singular: azurerelease, kind: AzureRelease, listKind: AzureReleaseList}
+  immutableFields: [spec.tenon, spec.mortise, spec.blip, spec.azurevm, spec.from]
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: Immutable set of content-addressed Azure artifacts. Publishing does not activate a release.
+        required: [spec]
+        properties:
+          spec:
+            type: object
+            required: [tenon, mortise, blip, azurevm]
+            properties:
+              from: {type: string, description: Release explicitly certified as a compatible source for this rolling transition.}
+              tenon: {type: string, pattern: '^[0-9a-f]{64}$', description: Tenon binary SHA-256.}
+              mortise: {type: string, pattern: '^[0-9a-f]{64}$', description: Mortise binary SHA-256.}
+              blip: {type: string, pattern: '^[0-9a-f]{64}$', description: Blip host binary SHA-256.}
+              azurevm: {type: string, pattern: '^[0-9a-f]{64}$', description: AzureVM executor bundle SHA-256.}
+---
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata: {name: azurecontrolplanes.azure.tenon.io}
+spec:
+  group: azure.tenon.io
+  managed: true
+  platformOnly: true
+  scope: Cluster
+  names: {plural: azurecontrolplanes, singular: azurecontrolplane, kind: AzureControlPlane, listKind: AzureControlPlaneList}
+  immutableFields: [spec.bootstrap, spec.blipCapacity]
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: Desired deployment. Mortise reconciles only the singleton named default.
+        required: [spec]
+        properties:
+          spec:
+            type: object
+            required: [bootstrap, release]
+            properties:
+              bootstrap: {type: string, description: Initial release name.}
+              blipCapacity: {type: integer, minimum: 0, maximum: 1000, description: Number of consecutive Blip slots enrolled at bootstrap. Defaults to zero.}
+              release: {type: string, description: Desired AzureRelease name.}
+              paused: {type: boolean, description: Stop between operations after completing any outstanding recovery.}
+              retry: {type: string, maxLength: 64, description: Change this token to retry an AzureVM activation after automatic restoration.}
+              cycle: {type: string, maxLength: 64, description: Change this token to replace VMs one at a time.}
+              strategy:
+                type: object
+                properties:
+                  maxParallel: {type: integer, minimum: 1, maximum: 16, description: Cluster-wide worker enrollment or artifact staging limit. Defaults to 4. Disruptions remain serialized.}
+                  minReadySeconds: {type: integer, minimum: 2, maximum: 600, description: 'Continuous recovery observation window, doubled for canaries.'}
+                  progressDeadlineSeconds: {type: integer, minimum: 60, maximum: 7200, description: Report Blocked after this long without progress.}
+          status:
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+            description: Pinned releases, current action, recovery barrier and progress recorded transactionally by Mortise.
+---
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata: {name: azureoperations.azure.tenon.io}
+spec:
+  group: azure.tenon.io
+  managed: true
+  platformOnly: true
+  scope: Cluster
+  names: {plural: azureoperations, singular: azureoperation, kind: AzureOperation, listKind: AzureOperationList}
+  immutableFields: [spec.request]
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: One Azure side effect authorized by Mortise. Named after a slot for parallel work or current for exclusive work. Its UID fences retries and executor handoff.
+        required: [spec]
+        properties:
+          spec:
+            type: object
+            required: [request]
+            properties:
+              request: {type: object, x-kubernetes-preserve-unknown-fields: true, description: 'Immutable action, slot identity and pinned component digests.'}
+          status:
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+            description: Renewable executor claim and observed result. Only Mortise consumes and removes completed operations.

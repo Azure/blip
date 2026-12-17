@@ -1,0 +1,16 @@
+[Unit]
+Description=Mortise controller manager
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mortise
+Group=mortise
+ExecStart=/opt/tenon/active/mortise --name {name} --config /etc/mortise/tenon.toml{extensions}
+Restart=always
+RestartSec=2
+TimeoutStopSec=120
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

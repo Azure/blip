@@ -1,0 +1,50 @@
+[package]
+name = "tenon"
+version = "0.1.0"
+edition = "2024"
+description = "A partitioned Kubernetes-style control plane with replicated local storage"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+bincode = { version = "2", default-features = false, features = ["std", "serde"] }
+bytes = { version = "1", features = ["serde"] }
+ciborium = "0.2"
+ciborium-ll = "0.2"
+crc32c = "0.6"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
+json-patch = "5"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode"] }
+ring = "0.17.14"
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
+rustix = { version = "1", features = ["fs"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_bytes = "0.11"
+serde_json = "1"
+socket2 = { version = "0.6", features = ["all"] }
+tenon-client = { path = "../client" }
+tikv-jemallocator = "0.6"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+# examples/loadgen.rs speaks HTTP/2 directly over a tokio-rustls stream.
+hyper = { version = "1", features = ["client"] }
+# sim::explore: exhaustive model checking of the simulations.
+stateright = "0.31"
+
+[profile.release]
+# Line tables for profiling optimized builds.
+debug = 1
+
+# CI tests: optimized like release, but keep debug assertions and overflow checks.
+[profile.ci]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true

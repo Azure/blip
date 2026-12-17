@@ -1,0 +1,1 @@
+{"hdr":{"alg":"ES256","kid":"k","uc":"preferred_username","up":"u:"},"claims":{"iss":"https://issuer.example","aud":["tenon","other"],"sub":"alice","preferred_username":"alice","groups":["dev","ops"],"exp":4102444800}}

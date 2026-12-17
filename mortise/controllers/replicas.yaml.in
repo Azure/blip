@@ -1,0 +1,13 @@
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: mortise-replicas}
+spec:
+  fleet: true
+  # Set the private service tenant UID and its approved Sandbox image and class.
+  settings: {origin: "", image: "", class: "", maxReplicas: 64, tenantReplicas: 64}
+  watches:
+  - {name: controllers, apiVersion: mortise.tenon.io/v1alpha1, resource: controllers, scope: all}
+  - {name: keepalives, apiVersion: coordination.tenon.io/v1alpha1, resource: keepalives, selector: mortise.tenon.io/guest=true}
+  - {name: sandboxes, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxes, namespace: default, selector: mortise.tenon.io/guest=true}
+  - {name: tenonstreams, apiVersion: tenon.io/v1, resource: tenonstreams, passive: true}
+  script: |

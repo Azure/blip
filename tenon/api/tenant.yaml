@@ -1,0 +1,182 @@
+kind: TenonTenant
+plural: tenontenants
+schema:
+  type: object
+  description: >-
+    Registers a tenant with its own API and permissions. Available only on the platform.
+    Use `metadata.uid` to address the tenant. Drain workloads before deletion: once
+    Tenon sets `metadata.deletionTimestamp`, it revokes access and can delete tenant
+    objects without waiting for their finalizers. The `tenon.io/tenant` finalizer
+    holds the name until cleanup finishes. Reusing the name creates a new UID.
+  properties:
+    spec:
+      type: object
+      description: >-
+        Placement, authentication and resource limits. Without `clientCA`, `oidc` or
+        `frontProxy`, access requires platform delegation. All three can coexist.
+        Client and proxy CA keys must be distinct from one another, other tenants
+        and the platform and peer CAs.
+      properties:
+        cell:
+          type: integer
+          minimum: 0
+          maximum: 255
+          description: >-
+            Immutable cell number. Choose a configured cell, starting at 0. If omitted,
+            Tenon hashes the tenant UID to a nonzero cell when available, otherwise 0.
+            Use 0 for delegated transactions that read platform inventory.
+        clientCA:
+          type: string
+          minLength: 1
+          description: >-
+            One or more PEM-encoded CA certificates for direct client authentication.
+            Tenon prefixes the client certificate's common name (user) and organizations
+            (groups) with `mtls:`.
+        oidc:
+          type: array
+          maxItems: 8
+          description: >-
+            Trusted OIDC issuers for bearer tokens sent to `/tenants/<metadata.uid>`.
+            Tenon applies tenant RBAC to the prefixed user and groups. Issuer URLs
+            must be unique within a tenant.
+          items:
+            type: object
+            additionalProperties: false
+            required: [issuerURL, clientID]
+            description: One OIDC issuer and the audience it issues tokens for.
+            properties:
+              issuerURL:
+                type: string
+                pattern: '^https://'
+                description: HTTPS issuer URL matching `iss` and the discovery document's `issuer` exactly.
+              clientID:
+                type: string
+                pattern: '\S'
+                description: Required audience in `aud`. Use a different audience from peer authentication.
+              usernameClaim:
+                type: string
+                pattern: '\S'
+                description: String claim used as the username. Defaults to `sub`.
+              groupsClaim:
+                type: string
+                pattern: '\S'
+                description: String or string array claim used for groups. Omit to ignore groups.
+              prefix:
+                type: string
+                pattern: '^[a-zA-Z0-9._-]{1,63}$'
+                description: >-
+                  Qualifies users and groups as `oidc:<prefix>:<name>` instead of
+                  `oidc:<name>`. Required and distinct for each issuer if more than one is configured.
+              caBundle:
+                type: string
+                minLength: 1
+                description: PEM CA certificates for HTTPS discovery and signing keys. Replaces the default public roots.
+              discoveryURL:
+                type: string
+                pattern: '^https://'
+                description: HTTPS discovery document URL. Defaults to `issuerURL` followed by `/.well-known/openid-configuration`.
+        frontProxy:
+          type: object
+          description: >-
+            Authenticates a Kubernetes front proxy. Tenon prefixes the forwarded user
+            and groups with `k8s:` and omits the `system:authenticated` group.
+          required: [caBundle, allowedNames]
+          properties:
+            caBundle:
+              type: string
+              minLength: 1
+              description: >-
+                One or more PEM-encoded CA certificates from the Kubernetes API server's
+                `--requestheader-client-ca-file` for verifying the proxy certificate.
+            allowedNames:
+              type: array
+              minItems: 1
+              description: Exact common names (CNs) accepted on proxy client certificates.
+              items:
+                type: string
+                pattern: '\S'
+                description: A nonblank common name.
+        limits:
+          type: object
+          additionalProperties: false
+          description: >-
+            Soft quotas on live tenant objects. Omit a limit for unlimited use. Zero
+            allows none. Bursts can exceed quotas between usage samples.
+          properties:
+            objects:
+              type: integer
+              minimum: 0
+              maximum: 18446744073709551615
+              description: Maximum object count, including namespaces, resource definitions, roles and bindings.
+            storageMB:
+              type: integer
+              minimum: 0
+              maximum: 18446744073709551615
+              description: Maximum total size of live objects as JSON, including server-added fields, in decimal MB (1,000,000 bytes).
+        throughput:
+          type: object
+          additionalProperties: false
+          dependentRequired:
+            burst: [requestsPerSecond]
+          description: >-
+            Request limits and scheduling for this tenant. Each API node applies its
+            limits independently across all tenant users and delegated requests.
+          properties:
+            requestsPerSecond:
+              type: integer
+              minimum: 1
+              maximum: 1000000000
+              description: Sustained HTTP request rate per node. Each request costs one token. Omit for no rate limit.
+            burst:
+              type: integer
+              minimum: 1
+              maximum: 1000000000
+              description: >-
+                Maximum tokens the tenant can accumulate per node. Requires `requestsPerSecond`
+                and defaults to one tenth of that rate, rounded up.
+            weight:
+              type: integer
+              minimum: 1
+              maximum: 64
+              default: 1
+              description: Relative share of turns in the API and storage queues when tenants compete for service.
+            maxReadsInFlight:
+              type: integer
+              minimum: 1
+              maximum: 4294967295
+              description: Concurrent reads per node, including watch setup. Defaults to half the shared read limit, rounded up, if enabled.
+            maxWritesInFlight:
+              type: integer
+              minimum: 1
+              maximum: 4294967295
+              description: Concurrent writes per node. Defaults to half the shared write limit, rounded up, if enabled.
+            maxQueued:
+              type: integer
+              minimum: 1
+              maximum: 1024
+              default: 64
+              description: Maximum waiting requests per node, counted separately for reads and writes.
+            maxWatches:
+              type: integer
+              minimum: 1
+              maximum: 4096
+              default: 4096
+              description: Maximum concurrent watch streams per node.
+            storagePercent:
+              type: integer
+              minimum: 1
+              maximum: 100
+              default: 25
+              description: Maximum percentage of each storage core's read, scan and write budgets.
+example:
+  apiVersion: tenon.io/v1
+  kind: TenonTenant
+  metadata:
+    name: acme
+  spec:
+    limits:
+      objects: 10000
+      storageMB: 500
+    throughput:
+      requestsPerSecond: 200
+      burst: 50

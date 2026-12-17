@@ -1,0 +1,394 @@
+# Platform only. Change the active reference after staging every immutable part.
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata: {name: sandboxdeployments.compute.tenon.io}
+spec:
+  group: compute.tenon.io
+  scope: Cluster
+  names: {plural: sandboxdeployments, singular: sandboxdeployment, kind: SandboxDeployment, listKind: SandboxDeploymentList}
+  immutableFields: [spec.pool]
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: Shared VM defaults for sandbox pools. The setup command installs one deployment named default.
+        required: [spec]
+        properties:
+          spec:
+            type: object
+            required: [pool]
+            properties:
+              pool: {type: object, x-kubernetes-preserve-unknown-fields: true, description: "VirtualMachinePool boot, resources and parking settings. Enrollment supplies the host, customer and subnet."}
+          status:
+            type: object
+            properties:
+              active:
+                type: object
+                description: Immutable routing snapshot currently selected for the fleet controllers.
+                required: [name, uid]
+                properties:
+                  name: {type: string, minLength: 1}
+                  uid: {type: string, minLength: 1}
+---
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata: {name: sandboxnetworks.compute.tenon.io}
+spec:
+  group: compute.tenon.io
+  scope: Cluster
+  names: {plural: sandboxnetworks, singular: sandboxnetwork, kind: SandboxNetwork, listKind: SandboxNetworkList}
+  immutableFields: [spec.tenantUID, spec.cidr, spec.slices, spec.image, spec.source, spec.class, spec.egress, spec.peer, spec.clientCASha256]
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: A customer's immutable network allocation. Only platform administrators enroll tenants and choose eligible hosts.
+        required: [spec]
+        properties:
+          spec:
+            type: object
+            required: [tenantUID, cidr, slices, image, source, class, egress]
+            properties:
+              tenantUID: {type: string, minLength: 1, description: UID of the customer TenonTenant.}
+              cidr: {type: string, description: Private IPv4 network reserved for this customer.}
+              slices: {type: object, additionalProperties: {type: string}, description: Maps each eligible infrastructure TenonTenant UID to its permanent subnet.}
+              image: {type: string, description: Name of the root Snapshot in each eligible host tenant.}
+              source:
+                type: object
+                description: Snapshot import settings used when provisioning the eligible hosts.
+                required: [image, sizeGiB]
+                properties:
+                  image: {type: string, minLength: 1, description: Bootable OCI image reference.}
+                  sizeGiB: {type: integer, minimum: 1, description: Root disk size in GiB.}
+              class: {type: string, description: Hardware class for the customer's sandboxes.}
+              egress: {type: string, enum: [MeshOnly, Internet, Peer, Isolated], description: "Guest network policy. Peer permits only DHCP and the external WireGuard tunnel. Isolated permits only DHCP."}
+              peer:
+                type: object
+                required: [publicKey, endpoint]
+                properties:
+                  publicKey: {type: string, description: WireGuard public key of the customer gateway.}
+                  endpoint: {type: string, description: IPv4 address and UDP port of the gateway.}
+              clientCASha256: {type: string, pattern: '^[0-9a-f]{64}$', description: SHA-256 digest of the exact enrolled client CA PEM.}
+---
+# Internal routing format. Mortise reloads the fleet controllers on activation.
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata: {name: sandboxfabrics.compute.tenon.io}
+spec:
+  group: compute.tenon.io
+  scope: Cluster
+  names: {plural: sandboxfabrics, singular: sandboxfabric, kind: SandboxFabric, listKind: SandboxFabricList}
+  immutableFields: [spec.hosts, spec.tenants, spec.parts]
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: Internal routing snapshot generated from verified Tenon registrations and network allocations. Do not edit by hand.
+        example:
+          metadata: {name: lab}
+          spec:
+            hosts:
+            - name: host-a
+              uid: infrastructure-tenant-uid
+              cell: 1
+              ring: east
+              address: 10.1.0.2
+              endpoint: 192.0.2.5:51820
+            tenants:
+            - uid: customer-tenant-uid
+              pool: small
+              image: seed
+              class: standard
+              networks: {host-a: 10.42.0.0/24}
+              egress: MeshOnly
+        required: [spec]
+        properties:
+          spec:
+            type: object
+            description: Immutable host and tenant settings for this part of the snapshot.
+            required: [hosts, tenants]
+            properties:
+              # Pin subsequent chunks by the UID returned on create.
+              parts:
+                type: array
+                description: Additional parts to load in order after the root snapshot.
+                maxItems: 127
+                items:
+                  type: object
+                  description: A reference to one part. Only the root can list further parts.
+                  required: [name, uid]
+                  properties:
+                    name: {type: string, minLength: 1, description: "The root name followed by a dash and the part number, starting at 1."}
+                    uid: {type: string, minLength: 1, description: The UID returned when the platform created this part.}
+              hosts:
+                type: array
+                description: Compute hosts available for Sandbox placement.
+                items:
+                  type: object
+                  description: One host and the infrastructure tenant that owns its VMs and disks.
+                  required: [name, uid, cell, ring, address, endpoint]
+                  properties:
+                    name: {type: string, description: BlipHost name used as the key in each tenant's networks map.}
+                    uid: {type: string, description: UID of the host's infrastructure tenant.}
+                    cell: {type: integer, minimum: 0, description: Tenon cell that stores the infrastructure tenant's resources.}
+                    ring: {type: string, description: Name of a group of nearby hosts the scheduler uses for placement.}
+                    address: {type: string, description: The host's private IPv4 address on the overlay network.}
+                    endpoint: {type: string, description: "WireGuard endpoint for connections from other hosts, in IPv4:51820 form."}
+              tenants:
+                type: array
+                description: Placement and networking policies for customer tenants.
+                items:
+                  type: object
+                  description: The hosts and VM configuration available to one tenant.
+                  required: [uid, pool, image, class, networks, egress]
+                  properties:
+                    uid: {type: string, description: UID of the customer tenant that submits Sandboxes.}
+                    clientCASha256: {type: string, pattern: '^[0-9a-f]{64}$', description: "SHA-256 hex digest of the enrolled client CA's exact PEM text, including line endings."}
+                    pool: {type: string, description: VirtualMachinePool name in the default namespace on each eligible host.}
+                    image: {type: string, description: Root Snapshot name the tenant can request in Sandbox spec.image.}
+                    class: {type: string, description: Hardware class the tenant must request in Sandbox spec.class.}
+                    networks: {type: object, additionalProperties: {type: string}, description: Maps each eligible host name to a private IPv4 CIDR for this tenant's guests. Ranges must not overlap.}
+                    egress: {type: string, enum: [MeshOnly, Internet, Peer, Isolated], description: "MeshOnly permits the tenant mesh and DHCP. Internet adds host NAT for public destinations. Peer permits only DHCP and the customer's WireGuard tunnel, without mesh, MCP or host NAT. Isolated permits only DHCP and disables agent services."}
+                    peer:
+                      type: object
+                      description: Specify the customer's WireGuard gateway for Peer egress. Omit it for other modes.
+                      required: [publicKey, endpoint]
+                      properties:
+                        publicKey: {type: string, description: The gateway's base64-encoded WireGuard public key.}
+                        endpoint: {type: string, description: "Gateway IPv4 address and UDP port, in IPv4:port form."}
+---
+# The scheduler projects public Sandbox and saved Snapshot results.
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata: {name: sandboxes.compute.tenon.io}
+spec:
+  group: compute.tenon.io
+  scope: Namespaced
+  managed: true
+  createOnly: true
+  names: {plural: sandboxes, singular: sandbox, kind: Sandbox, listKind: SandboxList}
+  indexes:
+  - {name: gc-sandboxes, fields: [metadata.namespace]}
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: Create a Sandbox to run a VM with a private root disk and optional data disks. Once Ready the Sandbox is never automatically recreated. Delete it to save selected disks and release the VM.
+        example:
+          metadata: {name: dev, namespace: default}
+          spec: {class: standard, image: seed, disks: [{name: work, sizeGiB: 2, save: repo-v1}]}
+        required: [spec]
+        properties:
+          spec:
+            type: object
+            description: Choose a hardware class and exactly one of image or snapshot. To change the request, delete and recreate the Sandbox.
+            required: [class]
+            oneOf:
+            - required: [image]
+            - required: [snapshot]
+            properties:
+              image: {type: string, minLength: 1, description: Name of the tenant's approved image Snapshot for a fresh root disk.}
+              snapshot: {type: string, minLength: 1, maxLength: 253, description: "Clone this Ready Snapshot in the same namespace as the root disk. The new Sandbox starts a fresh agent session."}
+              save: {type: string, minLength: 1, maxLength: 253, description: Reserve this new Snapshot name for the root disk. Deleting the Sandbox saves it.}
+              disks:
+                type: array
+                maxItems: 15
+                description: Additional disks. Each writable disk is private to this Sandbox. To keep its contents after deletion, set save and use that new Snapshot in a subsequent Sandbox.
+                items:
+                  type: object
+                  description: Choose exactly one Ready Snapshot in this namespace or a size for a blank disk.
+                  required: [name]
+                  oneOf:
+                  - required: [snapshot]
+                  - required: [sizeGiB]
+                  properties:
+                    name: {type: string, maxLength: 20, pattern: '^[a-z0-9][a-z0-9-]*$', description: Unique disk serial visible to the guest. The name root is reserved.}
+                    snapshot: {type: string, minLength: 1, maxLength: 253, description: Name of a Ready Snapshot to attach.}
+                    mode: {type: string, enum: [CopyOnWrite, ReadOnly], default: CopyOnWrite, description: CopyOnWrite gives the guest a private writable disk. ReadOnly requires a Snapshot and forbids save.}
+                    sizeGiB: {type: integer, minimum: 1, description: Size in GiB of a new blank writable disk.}
+                    save: {type: string, minLength: 1, maxLength: 253, description: Reserve a new Snapshot name for this disk on deletion. Save names must be distinct and cannot name input Snapshots.}
+              class: {type: string, minLength: 1, description: Hardware class offered to this tenant by the platform.}
+              init: {type: string, minLength: 1, maxLength: 16384, description: Shell command to run in the guest before starting an agent. Use an image with the Blip guest service.}
+          status:
+            type: object
+            description: The scheduler reports VM readiness and the agent controller reports the current session state.
+            properties:
+              phase: {type: string, enum: [Pending, Offered, Ready, Failed, Closing], description: "Pending waits for inputs or capacity. Offered is starting or recovering the selected VM. Ready confirms a running VM, attached disks and a verified IP. Check guest services separately. Failed reports a request or placement failure. Closing drains a deleted Sandbox."}
+              address: {type: string, description: The guest's IPv4 address on the tenant mesh when Ready.}
+              userspace: {type: boolean, description: The guest service answered after boot.}
+              init:
+                type: object
+                description: Result of the guest setup command. Check for exit code zero before saving a built image.
+                required: [exitCode]
+                properties:
+                  exitCode: {type: integer}
+              reason:
+                type: string
+                description: Stable code for a wait or failure. PlacementLost means the original VM is unavailable and will not be replaced. Contact an operator before deletion if you need the disks.
+                enum: [ClassUnavailable, ImageUnavailable, InvalidSource, InvalidDisk, SnapshotNotFound, SnapshotNotReady, SnapshotReplaced, InvalidSaveName, SaveNameTaken, ReservingSave, WaitingForCapacity, RetryingPlacement, SavePending, WaitingForRecovery, PlacementLost, RunnerLost, TranscriptFull, TranscriptUnavailable]
+              message: {type: string, description: Human-readable explanation of the wait or failure. Use reason for automation.}
+              sources: {type: object, additionalProperties: {type: string}, description: "Snapshot UID pinned for each disk restored from a public Snapshot, keyed by disk name including root. Children inherit these inputs."}
+              parent: {type: object, x-kubernetes-preserve-unknown-fields: true, description: "Parent Sandbox name and UID, plus this child's depth in the delegation tree."}
+              control: {type: object, x-kubernetes-preserve-unknown-fields: true, description: "Agent session state and pending requests. Wait for status.control.ready, then send the Sandbox UID and current status.control.revision with each steer request."}
+---
+# Retained independently of the VM in the Sandbox tenant.
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata: {name: transcripts.compute.tenon.io}
+spec:
+  group: compute.tenon.io
+  scope: Namespaced
+  managed: true
+  createOnly: true
+  names: {plural: transcripts, singular: transcript, kind: Transcript, listKind: TranscriptList}
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: A Transcript records a Sandbox agent's conversation and survives Sandbox deletion. The platform creates it on the first instruction. Read or follow its events subresource. Deleting the Transcript removes the stored events.
+        example:
+          metadata: {name: 54a1db1a-5d1b-4d53-a4a4-f4aa02970fc3, namespace: default}
+          spec: {sandbox: {name: dev, uid: 54a1db1a-5d1b-4d53-a4a4-f4aa02970fc3}}
+          status: {phase: Open, startedAt: '2026-03-04T10:00:00Z'}
+        required: [spec, status]
+        properties:
+          spec:
+            type: object
+            description: The platform records the Sandbox and its parent when the first instruction opens the Transcript.
+            required: [sandbox]
+            properties:
+              sandbox:
+                type: object
+                description: The Sandbox that produced this conversation.
+                required: [name, uid]
+                properties:
+                  name: {type: string, description: Sandbox name at the time of recording.}
+                  uid: {type: string, description: Sandbox UID used as the Transcript name even if the Sandbox name is reused.}
+              parent: {type: string, description: The parent Sandbox's UID links a child session to its parent's Transcript.}
+          status:
+            type: object
+            description: When recording began, the backing storage and whether the host finished recording.
+            required: [phase]
+            properties:
+              phase: {type: string, enum: [Open, Closed, Interrupted], description: "Open accepts new events. Closed means the host finished recording. Interrupted means the last events may be missing."}
+              streamRef:
+                type: object
+                description: TenonStream in this namespace pinned before the first event.
+                required: [name, uid]
+                properties:
+                  name: {type: string, minLength: 1}
+                  uid: {type: string, minLength: 1}
+              startedAt: {type: string, description: UTC time the Transcript opened in RFC 3339 format.}
+---
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata: {name: sandboxplacements.compute.tenon.io}
+spec:
+  group: compute.tenon.io
+  scope: Namespaced
+  managed: true
+  platformOnly: true
+  names: {plural: sandboxplacements, singular: sandboxplacement, kind: SandboxPlacement, listKind: SandboxPlacementList}
+  indexes:
+  - {name: gc-sandboxplacements, fields: [metadata.namespace]}
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: A platform-only record in the customer tenant. The scheduler uses it to resume a Sandbox placement after an interruption.
+        properties:
+          spec: {type: object, x-kubernetes-preserve-unknown-fields: true, description: "The offer with its exact private disks, public save names, phase and readyClaimUID pinned when first publishing Ready. Only pre-Ready rejections can retry. A Failed placement is held until Sandbox deletion."}
+---
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata: {name: sandboxattempts.compute.tenon.io}
+spec:
+  group: compute.tenon.io
+  scope: Namespaced
+  managed: true
+  platformOnly: true
+  names: {plural: sandboxattempts, singular: sandboxattempt, kind: SandboxAttempt, listKind: SandboxAttemptList}
+  indexes:
+  - {name: gc-sandboxattempts, fields: [metadata.namespace]}
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: A platform-only record the scheduler creates alongside a VirtualMachineClaim in the destination host's infrastructure tenant.
+        properties:
+          spec: {type: object, x-kubernetes-preserve-unknown-fields: true, description: "The placement offer, its phase and the claim UID once observed. The scheduler uses them to track and release the same claim across retries."}
+---
+# Mortise's platform role supplies tenant use and aggregate. Fleet watches span
+# namespaces; destination writes always use default.
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata: {name: mortise-sandboxes}
+rules:
+- apiGroups: [tenon.io]
+  resources: [tenonstreams]
+  namespaces: [default]
+  verbs: [get] # Cleanup must also be able to observe absence.
+- apiGroups: [tenon.io]
+  resources: [tenonstreams]
+  namespaces: [default]
+  verbs: [create, patch, delete]
+  labelSelector:
+    matchLabels: {compute.tenon.io/transcript: "true"}
+- apiGroups: [tenon.io]
+  resources: [tenonstreams/records]
+  namespaces: [default]
+  verbs: [get, create]
+  labelSelector:
+    matchLabels: {compute.tenon.io/transcript: "true"}
+- apiGroups: [compute.tenon.io]
+  resources: [sandboxdeployments, sandboxfabrics, sandboxattempts]
+  verbs: [get]
+- apiGroups: [compute.tenon.io]
+  resources: [virtualmachinepools, virtualmachineclaims]
+  verbs: [get, list, watch]
+- apiGroups: [compute.tenon.io]
+  resources: [virtualmachinepools]
+  namespaces: [default]
+  verbs: [patch]
+- apiGroups: [compute.tenon.io]
+  resources: [sandboxes, transcripts]
+  verbs: [get, list, watch, create, patch]
+- apiGroups: [compute.tenon.io]
+  resources: [sandboxplacements, snapshots]
+  verbs: [get, list, watch, create, patch, delete]
+- apiGroups: [compute.tenon.io]
+  resources: [sandboxattempts]
+  namespaces: [default]
+  verbs: [create, patch, delete]
+- apiGroups: [compute.tenon.io]
+  resources: [virtualmachineclaims]
+  namespaces: [default]
+  verbs: [create, delete]
+---
+apiVersion: tenon.io/v1
+kind: TenonRoleBinding
+metadata: {name: mortise-sandboxes}
+roleRef: {name: mortise-sandboxes}
+subjects:
+- {kind: Group, name: mortise}

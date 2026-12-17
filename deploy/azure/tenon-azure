@@ -1,0 +1,538 @@
+#!/usr/bin/env python3
+"""Bootstrap three Tenon seeds, obtain platform credentials or register a Kubernetes tenant."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization as pem
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+import admin
+import fleet
+from azurevm import certs, cloud, node
+
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+KEYVAULT = '2023-07-01'
+
+
+def log(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def az(*args, **kwargs):
+    raw = subprocess.check_output(['az', *args, '--subscription', cloud.CLI, '--only-show-errors', '-o', 'json'],
+                                  **kwargs)
+    return json.loads(raw) if raw.strip() else None
+
+
+def ensure_resource(config, resource_id, version, **body):
+    tags = {'tenon-deploy': config['vault']}
+    obj = cloud.get_resource(resource_id, version, tags, optional=True)
+    if obj is not None:
+        return obj
+    cloud.arm('PUT', resource_id, version, dict(location=config['location'], tags=tags, **body))
+    return cloud.get_resource(resource_id, version, tags)
+
+
+def network(config, cidrs):
+    base = config['rg_id'] + '/providers/Microsoft.Network/'
+    name = config['vault']
+    nsg = base + 'networkSecurityGroups/' + name
+    vnet = base + 'virtualNetworks/' + name
+    pip = base + 'publicIPAddresses/' + name
+    lb = base + 'loadBalancers/' + name
+    config['pool'] = lb + '/backendAddressPools/api'
+    config['egress_pool'] = lb + '/backendAddressPools/egress'
+    config['subnet'] = vnet + '/subnets/tenon'
+    ensure_resource(config, nsg, cloud.NETWORK, properties={'securityRules': [{'name': 'api', 'properties': {
+        'direction': 'Inbound', 'access': 'Allow', 'priority': 1000, 'protocol': 'Tcp',
+        'sourceAddressPrefixes': cidrs, 'sourcePortRange': '*', 'destinationAddressPrefix': '*',
+        'destinationPortRange': '6443'}}]})
+    ensure_resource(config, vnet, cloud.NETWORK, properties={
+        'addressSpace': {'addressPrefixes': ['10.42.0.0/20']}, 'subnets': [{'name': 'tenon', 'properties': {
+            'addressPrefix': '10.42.0.0/20', 'networkSecurityGroup': {'id': nsg}}}]})
+    ip = ensure_resource(config, pip, cloud.NETWORK, sku={'name': 'Standard'},
+                         properties={'publicIPAllocationMethod': 'Static', 'publicIPAddressVersion': 'IPv4'})
+    config['public_ip'] = ip['properties']['ipAddress']
+    frontend = {'id': lb + '/frontendIPConfigurations/public'}
+    pool = {'id': config['pool']}
+    ensure_resource(config, lb, cloud.NETWORK, sku={'name': 'Standard'}, properties={
+        'frontendIPConfigurations': [{'name': 'public', 'properties': {'publicIPAddress': {'id': pip}}}],
+        'backendAddressPools': [{'name': 'api'}, {'name': 'egress'}],
+        'probes': [{'name': 'ready', 'properties': {'protocol': 'Http', 'port': 8080, 'requestPath': '/readyz',
+                                                   'intervalInSeconds': 5, 'numberOfProbes': 2}}],
+        'loadBalancingRules': [{'name': 'api', 'properties': {
+            'frontendIPConfiguration': frontend, 'backendAddressPool': pool, 'probe': {'id': lb + '/probes/ready'},
+            'protocol': 'Tcp', 'frontendPort': 6443, 'backendPort': 6443, 'idleTimeoutInMinutes': 30,
+            'enableTcpReset': True, 'disableOutboundSnat': True}}],
+        'outboundRules': [{'name': 'egress', 'properties': {
+            'frontendIPConfigurations': [frontend], 'backendAddressPool': {'id': config['egress_pool']},
+            'protocol': 'All', 'allocatedOutboundPorts': 0}}]})
+    log(f"API endpoint https://{config['public_ip']}:6443")
+    if 'guest' in config:
+        internal = lb + '-extensions'
+        config['extension_pool'] = internal + '/backendAddressPools/mortise'
+        ports = {'edge': 14604, 'workers': 14605}
+        ensure_resource(config, internal, cloud.NETWORK, sku={'name': 'Standard'}, properties={
+            'frontendIPConfigurations': [{'name': 'private', 'properties': {
+                'privateIPAllocationMethod': 'Static', 'privateIPAddress': node.EXTENSION_IP,
+                'subnet': {'id': config['subnet']}}}],
+            'backendAddressPools': [{'name': 'mortise'}],
+            'probes': [{'name': k, 'properties': {'protocol': 'Tcp', 'port': p, 'intervalInSeconds': 5,
+                                                  'numberOfProbes': 2}} for k, p in ports.items()],
+            'loadBalancingRules': [{'name': k, 'properties': {
+                'frontendIPConfiguration': {'id': internal + '/frontendIPConfigurations/private'},
+                'backendAddressPool': {'id': config['extension_pool']}, 'probe': {'id': internal + '/probes/' + k},
+                'protocol': 'Tcp', 'frontendPort': p, 'backendPort': p, 'idleTimeoutInMinutes': 30,
+                'enableTcpReset': True}} for k, p in ports.items()]})
+
+
+def artifacts(config, skip_build, assets=None):
+    storage = config['rg_id'] + '/providers/Microsoft.Storage/storageAccounts/' + config['vault'].replace('-', '')
+    config['storage_id'] = storage
+    ensure_resource(config, storage, cloud.STORAGE, kind='StorageV2', sku={'name': 'Standard_LRS'}, properties={
+        'allowBlobPublicAccess': False, 'minimumTlsVersion': 'TLS1_2', 'supportsHttpsTrafficOnly': True})
+    env = dict(os.environ, AZURE_STORAGE_ACCOUNT=storage.split('/')[-1],
+               AZURE_STORAGE_KEY=cloud.storage_key(config), AZURE_STORAGE_AUTH_MODE='key')
+    for key in ('AZURE_STORAGE_CONNECTION_STRING', 'AZURE_STORAGE_SAS_TOKEN', 'AZURE_STORAGE_SERVICE_ENDPOINT'):
+        env.pop(key, None)
+    az('storage', 'container', 'create', '-n', 'binaries', env=env)
+
+    def upload(name, binary):
+        with binary.open('rb') as f:
+            digest = hashlib.file_digest(f, 'sha256').hexdigest()
+        log(f'Uploading {name} ({digest[:12]})')
+        az('storage', 'blob', 'upload', '-c', 'binaries', '-n', name + '-' + digest, '--file', str(binary),
+           '--overwrite', 'true', '--no-progress', env=env)
+        return digest
+
+    for name in ('tenon', 'mortise', 'blip'):
+        if not skip_build:
+            subprocess.run(['cargo', 'build', '--locked', '--release'], cwd=REPO / name, check=True)
+        config[name + '_sha'] = upload(name, REPO / name / 'target' / 'release' / name)
+    if assets:
+        config['assets'] = {name + '_sha': upload(name, path) for name, path in assets.items()}
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(node.bundle()[1])
+        f.flush()
+        config['azurevm_sha'] = upload('azurevm', Path(f.name))
+    return upload
+
+
+def guest_images(config, crane, upload):
+    # Docker exports need not be reproducible. Pin each *after* upload, separately
+    # from the pending trust target: building Mortise requires its server CA.
+    def pin(key, repo, build):
+        path = 'secrets/tenon-' + key
+        saved = vault_request(config, path)
+        ref = saved['value'] if saved else build()
+        if not ref.startswith(repo + '@sha256:'):
+            raise ValueError(f'unexpected {key} image reference')
+        sha = node.digest(ref.split('@sha256:', 1)[1])
+        if repo.startswith('local/'):
+            config['assets'][repo[6:] + '-rootfs_sha'] = sha
+        if not saved:
+            vault_request(config, path, {'value': ref})
+        return ref
+
+    guest = config['guest']
+    repo = guest['tag'].rsplit(':', 1)[0] if guest['tag'] else 'local/mortise'
+    config['execution_image'] = pin('execution', repo, lambda: fleet.image(config, crane, upload))
+    if 'base' in guest:
+        base = pin('base', 'local/base', lambda: fleet.rootfs(guest['base'], 'base', upload))
+        log('Base image: ' + base)
+
+
+def vault_request(config, path, body=None):
+    url = f"https://{config['vault']}.vault.azure.net/{path}?api-version=7.4"
+    try:
+        return cloud.request(cloud.VAULT, 'PUT' if body else 'GET', url, body)[0]
+    except cloud.AzureError as exc:
+        if body is None and exc.code in ('SecretNotFound', 'KeyNotFound'):
+            return None
+        raise
+
+
+def vault(config, caller, account):
+    vid = config['vault_id']
+    if config['defer_grants']:
+        if not cloud.get_resource(vid, KEYVAULT, {'tenon-deploy': config['vault']}, optional=True):
+            raise ValueError('--defer-grants requires a pre-created, tagged Key Vault')
+    else:
+        obj = ensure_resource(config, vid, KEYVAULT, properties={
+            'tenantId': account['tenantId'], 'sku': {'family': 'A', 'name': 'standard'},
+            'enableRbacAuthorization': True, 'accessPolicies': []})
+        if not obj['properties'].get('enableRbacAuthorization'):
+            raise ValueError('controller grants require an RBAC-enabled Key Vault')
+        kind = 'User' if account['user']['type'] == 'user' else 'ServicePrincipal'
+        cloud.grant(config, vid, caller, '00482a5a-887f-4fb3-b363-3b7fe8e74483', kind)  # Key Vault Administrator
+    for i in range(31):  # Wait for the new vault and RBAC propagation.
+        try:
+            return vault_request(config, 'secrets/tenon-cluster')
+        except cloud.AzureError as exc:
+            if exc.status != 403 or i == 30 or config['defer_grants']:
+                raise
+            time.sleep(5)
+
+
+def trust(config, pending):
+    # Only an interrupted bootstrap needs a local checkpoint. Never place the temporary
+    # system:masters private key on a seed, in the vault or in a permanent kubeconfig.
+    if pending.exists():
+        saved = json.loads(pending.read_text())
+        if saved['target'] != config:
+            raise ValueError(f'bootstrap settings differ from {pending}')
+        config.update(saved['trust'])
+        return saved['bootstrap']
+
+    target = config.copy()
+    domains = ['server', 'client', 'peer']
+    if 'guest' in config:
+        domains.extend(['edge', 'worker'])
+    for domain in domains:
+        path = f'keys/tenon-{domain}'
+        key = vault_request(config, path)
+        if not key:
+            url = f"https://{config['vault']}.vault.azure.net/{path}/create?api-version=7.4"
+            key, _ = cloud.request(cloud.VAULT, 'POST', url, {
+                'kty': 'RSA', 'key_size': 2048, 'key_ops': ['sign', 'verify']})
+        config[domain + '_key_id'] = key['key']['kid']
+        signer = cloud.signer(config, domain)
+        config[domain + '_ca'] = certs.issue(signer, signer.public(), domain).decode()
+    config['ssh'] = rsa.generate_private_key(65537, 2048).public_key().public_bytes(
+        pem.Encoding.OpenSSH, pem.PublicFormat.OpenSSH).decode()
+    config['workload_key'] = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+        pem.Encoding.PEM, pem.PrivateFormat.PKCS8, pem.NoEncryption()).decode()
+    config['controller_id'] = str(uuid.uuid4())
+    with tempfile.TemporaryDirectory() as temp:
+        def openssl(*argv):
+            subprocess.run(['openssl', *argv], cwd=temp, check=True, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+
+        openssl('req', '-new', '-x509', '-nodes', '-newkey', 'rsa:2048', '-keyout', 'ca.key', '-days', '1',
+                '-subj', '/CN=tenon-bootstrap', '-addext', 'basicConstraints=critical,CA:TRUE', '-out', 'ca.crt')
+        openssl('req', '-new', '-nodes', '-newkey', 'rsa:2048', '-keyout', 'boot.key', '-out', 'boot.csr',
+                '-subj', '/CN=bootstrap/O=system:masters', '-addext', 'extendedKeyUsage=clientAuth')
+        openssl('x509', '-req', '-in', 'boot.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', '-days', '1',
+                '-copy_extensions', 'copy', '-out', 'boot.crt')
+        config['bootstrap_ca'] = (Path(temp) / 'ca.crt').read_text()
+        boot = [(Path(temp) / name).read_text() for name in ('boot.crt', 'boot.key')]
+    pending.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with pending.open('x') as f:
+        json.dump(dict(target=target, trust={k: v for k, v in config.items() if k not in target}, bootstrap=boot), f)
+    return boot
+
+
+def identity(config, *, refresh=False):
+    rid = config['rg_id'] + '/providers/Microsoft.ManagedIdentity/userAssignedIdentities/' + config['vault']
+    obj = cloud.arm('GET', rid, cloud.IDENTITY)
+    if not obj and not refresh:
+        obj = cloud.arm('PUT', rid, cloud.IDENTITY, {'location': config['location'],
+                        'tags': {'tenon-deploy': config['vault']}})
+    if not obj or (obj.get('tags') or {}).get('tenon-deploy') != config['vault']:
+        raise ValueError('unowned managed identity')
+    config.update(identity_id=rid, client_id=obj['properties']['clientId'], replicas=len(node.SEEDS))
+    signer = cloud.signer(config, 'client')
+    root = signer.public()
+    certs.verify_ca(root, 'client', config['client_ca'].encode())
+    for n in range(config['replicas']):
+        path = f'secrets/tenon-replica-{n}'
+        old = vault_request(config, path)
+        if refresh or not old:
+            previous = json.loads(old['value']) if old else None
+            leaves = certs.clients(signer, root, n, config['controller_id'], previous)
+            vault_request(config, path, {'value': json.dumps(leaves)})
+    worker = None
+    if 'worker_ca' in config:
+        worker = cloud.signer(config, 'worker')
+        worker_root = worker.public()
+        certs.verify_ca(worker_root, 'worker', config['worker_ca'].encode())
+        config['hosts'] = {}
+
+    # Issue slot-specific credentials under the deployer, never granting the
+    # managed identity access to the platform client CA. Preserve pins on retry.
+    def credentials(role, start, limit):
+        name = f'{role}-{start // node.SLOTS_PER_SECRET}'
+        path = 'secrets/tenon-' + name
+        old = vault_request(config, path)
+        if old and not refresh:
+            return name, json.loads(old['value'])
+        batch = json.loads(old['value']) if old else {}
+        for n in range(start, min(start + node.SLOTS_PER_SECRET, limit)):
+            if role == 'mortise' and n < len(node.SEEDS):
+                continue
+            slot = f'{role}-{n}'
+            cn = f'{role}:{slot}'
+            entry = batch.setdefault(slot, {})
+            entry['client'] = certs.client(signer, root, cn, previous=entry.get('client'))
+            if role == 'blip' and 'worker' not in batch[slot]:
+                if refresh:
+                    raise RuntimeError(f'cannot restore pinned worker identity for {slot}')
+                batch[slot]['worker'] = certs.client(worker, worker_root, cn, 'worker')
+        vault_request(config, path, {'value': json.dumps(batch)})
+        return name, batch
+
+    config['slot_secrets'] = []
+    with ThreadPoolExecutor(4) as pool:
+        futures = []
+        controllers = config['pools'].get('mortise', {}).get('replicas', 0)
+        counts = {'mortise': len(node.SEEDS) + controllers if controllers else 0, 'blip': config.get('capacity', 0)}
+        for role, count in counts.items():
+            for start in range(0, count, node.SLOTS_PER_SECRET):
+                futures.append(pool.submit(credentials, role, start, count))
+        for future in futures:
+            name, batch = future.result()
+            config['slot_secrets'].append(name)
+            for host, pair in batch.items():
+                if 'worker' in pair:
+                    cert = x509.load_pem_x509_certificate(pair['worker']['crt'].encode())
+                    config['hosts'][host] = {'pin': cert.fingerprint(hashes.SHA256()).hex()}
+    cloud.grant_controller(config, obj['properties']['principalId'])
+
+
+def resource(kind, name, **spec):
+    return json.dumps({'apiVersion': 'azure.tenon.io/v1alpha1', 'kind': kind,
+                       'metadata': {'name': name}, 'spec': spec})
+
+
+def release(config, name, **extra):
+    return resource('AzureRelease', name, tenon=config['tenon_sha'], mortise=config['mortise_sha'],
+                    blip=config['blip_sha'], azurevm=config['azurevm_sha'], **extra)
+
+
+def rollout_api(config, apply):
+    apply((HERE / 'manifests/trd.yaml').read_text())
+    apply((HERE / 'manifests/rollout.yaml').read_text())
+    apply(release(config, 'bootstrap'))
+    for role, spec in config['pools'].items():
+        apply(resource('AzureVMPool', role, role=role, **spec))
+    apply(resource('AzureControlPlane', 'default', bootstrap='bootstrap', release='bootstrap',
+                   blipCapacity=config.get('capacity', 0)))
+
+
+def install_api(config, boot, admins):
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / 'bootstrap.json'
+        path.write_text(json.dumps(admin.config(config['public_ip'], config['server_ca'], *boot)))
+        kubectl = ['kubectl', '--kubeconfig', str(path), '--request-timeout=10s']
+        for _ in range(60):
+            if not subprocess.run([*kubectl, 'get', '--raw', '/apis'], capture_output=True).returncode:
+                break
+            time.sleep(3)
+        else:
+            raise RuntimeError('Tenon API unreachable; check --allowed-cidr and seed health')
+
+        def apply(text):
+            subprocess.run([*kubectl, 'apply', '--validate=false', '-f', '-'], input=text, text=True,
+                           stdout=sys.stderr, check=True)
+
+        platform = (HERE / 'manifests/platform.yaml').read_text()
+        users = '\n'.join(f'- {{kind: User, name: "entra:{oid}"}}' for oid in sorted(admins))
+        apply(platform.replace('@SUBJECTS@', users).replace('@CONTROLLER@', 'entra:' + config['controller_id']))
+        if 'guest' in config:
+            fleet.install(config, path)
+        else:
+            apply((REPO / 'tenon/deploy/keepalive.yaml').read_text())
+            apply((REPO / 'mortise/deploy/trd.yaml').read_text())
+            apply((REPO / 'mortise/deploy/rbac.yaml').read_text())
+        rollout_api(config, apply)
+
+
+def up(args, account):
+    assets = fleet.assets(args)
+    caller = admin.caller_oid()
+    config = dict(rg_id=args.rg_id, vault=args.vault, location=args.location, defer_grants=args.defer_grants,
+                  vault_id=args.rg_id + '/providers/Microsoft.KeyVault/vaults/' + args.vault,
+                  image='Canonical:ubuntu-24_04-lts:server:latest', groups=args.groups, cells=args.cells,
+                  cores=1, size=args.node_size, cidrs=args.allowed_cidr, **args.fleet)
+    if vault(config, caller, account):
+        raise ValueError('this cluster is already bootstrapped; run kubeconfig or edit AzureVMPool objects')
+    seed = args.rg_id + '/providers/Microsoft.Compute/virtualMachines/tenon-0'
+    if not args.pending.exists() and cloud.arm('GET', seed, cloud.COMPUTE):
+        raise ValueError('seed already exists; resume with the original pending bootstrap state')
+    with ThreadPoolExecutor(2) as pool:
+        binaries = pool.submit(artifacts, config, args.skip_build, assets)
+        network(config, args.allowed_cidr)
+        upload = binaries.result()
+    boot = trust(config, args.pending)
+    if assets:
+        guest_images(config, assets.get('crane'), upload)
+    identity(config)
+    log('Starting three seeds')
+    with ThreadPoolExecutor(len(node.SEEDS)) as pool:
+        futures = [pool.submit(node.ensure_node, config, n, args.node_size, f'seed-{n}') for n in range(len(node.SEEDS))]
+        for n, future in enumerate(futures):
+            log(f'tenon-{n}: {future.result()}')
+    install_api(config, boot, {caller, *args.admin})
+    connection = {k: config[k] for k in ('public_ip', 'server_ca', 'client_ca', 'client_key_id', 'worker_ca',
+                                         'worker_key_id', 'capacity', 'pools', 'controller_id', 'defer_grants') if k in config}
+    vault_request(config, 'secrets/tenon-cluster', {'value': json.dumps(connection)})
+    args.pending.unlink()
+    path = admin.kubeconfig(args.vault)
+    subprocess.run(['kubectl', '--kubeconfig', str(path), 'get', 'azurevmpools'], check=True, stdout=sys.stderr)
+    print(path)
+
+
+def existing(args):
+    config = dict(vault=args.vault, rg_id=args.rg_id,
+                  vault_id=args.rg_id + '/providers/Microsoft.KeyVault/vaults/' + args.vault)
+    vault = cloud.get_resource(config['vault_id'], KEYVAULT, {'tenon-deploy': args.vault})
+    config['location'] = vault['location']
+    config.update(json.loads(vault_request(config, 'secrets/tenon-cluster')['value']))
+    return config, admin.kubeconfig(args.vault)
+
+
+def publish(args):
+    config, kube = existing(args)
+    artifacts(config, args.skip_build)
+    print(admin._kubectl(kube, 'create', '--validate=false', '-f', '-',
+                         stdin=release(config, args.release, **{'from': args.compatible_from})))
+
+
+def refresh(args):
+    config, kube = existing(args)
+    # Stage the next leaves before rollout's 30-day renewal window. Also
+    # provision credentials for newly requested global controller replicas.
+    pools = json.loads(admin._kubectl(kube, 'get', 'azurevmpools', '-o', 'json'))['items']
+    for pool in pools:
+        spec = pool['spec']
+        if spec['role'] == 'mortise':
+            config['pools']['mortise'] = spec
+    identity(config, refresh=True)
+
+
+def down(args):
+    config = dict(rg_id=args.rg_id, defer_grants=args.defer_grants)
+
+    def resources():
+        # Match the full case-insensitive ARM type, including its provider.
+        return [dict(r, type=r['type'].lower()) for r in az('resource', 'list', '-g', args.resource_group)
+                if (r.get('tags') or {}).get('tenon-deploy') == args.vault]
+
+    def delete(obj):
+        log('Deleting ' + obj['name'])
+        az('resource', 'delete', '--ids', obj['id'])
+
+    # Stop all replicas first, including any renamed successors.
+    initial = resources()
+    identity_type = 'microsoft.managedidentity/userassignedidentities'
+    vm_type = 'microsoft.compute/virtualmachines'
+    for obj in initial:
+        if obj['type'] == identity_type:
+            identity = cloud.arm('GET', obj['id'], cloud.IDENTITY)
+            if identity:
+                cloud.grant_controller(config, identity['properties']['principalId'], remove=True)
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(delete, [r for r in initial if r['type'] == vm_type
+                               and (r.get('tags') or {}).get('tenon-uid', '').startswith('seed-')]))
+        list(pool.map(delete, [r for r in resources() if r['type'] == vm_type]))
+        remaining = resources()
+        for kinds in (['microsoft.network/networkinterfaces', 'microsoft.compute/disks'],
+                      ['microsoft.network/loadbalancers'], ['microsoft.network/virtualnetworks'],
+                      ['microsoft.network/publicipaddresses', 'microsoft.network/networksecuritygroups',
+                       'microsoft.storage/storageaccounts', 'microsoft.keyvault/vaults', identity_type]):
+            list(pool.map(delete, [r for r in remaining if r['type'] in kinds]))
+    if args.pending.exists() and json.loads(args.pending.read_text())['target']['rg_id'].lower() == args.rg_id.lower():
+        args.pending.unlink()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    create = commands.add_parser('up', help='bootstrap a new control plane in an existing resource group')
+    create.add_argument('--location', required=True, help='Azure region with three availability zones')
+    create.add_argument('--allowed-cidr', type=lambda x: str(ipaddress.IPv4Network(x)), action='append',
+                        required=True, help='source for the public API; repeat for other networks')
+    create.add_argument('--node-size', default='Standard_D4ds_v5')
+    create.add_argument('--groups', type=int, default=24)
+    create.add_argument('--cells', type=int, help='default: 3 with Blip, 1 otherwise')
+    create.add_argument('--admin', type=uuid.UUID, action='append', default=[], help='additional Entra object ID')
+    create.add_argument('--skip-build', action='store_true', help='use existing Linux amd64 release binaries')
+    create.add_argument('--defer-grants', action='store_true', help='use a preconfigured vault and assign Azure roles externally')
+    fleet.arguments(create)
+    kube = commands.add_parser('kubeconfig', help='write a fresh one-hour admin kubeconfig and print its path')
+    upload = commands.add_parser('publish', help='publish an immutable AzureRelease without activating it')
+    upload.add_argument('--release', required=True)
+    upload.add_argument('--compatible-from', required=True, help='certified compatible source release')
+    upload.add_argument('--skip-build', action='store_true')
+    renew = commands.add_parser('refresh', help='stage new 90-day service clients in Key Vault for automated pickup')
+    tenant = commands.add_parser('tenant', help='manage tenant access').add_subparsers(dest='action', required=True)
+    add = tenant.add_parser('add', help='enroll an Entra directory or Kubernetes front proxy')
+    add.add_argument('--kubeconfig', type=Path, help='target Kubernetes cluster admin kubeconfig')
+    add.add_argument('--client-id', type=uuid.UUID, help='shared Joinery public application ID')
+    add.add_argument('--cell', type=int)
+    add.add_argument('--storage-mb', type=int)
+    add.add_argument('--objects', type=int)
+    grant = tenant.add_parser('grant', help='grant a user access and print their exec kubeconfig')
+    revoke = tenant.add_parser('revoke', help='remove the user grants in one tenant')
+    for command in (add, grant, revoke):
+        command.add_argument('name')
+        command.add_argument('--directory', type=uuid.UUID, required=command != add, help='Entra directory ID')
+        if command != add:
+            command.add_argument('--user', type=uuid.UUID, required=True, help='user object ID in this directory')
+    destroy = commands.add_parser('down', help='delete the tagged deployment, including all disks')
+    destroy.add_argument('--yes', action='store_true', required=True)
+    destroy.add_argument('--defer-grants', action='store_true', help='remove Azure roles externally')
+    for command in (create, destroy, kube, add, grant, revoke, upload, renew):
+        command.add_argument('--vault', required=True, help='Key Vault name identifying this deployment')
+        command.add_argument('--subscription', help='Azure subscription (defaults to current)')
+    for command in (create, destroy, upload, renew):
+        command.add_argument('--resource-group', '-g', required=True)
+    args = parser.parse_args()
+    if not re.fullmatch(r'[a-z][a-z0-9-]{1,22}[a-z0-9]', args.vault) or '--' in args.vault:
+        parser.error('expected a lowercase Key Vault name')
+    if args.command == 'up':
+        args.fleet = fleet.configure(args)
+        if args.cells is None:
+            args.cells = 3 if args.blip_replicas else 1
+        if not 1 <= args.cells <= min(args.groups, 256) or args.groups >= 2**24:
+            parser.error('expected 1..256 cells and at least that many groups (< 2^24)')
+        args.admin = [str(oid) for oid in args.admin]
+
+    account = ['az', 'account', 'show', '--only-show-errors', '-o', 'json']
+    if args.subscription:
+        account += ['--subscription', args.subscription]
+    account = json.loads(subprocess.check_output(account))
+    cloud.CLI = account['id']
+    if args.command in ('up', 'down', 'publish', 'refresh'):
+        os.umask(0o077)
+        args.rg_id = f'/subscriptions/{cloud.CLI}/resourceGroups/{args.resource_group}'
+        args.pending = Path.home() / '.local/state/tenon-azure' / (args.vault + '.pending')
+        if args.command == 'up':
+            up(args, account)
+        elif args.command == 'publish':
+            publish(args)
+        elif args.command == 'refresh':
+            refresh(args)
+        else:
+            down(args)
+    elif args.command == 'kubeconfig':
+        print(admin.kubeconfig(args.vault))
+    elif args.action == 'add':
+        admin.tenant_add(args.vault, args.name, args.kubeconfig, args.cell, args.storage_mb, args.objects,
+                         directory=args.directory, client_id=args.client_id)
+    else:
+        login = admin.tenant_access(args.vault, args.name, args.directory, args.user, revoke=args.action == 'revoke')
+        if login:
+            print(json.dumps(login, indent=2))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f'tenon-azure: {error}')

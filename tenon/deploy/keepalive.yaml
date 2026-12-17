@@ -1,0 +1,37 @@
+# A lease: its holder writes renewTime (RFC 3339, the holder's clock) every heartbeat, and is gone
+# if that is more than durationSeconds ago. Blip renews <node>.
+# Mortise renews one per process and claims shards with others, keeping in state what the next
+# holder of a shard resumes from. Readers that can't trust clocks instead time how long
+# resourceVersion has not changed.
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata:
+  name: keepalives.coordination.tenon.io
+spec:
+  group: coordination.tenon.io
+  managed: true
+  scope: Cluster
+  names: {plural: keepalives, singular: keepalive, kind: Keepalive, listKind: KeepaliveList}
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: A lease for reporting heartbeats or claiming a shard. Blip renews one per node and Mortise renews one per process.
+        example:
+          metadata: {name: host-a}
+          spec:
+            holder: host-a
+            renewTime: '2026-03-04T10:00:00Z'
+            durationSeconds: 30
+        properties:
+          spec:
+            type: object
+            description: The lease holder, heartbeat and saved state. A shard claim relies on the holder's process heartbeat instead of a separate renewal.
+            properties:
+              holder: {type: string, description: Name of the node or process holding the lease. An empty name releases a shard claim.}
+              renewTime: {type: string, description: "Time of the last heartbeat in RFC 3339 format, according to the holder's clock."}
+              durationSeconds: {type: integer, description: Seconds without a heartbeat before readers consider the holder inactive.}
+              state: {type: object, x-kubernetes-preserve-unknown-fields: true, description: "Data saved by the holder, such as Blip's host identity or Mortise's checkpoint for the next shard holder."}

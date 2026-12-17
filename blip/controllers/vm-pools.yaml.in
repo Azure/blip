@@ -1,0 +1,214 @@
+# Pools of VMs parked in the shim (see ../shim), handed out by claims: the resources, a Mortise
+# Controller (see ../../mortise) that serves them, and the access it needs.
+#
+# A VirtualMachinePool keeps parkedPerHost VMs running on every ready BlipHost it selects, each
+# with a NetworkInterface whose address it picks from its network. A VirtualMachineClaim names
+# disks, each from a Snapshot or blank. The Controller binds it to a parked VM on the host that
+# holds most of those Snapshots (the root's above all), requests any missing readers, makes the
+# claim's Volumes and plugs them in, the root last, so that the VM goes on into it. Deleting the
+# claim stops the VM, cleanly within gracePeriodSeconds or else killed, saves the disks that say
+# so as Snapshots on the VM's host and on copies - 1 others (those that hold the disk's own
+# Snapshot first). Striped disks inherit the source's striping policy unless sandboxStriping
+# selects OnDemand for all saves. Once saved, the
+# controller removes the VM, its interface and Volumes. At grace 0 the VMM is killed at
+# once; a claim that saves a disk gets a short positive grace instead when the pool's grace is
+# explicitly 0. Start each new claim from the last save and keep that Snapshot available
+# through distribution so Blip can reuse compatible local blocks on each host.
+#
+# In a sandbox pool, an unbound scheduler attempt can fail after a short wait if the host
+# is full. The scheduler closes and fences that attempt before offering the Sandbox elsewhere.
+#
+# Only the Controller sets hosts.compute.tenon.io/ labels, which place Snapshots on hosts.
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata:
+  name: virtualmachinepools.compute.tenon.io
+spec:
+  group: compute.tenon.io
+  managed: true
+  platformOnly: true
+  scope: Namespaced
+  names: {plural: virtualmachinepools, singular: virtualmachinepool, kind: VirtualMachinePool, listKind: VirtualMachinePoolList}
+  indexes:
+  - {name: gc-virtualmachinepools, fields: [metadata.namespace]}
+  immutableFields: [spec.sandboxTenantUID]
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: A VirtualMachinePool keeps VMs running on selected hosts. Each parked VM waits in a boot shim for a VirtualMachineClaim to supply its disks.
+        example:
+          metadata: {name: small, namespace: apps}
+          spec:
+            parkedPerHost: 1
+            network: {cidr: 10.42.0.0/24}
+            resources: {cpus: 1, memoryMiB: 512}
+            boot:
+              kernel: {url: https://example.org/vmlinuz}
+              initramfs: {url: https://example.org/shim.cpio}
+              cmdline: console=ttyS0 blip.root=root rw
+        properties:
+          spec:
+            type: object
+            description: Where to park VMs, how to boot them and how to handle claim deletion.
+            required: [network, resources, boot]
+            properties:
+              hostSelector: {type: object, additionalProperties: {type: string}, description: "Labels a BlipHost must match to join the pool. An empty selector matches all hosts."}
+              sandboxTenantUID: {type: string, minLength: 1, description: "Immutable UID of the customer TenonTenant served by this sandbox pool. Omit for internal pools without sandbox placement."}
+              sandboxImage: {type: string, minLength: 1, description: "Root Snapshot for a single-host sandbox pool. It must be readable locally or through a published stripe."}
+              sandboxStriping: {type: boolean, description: "Use OnDemand striping for every disk saved by this sandbox pool, including blank disks and clones of unstriped seeds. Requires a demand-capable host and the fabric storage controller."}
+              sandboxClass: {type: string, minLength: 1, description: "Hardware class the scheduler matches against Sandbox requests."}
+              parkedPerHost: {type: integer, minimum: 0, default: 1, description: "Number of unclaimed VMs to keep running on each selected, ready compute host. Set to 0 to stop parking VMs."}
+              copies: {type: integer, minimum: 1, default: 1, description: "Target number of hosts for an unstriped save, including the VM's host. Replication to other hosts is asynchronous."}
+              gracePeriodSeconds:
+                type: integer
+                minimum: 0
+                description: >-
+                  Seconds to allow for guest shutdown on claim deletion. Omit to use the agent's timeout or set to 0 to stop immediately.
+                  If the claim saves a disk, an omitted or zero timeout gives the guest 5 seconds.
+              network:
+                type: object
+                description: Settings for the NetworkInterface created for each parked VM.
+                required: [cidr]
+                properties:
+                  cidr: {type: string, description: "IPv4 subnet from which the pool assigns guest addresses, for example 10.42.0.0/24."}
+                  dns: {type: array, items: {type: string}, description: "IPv4 addresses of DNS servers supplied to each guest."}
+              resources: {type: object, x-kubernetes-preserve-unknown-fields: true, description: "Per-VM resources in `VirtualMachine.spec.resources` format, including `cpus` and `memoryMiB`."}
+              boot: {type: object, x-kubernetes-preserve-unknown-fields: true, description: "`VirtualMachine.spec.boot` settings: a kernel, the shim as `initramfs` and `blip.root=root` in `cmdline`."}
+          status:
+            type: object
+            description: Latest pool health and capacity reported to the scheduler.
+            properties:
+              healthy:
+                type: boolean
+                description: >-
+                  True when parking is enabled, at least one host is eligible and the network has no address conflict.
+                  Sandbox pools also require a readable image and no CPU or memory overcommit.
+              parked: {type: integer, description: "Number of running, unclaimed VMs with ready interfaces. Sandbox pools count only VMs available for binding."}
+              claimed: {type: integer, description: "Number of VMs bound to claims, including those still attaching disks."}
+              backlog: {type: integer, description: "Number of claims waiting for a VM."}
+              localImages: {type: array, items: {type: string}, default: [], description: "Contains the root Snapshot this sandbox pool can serve, including a remote striped image. Empty otherwise."}
+              heartbeat: {type: integer, description: "Time of the last pool status refresh in Unix seconds."}
+---
+# A VM from a pool in the same namespace, with the given disks.
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata:
+  name: virtualmachineclaims.compute.tenon.io
+spec:
+  group: compute.tenon.io
+  managed: true
+  platformOnly: true
+  scope: Namespaced
+  names: {plural: virtualmachineclaims, singular: virtualmachineclaim, kind: VirtualMachineClaim, listKind: VirtualMachineClaimList}
+  immutableFields: [spec.init]
+  indexes:
+  - {name: gc-virtualmachineclaims, fields: [metadata.namespace]}
+  - {name: pool, fields: [metadata.namespace, spec.pool]}
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: A VirtualMachineClaim requests a parked VM and supplies its disks. Delete the claim to stop the VM and save selected disks as Snapshots.
+        example:
+          metadata: {name: worker, namespace: apps}
+          spec:
+            pool: small
+            disks:
+            - {name: root, snapshot: busybox, save: next-root}
+        properties:
+          spec:
+            type: object
+            description: Pool to draw from and disks to attach to the VM.
+            required: [pool, disks]
+            properties:
+              pool: {type: string, description: "Name of the VirtualMachinePool in this namespace. Fixed when the claim is created."}
+              init: {type: string, minLength: 1, maxLength: 16384, description: "Shell command the guest runs before ACP. Fixed at creation. Do not include secrets."}
+              disks:
+                type: array
+                minItems: 1
+                maxItems: 16
+                description: Disks to attach. Name one disk root. The controller attaches it last. The list is fixed once the claim binds to a VM.
+                items:
+                  type: object
+                  description: Specify exactly one of snapshot and sizeGiB for each disk.
+                  required: [name]
+                  properties:
+                    name: {type: string, maxLength: 20, description: "Disk serial number visible to the guest. Use a unique name with only lowercase letters, digits and hyphens."}
+                    snapshot: {type: string, description: "Name of a Snapshot in this namespace to clone instead of creating a blank disk."}
+                    sizeGiB: {type: integer, minimum: 1, description: "Size in GiB of a blank disk. Omit when cloning a Snapshot."}
+                    readOnly: {type: boolean, description: "Prevent the guest from writing to the disk. Defaults to writable."}
+                    save:
+                      type: string
+                      minLength: 1
+                      description: >-
+                        Name of the Snapshot to create on claim deletion. It must differ from every input Snapshot and other save on the claim.
+                        Striped saves inherit the source width and cache policy unless the pool sets sandboxStriping. Deletion waits for the local save or, for striped disks, both mirrors.
+          status:
+            type: object
+            description: Current VM assignment and progress through binding and release.
+            properties:
+              phase: {type: string, enum: [Pending, Ready, Releasing, Failed], description: "Claim lifecycle stage. Ready means the VM is running with its disks attached and its interface ready. Check application readiness separately."}
+              userspace: {type: boolean, description: "The bound VM's guest bootstrap service has reported in. Does not imply init success or application readiness."}
+              init:
+                type: object
+                description: Result reported by the guest when the requested command exits.
+                required: [exitCode]
+                properties:
+                  exitCode: {type: integer, minimum: 0, maximum: 255, description: "Shell exit status. Zero means success."}
+              virtualMachine: {type: string, description: "Name of the VirtualMachine bound to the claim."}
+              node: {type: string, description: "Name of the BlipHost assigned to the VM."}
+              address: {type: string, description: "Guest IPv4 address from the VM's NetworkInterface."}
+              message: {type: string, description: "Reason the claim is waiting, releasing resources or failing."}
+---
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata:
+  name: mortise-vm-pools
+rules:
+- apiGroups: [compute.tenon.io]
+  resources: [virtualmachinepools, virtualmachineclaims]
+  verbs: [get, list, watch, patch]
+- apiGroups: [compute.tenon.io]
+  resources: [virtualmachines, networkinterfaces, volumes]
+  verbs: [get, list, watch, create, patch, delete]
+- apiGroups: [compute.tenon.io]
+  resources: [snapshots]
+  verbs: [get, list, watch, create, patch]
+- apiGroups: [compute.tenon.io]
+  resources: [bliphosts]
+  verbs: [get, list, watch]
+labelRules:
+- {labelKeys: ["hosts.compute.tenon.io/*"], verbs: [set]}
+---
+apiVersion: tenon.io/v1
+kind: TenonRoleBinding
+metadata:
+  name: mortise-vm-pools
+roleRef: {name: mortise-vm-pools}
+subjects:
+- {kind: Group, name: mortise}
+---
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata:
+  name: vm-pools
+spec:
+  perTenant: true
+  tenantSelector: {blip.tenon.io/infrastructure: "true"}
+  cellReplay: true
+  watches:
+  - {name: claims, apiVersion: compute.tenon.io/v1alpha1, resource: virtualmachineclaims, scope: all}
+  - {name: pools, apiVersion: compute.tenon.io/v1alpha1, resource: virtualmachinepools, scope: all}
+  - {name: vms, apiVersion: compute.tenon.io/v1alpha1, resource: virtualmachines, selector: compute.tenon.io/pool, scope: all}
+  - {name: volumes, apiVersion: compute.tenon.io/v1alpha1, resource: volumes, selector: compute.tenon.io/pool, scope: all}
+  - {name: ifaces, apiVersion: compute.tenon.io/v1alpha1, resource: networkinterfaces, selector: compute.tenon.io/pool, scope: all}
+  - {name: snapshots, apiVersion: compute.tenon.io/v1alpha1, resource: snapshots, scope: all}
+  - {name: hosts, apiVersion: compute.tenon.io/v1alpha1, resource: bliphosts, scope: all}
+  script: |

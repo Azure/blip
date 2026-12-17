@@ -1,0 +1,113 @@
+# Private to the platform. One projection per node, including nodes with no
+# guest networks. The node role can only read its own projection.
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata: {name: blipnodenetworks.compute.tenon.io}
+spec:
+  group: compute.tenon.io
+  scope: Cluster
+  names: {plural: blipnodenetworks, singular: blipnodenetwork, kind: BlipNodeNetwork, listKind: BlipNodeNetworkList}
+  immutableFields: ["metadata.labels['compute.tenon.io/node']", spec.host]
+  indexes:
+  - {name: node, fields: ["metadata.labels['compute.tenon.io/node']"]}
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: Local mesh policy and verified neighbor keys projected by blip-fabric.
+        required: [spec, status]
+        properties:
+          spec:
+            type: object
+            required: [generation, host, peers, tenants, managed, hosts]
+            properties:
+              generation: {type: string, minLength: 1, description: UID of the active SandboxFabric root.}
+              host:
+                type: object
+                required: [name, uid, address]
+                properties:
+                  name: {type: string, minLength: 1}
+                  uid: {type: string, minLength: 1, description: Infrastructure tenant UID.}
+                  address: {type: string}
+              peers:
+                type: array
+                description: Direct probe and tenant neighbors in stable key order.
+                items:
+                  type: object
+                  required: [name, address, endpoint]
+                  properties:
+                    name: {type: string, minLength: 1}
+                    address: {type: string}
+                    endpoint: {type: string}
+              tenants:
+                type: array
+                description: Networks with a local slice. Peer and Isolated include only the local subnet.
+                items:
+                  type: object
+                  required: [networks, egress]
+                  properties:
+                    networks: {type: object, additionalProperties: {type: string}}
+                    egress: {type: string, enum: [MeshOnly, Internet, Peer, Isolated]}
+                    peer:
+                      type: object
+                      required: [publicKey, endpoint]
+                      properties:
+                        publicKey: {type: string}
+                        endpoint: {type: string}
+              managed:
+                type: array
+                description: Disjoint inclusive IPv4 integer ranges covering all reserved addresses.
+                items: {type: array, minItems: 2, maxItems: 2, items: {type: integer, minimum: 0, maximum: 4294967295}}
+              hosts:
+                type: array
+                description: Overlay host addresses in the same compact range format.
+                items: {type: array, minItems: 2, maxItems: 2, items: {type: integer, minimum: 0, maximum: 4294967295}}
+          status:
+            type: object
+            required: [publicKey, keys]
+            properties:
+              publicKey: {type: string, description: Local key checked against all customer gateways or empty to withhold grants.}
+              keys:
+                type: array
+                description: One key per spec.peers entry. An empty key withdraws that peer.
+                items: {type: string}
+---
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata: {name: blip-fabric}
+rules:
+- apiGroups: [tenon.io]
+  resources: [tenontenants]
+  verbs: [aggregate]
+- apiGroups: [compute.tenon.io]
+  resources: [bliphosts]
+  verbs: [list, watch]
+- apiGroups: [compute.tenon.io]
+  resources: [sandboxdeployments, sandboxfabrics]
+  verbs: [get]
+- apiGroups: [compute.tenon.io]
+  resources: [blipnodenetworks]
+  verbs: [get, create, patch]
+---
+apiVersion: tenon.io/v1
+kind: TenonRoleBinding
+metadata: {name: blip-fabric}
+roleRef: {name: blip-fabric}
+subjects:
+- {kind: Group, name: mortise}
+---
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: blip-fabric}
+spec:
+  fleet: true
+  homeShard: 2
+  watches:
+  - {name: bliphosts, scope: all, apiVersion: compute.tenon.io/v1alpha1, resource: bliphosts}
+  - {name: sandboxdeployments, scope: all, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxdeployments, passive: true}
+  - {name: sandboxfabrics, scope: all, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxfabrics, passive: true}
+  - {name: blipnodenetworks, scope: all, apiVersion: compute.tenon.io/v1alpha1, resource: blipnodenetworks, passive: true}
+  script: |

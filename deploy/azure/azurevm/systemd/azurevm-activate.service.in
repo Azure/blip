@@ -1,0 +1,14 @@
+[Unit]
+Description=Finish or recover a pending AzureVM controller update
+ConditionPathExists=/opt/tenon/pending
+After=network-online.target azurevm.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/tenon/activate
+TimeoutStartSec=240
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,6 @@
+target/
+/tests/corpus/
+/tests/artifacts/
+/tests/jepsen/jepsen
+/tests/jepsen/jproxy
+__pycache__/

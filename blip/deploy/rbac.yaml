@@ -1,0 +1,73 @@
+# Platform RBAC: replace NODE and the user blip:NODE for each agent.
+# Sandbox setup substitutes HOST_UID from this host's Tenon registration.
+# Bootstrap by name; watch only this node's platform network projection.
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata:
+  name: blip-NODE
+rules:
+- apiGroups: [tenon.io]
+  resources: [tenontenants]
+  verbs: [use]
+  resourceNames: ["HOST_UID"]
+- apiGroups: [compute.tenon.io]
+  resources: [blipnodenetworks]
+  verbs: [get]
+  resourceNames: [NODE]
+- apiGroups: [compute.tenon.io]
+  resources: [blipnodenetworks]
+  verbs: [list, watch]
+  labelSelector:
+    matchLabels: {compute.tenon.io/node: NODE}
+- apiGroups: [compute.tenon.io]
+  resources: [sandboxattempts, virtualmachineclaims]
+  verbs: [get]
+- apiGroups: [compute.tenon.io]
+  resources: [virtualmachines/token]
+  verbs: [create]
+  labelSelector:
+    matchLabels: {compute.tenon.io/node: NODE, compute.tenon.io/provider: cloud-hypervisor}
+- apiGroups: [compute.tenon.io]
+  resources: [virtualmachines]
+  verbs: [get, list, watch, patch]
+  labelSelector:
+    matchLabels: {compute.tenon.io/node: NODE, compute.tenon.io/provider: cloud-hypervisor}
+- apiGroups: [compute.tenon.io]
+  resources: [networkinterfaces, diskpools, volumes]
+  verbs: [get, list, watch, patch]
+  labelSelector:
+    matchLabels: {compute.tenon.io/node: NODE}
+- apiGroups: [compute.tenon.io]
+  resources: [snapshots]
+  verbs: [get, list, watch, patch]
+  labelSelector:
+    matchLabels: {hosts.compute.tenon.io/NODE: "true"}
+- apiGroups: [compute.tenon.io]
+  resources: [bliphosts]
+  verbs: [get, create, patch]
+  resourceNames: [NODE]
+  labelSelector:
+    matchLabels: {compute.tenon.io/node: NODE}
+- apiGroups: [compute.tenon.io]
+  resources: [bliphosts]
+  verbs: [list, watch]
+# The Keepalive is named after the node, so no other Keepalive (such as Mortise's) is writable.
+# An absence precondition needs get by name: there are no labels to match yet.
+- apiGroups: [coordination.tenon.io]
+  resources: [keepalives]
+  verbs: [get]
+  resourceNames: [NODE]
+- apiGroups: [coordination.tenon.io]
+  resources: [keepalives]
+  verbs: [create, patch]
+  resourceNames: [NODE]
+  labelSelector:
+    matchLabels: {compute.tenon.io/node: NODE}
+---
+apiVersion: tenon.io/v1
+kind: TenonRoleBinding
+metadata:
+  name: blip-NODE
+roleRef: {name: blip-NODE}
+subjects:
+- {kind: User, name: "blip:NODE"}

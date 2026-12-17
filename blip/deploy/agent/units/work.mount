@@ -1,0 +1,5 @@
+[Mount]
+What=/dev/disk/by-id/virtio-work
+Where=/work
+Type=ext4
+Options=nodev,nosuid

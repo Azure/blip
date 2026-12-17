@@ -1,0 +1,26 @@
+[Unit]
+Description=Tenon coordinator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=tenon
+Group=tenon
+StateDirectory=tenon-coord
+StateDirectoryMode=0750
+ExecStart=/opt/tenon/active/tenon-coordinator coordinator \
+  --ordinal {ordinal} --listen 0.0.0.0:7001 \
+  --cert /etc/tenon/coordinator.crt --key /etc/tenon/coordinator.key --ca /etc/tenon/peer-ca.crt \
+  --data /var/lib/tenon-coord \
+  {coordinators} \
+  {nodes} \
+  --groups {groups} --cells {cells} \
+  --racks 3 --placement-cores {cores} --groups-per-node 8 --dead-timeout-ms 600000 \
+  --health-listen 0.0.0.0:8081
+Restart=always
+RestartSec=2
+TimeoutStopSec=120
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

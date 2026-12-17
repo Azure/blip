@@ -1,0 +1,1 @@
+[{"metadata":{"name":"widget-reader"},"rules":[{"apiGroups":["demo.example.com"],"resources":["widgets"],"verbs":["get","list","watch"],"namespaces":["ns"],"labelSelector":{"matchLabels":{"app":"web"}}}],"labelRules":[{"labelKeys":["app"],"verbs":["set"]}]},{"metadata":{"name":"widget-reader-bob"},"roleRef":{"name":"widget-reader"},"subjects":[{"kind":"User","name":"bob"}]}]

@@ -1,0 +1,100 @@
+kind: TenonStream
+plural: tenonstreams
+scope: Namespaced
+schema:
+  type: object
+  description: >-
+    Stores an ordered log of binary records with bounded retention. Append and read
+    batches through `/records`. Each reader keeps its own position.
+  required: [spec]
+  properties:
+    spec:
+      type: object
+      description: Retention and sealing policy for the stream.
+      required: [retention]
+      properties:
+        retention:
+          type: object
+          description: Immutable. Tenon expires whole batches, oldest first.
+          required: [maxBytes, whenFull]
+          properties:
+            maxBytes:
+              type: integer
+              minimum: 1
+              maximum: 9223372036854775807
+              description: Byte limit, counting payloads, JSON headers and six bytes per record.
+            whenFull:
+              type: string
+              enum: [Reject, ExpireOldest]
+              description: >-
+                `Reject` returns 413 if the batch won't fit. `ExpireOldest` makes room by
+                expiring batches. Both reject a batch larger than `maxBytes`.
+            maxAge:
+              type: string
+              description: >-
+                Expire batches this long after append. Use a positive integer followed by
+                `s`, `m`, `h` or `d`.
+        managed:
+          type: boolean
+          description: >-
+            Immutable. If true, creating, changing, appending to or deleting this
+            stream in a tenant requires platform authority. Read grants still apply.
+        sealed:
+          type: boolean
+          description: >-
+            Set to `true` to permanently stop new appends. Retained records remain
+            readable and can still expire.
+example:
+  metadata:
+    name: events
+    namespace: demo
+  spec:
+    retention:
+      maxBytes: 67108864
+      whenFull: ExpireOldest
+      maxAge: 7d
+operations: |
+  ## Records
+
+  Add `/records` to the object path. Grant `create` for POST or `get` for GET on
+  `tenonstreams/records`. Both require the stream's `metadata.uid` as `uid`;
+  a replacement with the same name returns 409 for the old UID.
+
+  ### Append
+
+  `POST` one batch as JSON or CBOR. For example, substitute the UID of `demo/events`:
+
+  ```json
+  {"uid":"<uid>","expectedTail":0,"producer":"worker","sequence":1,"records":[{"headers":{"type":"greeting"},"payload":[104,105]}]}
+  ```
+
+  Send 1–65,536 records, up to 32 MiB per request and per packed batch, 31 MiB per packed record. Each record
+  can have a `headers` object (up to 16 KiB as JSON) and a `payload` (JSON byte array
+  or CBOR byte string). Tenon assigns consecutive positions starting at 1 and a batch
+  `timestamp` in Unix milliseconds. The whole batch commits together. HTTP 201
+  returns the inclusive range, here `{"first":1,"last":1}`.
+
+  - Set `expectedTail` to require a particular last position (`0` before the first
+    append). A mismatch or a sealed stream returns 409.
+  - For retries, supply both `producer` (1–128 bytes) and `sequence` (unsigned integer).
+    While the batch is retained, repeating that pair with the same records and
+    `expectedTail` returns the original receipt. Different contents or a changed
+    precondition return 409.
+
+  ### Read or follow
+
+  `GET /apis/tenon.io/v1/namespaces/demo/tenonstreams/events/records?uid=<uid>&after=0`
+
+  Each page reports the retained range (`earliest` through `latest`). After processing
+  `records`, pass `next` as `after` to resume. An empty page keeps the same cursor.
+  Stop when `sealed` is true and `next` reaches `latest`.
+
+  | Query | Meaning |
+  | --- | --- |
+  | `after` | Exclusive position, default `0`. If records were missed, HTTP 410 reports `details.earliest`. To accept the gap, resume at `after=earliest-1`. |
+  | `limit` | Maximum records per page, 1–65,536. Default: 1,000. |
+  | `maxBytes` | Header and payload budget, 1 byte to 32 MiB. Default: 1 MiB. Increase it on 413 if the first record won't fit. |
+  | `headersOnly` | Set to `true` to omit payloads. |
+  | `follow` | Set to `true` to wait up to 10 seconds for records or sealing. Repeat the GET after an empty page to keep following an open stream. |
+
+  [Records API source](../../../../tenon/src/api/stream.rs)

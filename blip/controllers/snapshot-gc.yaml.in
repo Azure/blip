@@ -1,0 +1,41 @@
+# Public Snapshot retirement in enrolled tenants. Only the public watch
+# drives work; all reference checks use current, versioned transaction reads.
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata: {name: mortise-snapshot-gc}
+rules:
+- apiGroups: [compute.tenon.io]
+  resources: [sandboxattempts, sandboxplacements, sandboxes, volumes, virtualmachineclaims, virtualmachines, virtualmachinepools]
+  verbs: [get, list]
+- apiGroups: [compute.tenon.io]
+  resources: [snapshots]
+  verbs: [get, list, watch, patch, delete]
+- apiGroups: [compute.tenon.io]
+  resources: [sandboxdeployments, sandboxfabrics]
+  verbs: [get]
+---
+apiVersion: tenon.io/v1
+kind: TenonRoleBinding
+metadata: {name: mortise-snapshot-gc}
+roleRef: {name: mortise-snapshot-gc}
+subjects:
+- {kind: Group, name: mortise}
+---
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: snapshot-gc}
+spec:
+  fleet: true
+  homeShard: 3
+  watches:
+  - {name: snapshots, apiVersion: compute.tenon.io/v1alpha1, resource: snapshots, namespace: default, scope: all, metadataOnly: true}
+  - {name: sandboxdeployments, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxdeployments, passive: true}
+  - {name: sandboxfabrics, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxfabrics, passive: true}
+  - {name: sandboxattempts, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxattempts, passive: true}
+  - {name: sandboxplacements, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxplacements, passive: true}
+  - {name: sandboxes, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxes, passive: true}
+  - {name: volumes, apiVersion: compute.tenon.io/v1alpha1, resource: volumes, passive: true}
+  - {name: virtualmachineclaims, apiVersion: compute.tenon.io/v1alpha1, resource: virtualmachineclaims, passive: true}
+  - {name: virtualmachines, apiVersion: compute.tenon.io/v1alpha1, resource: virtualmachines, passive: true}
+  - {name: virtualmachinepools, apiVersion: compute.tenon.io/v1alpha1, resource: virtualmachinepools, passive: true}
+  script: |

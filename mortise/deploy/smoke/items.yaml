@@ -1,0 +1,20 @@
+# THIS FILE IS GENERATED. DO NOT MODIFY. Edit controllers/items.yaml.in and controllers/items.lua, then run make controllers.
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: items}
+spec:
+  perTenant: true
+  tenantSelector: {smoke.tenon.io/items: "true"}
+  homeShard: 17
+  watches:
+  - {name: items, apiVersion: smoke.tenon.io/v1, resource: items, namespace: watched, scope: all}
+  - {name: knobs, apiVersion: smoke.tenon.io/v1, resource: knobs, scope: all, platform: true}
+  script: |
+    function changed(watch, meta)
+      if watch == "knobs" then resync() end
+    end
+    function reconcile(k)
+      local item, other, knob = get("items", k, "items", "other/sample", "knobs", "color")
+      local seen = item.spec.value .. ":" .. other.spec.value .. ":" .. (knob and knob.spec.color or "none")
+      if (item.status or {}).seen ~= seen then patch("items", k, {status = {seen = seen}}) end
+    end

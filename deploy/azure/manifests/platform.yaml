@@ -1,0 +1,174 @@
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata: {name: tenon-admin}
+rules:
+- {apiGroups: ["*"], resources: ["*"], verbs: ["*"]}
+labelRules:
+- {labelKeys: ["hosts.compute.tenon.io/*", "blip.tenon.io/infrastructure", "mortise.tenon.io/*"], verbs: [set]}
+---
+apiVersion: tenon.io/v1
+kind: TenonRoleBinding
+metadata: {name: tenon-admin}
+roleRef: {name: tenon-admin}
+subjects:
+@SUBJECTS@
+---
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata: {name: azurevmpools.azure.tenon.io}
+spec:
+  group: azure.tenon.io
+  managed: true
+  platformOnly: true
+  scope: Cluster
+  names: {plural: azurevmpools, singular: azurevmpool, kind: AzureVMPool, listKind: AzureVMPoolList}
+  immutableFields: [spec.role]
+  indexes:
+  - {name: pools, fields: []}
+  - {name: pool-role, fields: [spec.role], unique: true}
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: Desired Azure capacity. One pool per role. Deleting a worker pool drains its slots. The Tenon pool is permanent.
+        example:
+          metadata: {name: tenon}
+          spec: {role: tenon, replicas: 6, size: Standard_D4ds_v5, zones: ['1', '2', '3']}
+        required: [spec]
+        properties:
+          spec:
+            type: object
+            required: [role, replicas, size]
+            properties:
+              role: {type: string, enum: [tenon, mortise, blip], description: 'Storage and API nodes, additional controller managers, or compute hosts.'}
+              replicas: {type: integer, minimum: 0, maximum: 1000, description: Desired VM count. Tenon includes the three permanent seeds and requires at least three.}
+              size:
+                type: string
+                maxLength: 64
+                pattern: '^Standard_[A-Z][A-Za-z]*[0-9][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*$'
+                description: Azure SKU. Changes roll through the pool one disk handoff at a time.
+              zones:
+                type: array
+                description: Ordered distinct availability zones for workers. Defaults to 1, 2, 3. The three seeds stay in their original zones.
+                minItems: 1
+                maxItems: 3
+                items: {type: string, enum: ['1','2','3']}
+          status:
+            type: object
+            properties:
+              phase: {type: string, description: Current pool reconciliation phase.}
+              replicas: {type: integer, description: Number of owned slots.}
+              readyReplicas: {type: integer, description: Slots through the recovery barrier.}
+              updatedReplicas: {type: integer, description: Ready slots at the requested size and zone.}
+              message: {type: string, description: Reason for a delay.}
+---
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata: {name: azurevms.azure.tenon.io}
+spec:
+  group: azure.tenon.io
+  managed: true
+  platformOnly: true
+  scope: Cluster
+  names: {plural: azurevms, singular: azurevm, kind: AzureVM, listKind: AzureVMList}
+  immutableFields: [spec.role, spec.pool, spec.poolUID, spec.zone]
+  indexes:
+  - {name: slots, fields: []}
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: Pool-managed logical slot. Change the pool to scale or resize. The controller never adopts unowned slots.
+        required: [spec]
+        properties:
+          spec:
+            type: object
+            required: [role, size, pool, poolUID, zone]
+            properties:
+              replace: {type: string, maxLength: 64, description: 'Change this token to cycle just this VM, retaining its disk and network identity.'}
+              role: {type: string, enum: [tenon, mortise, blip], description: Workload role inherited from the pool.}
+              pool: {type: string, minLength: 1, description: Name of the owning AzureVMPool.}
+              poolUID: {type: string, minLength: 1, description: Immutable identity of the owning pool.}
+              zone: {type: string, enum: ['1','2','3'], description: Availability zone of the managed disk.}
+              size:
+                type: string
+                description: Azure VM size available in the node's zone, such as Standard_D4ds_v5.
+                maxLength: 64
+                pattern: '^Standard_[A-Z][A-Za-z]*[0-9][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*$'
+          status:
+            type: object
+            description: Latest provisioning result and node details reported by the AzureVM controller.
+            properties:
+              phase: {type: string, description: 'Current provisioning, activation or recovery step.'}
+              machine: {type: string, description: Current physical Azure VM name.}
+              running: {type: object, x-kubernetes-preserve-unknown-fields: true, description: Verified running SHA-256 by service.}
+              executor: {type: object, x-kubernetes-preserve-unknown-fields: true, description: Local AzureVM process heartbeat and bundle digest.}
+              blip: {type: object, x-kubernetes-preserve-unknown-fields: true, description: Ready Blip lease and host and DiskPool identities projected from the infrastructure tenant for this VM instance.}
+              staged: {type: string, description: UID of the last release staged here.}
+              cycle: {type: string, description: Last completed fleet replacement token.}
+              replace: {type: string, description: Last completed per-VM replacement token.}
+              privateIP: {type: string, description: Stable private address of this role and ordinal.}
+              expires: {type: integer, description: Earliest service certificate expiry in Unix seconds.}
+              vmID: {type: string, description: "Azure's unique identifier for this VM instance (properties.vmId)."}
+              message: {type: string, description: Reason for a delay or failure. Empty when the node is ready.}
+---
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata: {name: azurevm-controller}
+rules:
+- apiGroups: [azure.tenon.io]
+  resources: [azurevms]
+  verbs: [get, list, patch]
+- apiGroups: [azure.tenon.io]
+  resources: [azureoperations]
+  verbs: [get, list, patch]
+- apiGroups: [tenon.io]
+  resources: [maintenance, maintenancemembers]
+  verbs: [get]
+- apiGroups: [tenon.io]
+  resources: [maintenancemembers]
+  verbs: [delete]
+# Azure fleet setup grants delegation by infrastructure UID and point operations
+# only on that slot's registration, projection, BlipHost and DiskPool.
+- apiGroups: [compute.tenon.io]
+  resources: [virtualmachinepools, sandboxattempts, virtualmachineclaims, virtualmachines, networkinterfaces, volumes, snapshots, diskpools]
+  verbs: [list]
+---
+apiVersion: tenon.io/v1
+kind: TenonRoleBinding
+metadata: {name: azurevm-controller}
+roleRef: {name: azurevm-controller}
+subjects:
+- {kind: User, name: "@CONTROLLER@"}
+---
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata: {name: azure-rollout}
+rules:
+- apiGroups: [azure.tenon.io]
+  resources: [azurecontrolplanes, azurevmpools]
+  verbs: [get, list, watch, patch]
+- apiGroups: [azure.tenon.io]
+  resources: [azurevms]
+  verbs: [get, list, watch, create, patch, delete]
+- apiGroups: [azure.tenon.io]
+  resources: [azurereleases]
+  verbs: [get, list, watch]
+- apiGroups: [azure.tenon.io]
+  resources: [azureoperations]
+  verbs: [get, list, watch, create, delete]
+- apiGroups: [coordination.tenon.io]
+  resources: [keepalives]
+  verbs: [get]
+---
+apiVersion: tenon.io/v1
+kind: TenonRoleBinding
+metadata: {name: azure-rollout}
+roleRef: {name: azure-rollout}
+subjects: [{kind: Group, name: mortise}]

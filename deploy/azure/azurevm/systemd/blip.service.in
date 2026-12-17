@@ -1,0 +1,29 @@
+[Unit]
+Description=Blip compute and storage host
+Requires=sys-kernel-config.mount
+After=network-online.target sys-kernel-config.mount
+Wants=network-online.target
+
+[Service]
+Type=exec
+StateDirectory=blip
+StateDirectoryMode=0700
+RuntimeDirectory=blip
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+# Running VMMs and their sockets outlive a Blip restart.
+KillMode=process
+ExecStartPre=/usr/sbin/modprobe -a dm-crypt dm-integrity tun wireguard nf_tables nft_ct nft_fib_inet nft_masq
+ExecStartPre=/usr/bin/test -c /dev/kvm
+ExecStartPre=/usr/bin/test -c /dev/net/tun
+ExecStartPre=/usr/bin/test -c /dev/loop-control
+ExecStart=/opt/tenon/active/blip --node {name} --config /etc/blip/tenon.toml \
+  --state-dir /var/lib/blip --runtime-dir /run/blip \
+  --cloud-hypervisor /opt/tenon/active/cloud-hypervisor --crane /opt/tenon/active/crane{extensions}
+Restart=always
+RestartSec=3
+TimeoutStopSec=120
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+[Unit]
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Socket]
+ListenStream=vsock::29799
+Accept=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target

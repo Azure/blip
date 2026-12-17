@@ -1,0 +1,19 @@
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: blip-scheduler}
+spec:
+  fleet: true
+  homeShard: 1
+  settings: {shard: 0, count: 1, workers: 16}
+  watches:
+  - {name: sandboxes, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxes, scope: all, partition: uid}
+  - {name: sandboxplacements, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxplacements, partition: compute.tenon.io/placement-hash}
+  - {name: virtualmachineclaims, apiVersion: compute.tenon.io/v1alpha1, resource: virtualmachineclaims, namespace: default, partition: compute.tenon.io/placement-hash}
+  - {name: virtualmachinepools, apiVersion: compute.tenon.io/v1alpha1, resource: virtualmachinepools, namespace: default}
+  - {name: snapshots, apiVersion: compute.tenon.io/v1alpha1, resource: snapshots, passive: true}
+  - {name: sandboxattempts, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxattempts, passive: true}
+  - {name: sandboxdeployments, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxdeployments, passive: true}
+  - {name: sandboxfabrics, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxfabrics, passive: true}
+  - {name: transcripts, apiVersion: compute.tenon.io/v1alpha1, resource: transcripts, passive: true}
+  - {name: streams, apiVersion: tenon.io/v1, resource: tenonstreams, passive: true}
+  script: |

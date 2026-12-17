@@ -1,0 +1,9 @@
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: sets}
+spec:
+  watches:
+  - {name: sets, apiVersion: smoke.tenon.io/v1, resource: sets}
+  - {name: pieces, apiVersion: smoke.tenon.io/v1, resource: pieces}
+  - {name: knobs, apiVersion: smoke.tenon.io/v1, resource: knobs, scope: all}
+  script: |

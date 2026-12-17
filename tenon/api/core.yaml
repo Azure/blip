@@ -1,0 +1,451 @@
+kind: TenonNamespace
+plural: tenonnamespaces
+schema:
+  type: object
+  description: >-
+    Groups namespaced objects on the platform or in one tenant. Create the namespace
+    in Tenon before adding objects, even if a Kubernetes namespace of the same name exists.
+  properties:
+    status:
+      type: object
+      description: Tenon sets this when deletion starts. Omit it on creation.
+      properties:
+        phase:
+          type: string
+          enum: [Terminating]
+          description: >-
+            Tenon blocks new objects and deletes the contents before removing the namespace.
+            Cleanup waits for finalizers and for the platform to delete any platform-only objects.
+example:
+  apiVersion: tenon.io/v1
+  kind: TenonNamespace
+  metadata:
+    name: demo
+---
+kind: TenonResourceDefinition
+plural: tenonresourcedefinitions
+schema:
+  type: object
+  description: >-
+    Registers a resource type on the platform or in one tenant. Set `metadata.name`
+    to `<plural>.<group>`. Deleting a tenant definition blocks new instances and
+    waits for existing instances to be deleted.
+  required: [spec]
+  properties:
+    spec:
+      type: object
+      description: API names, versions, validation and access policy for the resource.
+      required: [group, names, scope, versions]
+      properties:
+        group:
+          type: string
+          minLength: 1
+          pattern: '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$'
+          description: API group without the version. Tenon reserves `tenon.io`. Immutable in a tenant.
+        names:
+          type: object
+          description: Names used in API paths, discovery and responses.
+          required: [plural, kind]
+          properties:
+            plural:
+              type: string
+              minLength: 1
+              pattern: '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$'
+              description: Resource name in API paths and role rules. Immutable in a tenant.
+            singular:
+              type: string
+              description: Singular name in discovery. Defaults to the lowercase kind.
+            kind:
+              type: string
+              minLength: 1
+              description: Kind of an individual object, such as `Widget`.
+            listKind:
+              type: string
+              description: Kind of a list response. Defaults to the kind followed by `List`.
+        scope:
+          type: string
+          enum: [Namespaced, Cluster]
+          description: >-
+            `Namespaced` gives each namespace its own set of names. `Cluster` makes names
+            unique across the platform or within the tenant. Immutable.
+        managed:
+          type: boolean
+          default: false
+          description: >-
+            Enables the platform to list and watch objects across tenants. Install the
+            definition on the platform and in each participating tenant using platform
+            permissions. Immutable.
+        platformOnly:
+          type: boolean
+          default: false
+          description: >-
+            Blocks all tenant access to instances, even with wildcard permissions.
+            Requires `managed` and excludes `createOnly`. Immutable.
+        createOnly:
+          type: boolean
+          default: false
+          description: >-
+            Limits tenant grants to create, get, list, watch and individual delete.
+            Tenant creates must omit `status`, `metadata.finalizers` and `metadata.ownerReferences`.
+            Requires `managed` and excludes `platformOnly`. Immutable.
+        immutableFields:
+          type: array
+          maxItems: 16
+          description: >-
+            Paths that updates and patches cannot add, change or remove in any version.
+            Tenon compares values after applying defaults and pruning unknown fields.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 512
+            description: >-
+              A field under `spec` or an individual label, such as `spec.id` or
+              `metadata.labels['example.com/owner']`. Maximum 512 bytes per path.
+        indexes:
+          type: array
+          maxItems: 16
+          description: >-
+            Immutable indexes shared by all versions. Indexed fields support field
+            selectors on lists. Types in the same API group share indexes by name,
+            except that platform-only objects in a tenant have separate indexes.
+          items:
+            type: object
+            required: [name, fields]
+            properties:
+              name:
+                type: string
+                minLength: 1
+                maxLength: 63
+                pattern: '^[a-z0-9][a-z0-9.-]*$'
+                description: Index name. Must be unique within this definition.
+              fields:
+                type: array
+                maxItems: 8
+                description: >-
+                  Ordered paths to scalar values. A missing or null field leaves the object
+                  out of the index. An empty list groups all objects under one key.
+                  Under `metadata`, only `name`, `namespace`, individual labels and
+                  individual annotations are allowed.
+                items:
+                  type: string
+                  minLength: 1
+                  description: Dotted path such as `spec.zone` or `metadata.labels['example.com/owner']`.
+              unique:
+                type: boolean
+                default: false
+                description: >-
+                  Reserves each combination of values for one object across the local index.
+                  Include `metadata.namespace` in `fields` for uniqueness per namespace.
+              fleetUnique:
+                type: boolean
+                default: false
+                description: >-
+                  Also reserves values across the platform and participating tenants in
+                  cell 0. Requires `unique` and, in a tenant, `managed`.
+        versions:
+          type: array
+          minItems: 1
+          description: >-
+            API versions of the same objects. At least one version must have `served`
+            set to true. Tenon checks every schema, including those of unserved versions.
+          items:
+            type: object
+            required: [name]
+            properties:
+              name:
+                type: string
+                description: Version in the API path and `apiVersion`, such as `v1`.
+              served:
+                type: boolean
+                default: false
+                description: Exposes this version in discovery and serves requests for it.
+              storage:
+                type: boolean
+                description: Compatibility flag. Tenon ignores it and shares stored objects across versions.
+              schema:
+                type: object
+                description: Validation and defaulting rules for writes through this version.
+                properties:
+                  openAPIV3Schema:
+                    type: object
+                    description: >-
+                      Structural schema for the whole object. Tenon preserves `apiVersion`,
+                      `kind` and `metadata` and prunes undeclared fields by default. With
+                      `fieldValidation=Strict`, creates, updates and patches reject fields
+                      that would be pruned. Nested schemas use the same keywords. Omit the
+                      schema for free-form objects.
+                    additionalProperties: false
+                    properties:
+                      type:
+                        type: string
+                        enum: [object, array, string, integer, number, boolean]
+                        description: JSON type. Tenon infers objects from `properties` and arrays from `items`.
+                      properties:
+                        type: object
+                        description: Maps each declared object field to its schema.
+                        additionalProperties:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                      required:
+                        type: array
+                        description: Field names that must be present after defaulting.
+                        items: {type: string}
+                      oneOf:
+                        type: array
+                        minItems: 2
+                        description: >-
+                          Exactly one of the listed fields must be present after defaulting.
+                          Each alternative must contain only `required: [field]`, naming a
+                          distinct field declared in this object's `properties`.
+                        items:
+                          type: object
+                          additionalProperties: false
+                          required: [required]
+                          properties:
+                            required: {type: array, minItems: 1, maxItems: 1, items: {type: string}}
+                      additionalProperties:
+                        description: >-
+                          Schema for undeclared keys, or a boolean. False prunes those keys.
+                          True keeps the keys but prunes unknown fields inside their values.
+                        x-kubernetes-preserve-unknown-fields: true
+                      items:
+                        type: object
+                        description: Schema for each array element.
+                        x-kubernetes-preserve-unknown-fields: true
+                      nullable:
+                        type: boolean
+                        description: Accepts explicit nulls without replacing them with the default.
+                      default:
+                        description: Value for a missing property or a non-nullable field set to null.
+                        x-kubernetes-preserve-unknown-fields: true
+                      enum:
+                        type: array
+                        minItems: 1
+                        description: Allowed values.
+                        items: {x-kubernetes-preserve-unknown-fields: true}
+                      minimum: {type: number, description: Lower numeric bound.}
+                      maximum: {type: number, description: Upper numeric bound.}
+                      exclusiveMinimum: {type: boolean, description: Excludes the lower bound.}
+                      exclusiveMaximum: {type: boolean, description: Excludes the upper bound.}
+                      minLength: {type: integer, minimum: 0, description: Minimum string length in characters.}
+                      maxLength: {type: integer, minimum: 0, description: Maximum string length in characters.}
+                      minItems: {type: integer, minimum: 0, description: Minimum array length.}
+                      maxItems: {type: integer, minimum: 0, description: Maximum array length.}
+                      minProperties: {type: integer, minimum: 0, description: Minimum number of object fields.}
+                      maxProperties: {type: integer, minimum: 0, description: Maximum number of object fields.}
+                      pattern:
+                        type: string
+                        description: >-
+                          Rust regular expression for strings. All versions together allow
+                          up to 64 patterns totaling at most 64 KiB.
+                      format:
+                        type: string
+                        description: Tenon checks `int32` and `int64` on numbers and ignores other formats.
+                      title: {type: string, description: Short display name.}
+                      description: {type: string, description: What this field means.}
+                      example:
+                        description: Sample value for documentation.
+                        x-kubernetes-preserve-unknown-fields: true
+                      x-kubernetes-preserve-unknown-fields:
+                        type: boolean
+                        enum: [true]
+                        description: Keeps undeclared fields and their contents. Omit to allow pruning.
+                      x-kubernetes-int-or-string:
+                        type: boolean
+                        description: >-
+                          Accepts an integer or a string. Omit `type` and do not use
+                          embedded resources or unknown-field preservation here.
+                      x-kubernetes-embedded-resource:
+                        type: boolean
+                        description: >-
+                          Preserves `apiVersion`, `kind` and `metadata` on a nested object.
+                          Cannot be combined with `additionalProperties`.
+                      x-kubernetes-list-type:
+                        type: string
+                        enum: [atomic, set, map]
+                        description: >-
+                          `set` requires unique elements. `map` requires at least one key
+                          field and a unique combination of key values for each element.
+                          `atomic` adds no uniqueness check.
+                      x-kubernetes-map-keys:
+                        type: array
+                        description: Object fields that identify an element in a map list.
+                        items: {type: string}
+                      x-kubernetes-list-map-keys:
+                        type: array
+                        description: Alternative key list when `x-kubernetes-map-keys` is absent or empty.
+                        items: {type: string}
+example:
+  apiVersion: tenon.io/v1
+  kind: TenonResourceDefinition
+  metadata:
+    name: widgets.example.com
+  spec:
+    group: example.com
+    names:
+      plural: widgets
+      kind: Widget
+    scope: Namespaced
+    versions:
+    - name: v1
+      served: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [color]
+              properties:
+                color: {type: string, enum: [red, blue]}
+---
+kind: TenonRole
+plural: tenonroles
+schema:
+  type: object
+  description: >-
+    Defines permissions for users and groups named in a `TenonRoleBinding`.
+    Permissions from all matching bindings add together. You can grant only
+    permissions you already hold.
+  required: [rules]
+  properties:
+    rules:
+      type: array
+      description: >-
+        A request must match every condition in at least one rule. Use an empty list
+        for a role that grants only label permissions.
+      items:
+        type: object
+        required: [apiGroups, resources, verbs]
+        properties:
+          apiGroups:
+            type: array
+            minItems: 1
+            description: API groups without versions, or `*` for all groups.
+            items: {type: string}
+          resources:
+            type: array
+            minItems: 1
+            description: Plural resource names, `resource/subresource` names or `*` for all resources.
+            items: {type: string, minLength: 1}
+          verbs:
+            type: array
+            minItems: 1
+            description: >-
+              Use `*` for all operations. `deletecollection` also requires `delete` on
+              each object. On `tenontenants`, `use` enables tenant delegation and
+              `aggregate` enables fleet access. Both require separate resource grants.
+            items:
+              type: string
+              enum: [get, list, watch, create, update, patch, delete, deletecollection, use, aggregate, '*']
+          resourceNames:
+            type: array
+            description: >-
+              Exact object names, including on create. Collection requests must select a
+              matching `metadata.name`. For `use`, specify tenant UIDs. Omit or leave empty for all names.
+            items: {type: string, minLength: 1}
+          namespaces:
+            type: array
+            description: >-
+              Exact namespace names. Omit or leave empty to allow requests across all
+              namespaces and for cluster-scoped resources.
+            items: {type: string, minLength: 1}
+          labelSelector:
+            type: object
+            description: >-
+              Restricts access by object labels. Both the old and new object must match
+              on updates and patches.
+            required: [matchLabels]
+            additionalProperties: false
+            properties:
+              matchLabels:
+                type: object
+                minProperties: 1
+                description: >-
+                  Required label pairs. List, watch and deletecollection requests must
+                  include every pair as an equality in the label selector.
+                additionalProperties: {type: string}
+    labelRules:
+      type: array
+      description: >-
+        Protects matching label keys across the platform or tenant, even if this role
+        has no bindings. Changing a protected label requires a matching label grant
+        in addition to permission to write the object.
+      items:
+        type: object
+        required: [labelKeys, verbs]
+        properties:
+          labelKeys:
+            type: array
+            minItems: 1
+            description: Exact keys or prefixes ending in `*`, such as `example.com/*`. Use `*` for every key.
+            items:
+              type: string
+              pattern: '^[^*]*\*?$'
+          verbs:
+            type: array
+            minItems: 1
+            description: Both `set` and `*` allow adding, changing and removing matching labels.
+            items:
+              type: string
+              enum: [set, '*']
+example:
+  apiVersion: tenon.io/v1
+  kind: TenonRole
+  metadata:
+    name: widget-reader
+  rules:
+  - apiGroups: [example.com]
+    resources: [widgets]
+    verbs: [get, list, watch]
+    namespaces: [demo]
+---
+kind: TenonRoleBinding
+plural: tenonrolebindings
+schema:
+  type: object
+  description: >-
+    Grants one role to users or groups on the platform or in a tenant.
+    You can bind only permissions you already hold, including label permissions.
+  required: [roleRef, subjects]
+  properties:
+    roleRef:
+      type: object
+      description: Role in the same platform or tenant as this binding.
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          description: Name of a `TenonRole`. The binding grants nothing while the role is missing.
+    subjects:
+      type: array
+      minItems: 1
+      description: Each listed user or member of a listed group receives the role.
+      items:
+        type: object
+        required: [kind, name]
+        properties:
+          kind:
+            type: string
+            enum: [User, Group]
+            description: Whether to match the authenticated username or a group name.
+          name:
+            type: string
+            minLength: 1
+            description: >-
+              Exact identity, including any prefix. Tenant client certificates use `mtls:`,
+              OIDC uses `oidc:` or `oidc:<prefix>:` and Kubernetes proxy identities use `k8s:`.
+              Bind a Kubernetes service account
+              as a user named `k8s:system:serviceaccount:<namespace>:<name>`.
+example:
+  apiVersion: tenon.io/v1
+  kind: TenonRoleBinding
+  metadata:
+    name: demo-widget-readers
+  roleRef:
+    name: widget-reader
+  subjects:
+  - kind: User
+    name: mtls:alice

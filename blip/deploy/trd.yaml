@@ -1,0 +1,471 @@
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata:
+  name: bliphosts.compute.tenon.io
+spec:
+  group: compute.tenon.io
+  managed: true
+  # Hosts and interfaces must share the private address index in each tenant.
+  platformOnly: true
+  scope: Cluster
+  names: {plural: bliphosts, singular: bliphost, kind: BlipHost, listKind: BlipHostList}
+  indexes:
+  - {name: address, fields: [spec.address], unique: true}
+  - {name: all, fields: []}
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: "A compute or storage node registered by Blip under its node name. Blip reports inventory, and the Mortise host-status controller tracks readiness from the node's Keepalive."
+        example:
+          metadata: {name: host-a}
+          spec:
+            address: 10.1.0.2
+            underlays:
+            - {name: private, endpoint: '192.0.2.5:51820'}
+        properties:
+          spec:
+            type: object
+            description: "Network settings supplied by an administrator. Use separate overlay prefixes for each tenant and keep them distinct from host networks."
+            properties:
+              underlays:
+                type: array
+                description: "Networks for WireGuard and storage traffic, in order of preference. Hosts can peer directly on a shared network if at least one advertises an endpoint."
+                items:
+                  type: object
+                  required: [name]
+                  properties:
+                    name: {type: string, description: Use the same name on every host connected to this network.}
+                    endpoint: {type: string, description: "IP address and port where peers can reach this host's WireGuard device, such as 192.0.2.5:51820. The device listens on UDP port 51820."}
+                    storageAddress: {type: string, description: "Dedicated NVMe IPv4 address instead of the WireGuard endpoint IP. Set on both peers or neither."}
+              address: {type: string, description: "The host's overlay IPv4 address, unique across hosts and NetworkInterfaces."}
+          status:
+            type: object
+            description: The last reported inventory and readiness of the node.
+            properties:
+              network:
+                type: object
+                description: WireGuard identity and routes advertised by this host.
+                properties:
+                  publicKey: {type: string, description: The host's WireGuard public key.}
+                  interfaces: {type: array, items: {type: string}, description: "IPv4 addresses and prefix lengths of Ready NetworkInterfaces, such as 10.1.0.5/24."}
+              storage:
+                type: object
+                description: Storage capabilities and identity used for Snapshot replication.
+                properties:
+                  publicKey: {type: string, description: Public key peers use to encrypt disk keys for this host.}
+                  striping: {type: boolean, description: Whether this host supports striped Snapshots.}
+                  completeOnly: {type: boolean, description: "If true, readers require a full local copy. The host can still store OnDemand shards but cannot mount an OnDemand Snapshot."}
+                  rdmaUnderlay: {type: string, description: "Underlay for NVMe over RDMA when both hosts select it. An empty value means TCP only."}
+              capacity:
+                type: object
+                description: "Total compute capacity, before subtracting running VMs. Omitted on storage-only nodes."
+                properties:
+                  cpus: {type: integer, description: Number of logical CPUs available to Blip.}
+                  memoryMiB: {type: integer, description: "Host memory in MiB, rounded down to a multiple of 128 MiB."}
+              info:
+                type: object
+                description: Host architecture and software versions at agent startup.
+                properties:
+                  arch: {type: string, description: "CPU architecture, such as x86_64."}
+                  kernel: {type: string, description: Linux kernel release.}
+                  cloudHypervisor: {type: string, description: "Version of the selected Cloud Hypervisor binary, if available."}
+                  blip: {type: string, description: Version of the Blip agent.}
+              blockDevices:
+                type: array
+                description: Local disks from the latest inventory scan. Look for free devices when creating a DiskPool.
+                items:
+                  type: object
+                  properties:
+                    name: {type: string, description: "Kernel device name, such as sda."}
+                    path: {type: string, description: "Device path for a DiskPool. Blip prefers a WWN or NVMe EUI link under /dev/disk/by-id and falls back to the kernel path if no link exists."}
+                    sizeBytes: {type: integer, description: Total device capacity in bytes.}
+                    rotational: {type: boolean, description: Whether the kernel reports spinning media.}
+                    model: {type: string, description: Device model reported by the kernel.}
+                    serial: {type: string, description: "Device serial number, or its worldwide identifier if no serial is available."}
+                    free: {type: boolean, description: Whether the disk is blank and available for a DiskPool.}
+                    usage: {type: string, description: "Why the disk is unavailable, such as an existing DiskPool, mount, filesystem or read error. Empty for a free disk."}
+              agent: {type: string, description: Identifier of the Blip process reporting this host.}
+              storageOnly: {type: boolean, description: Whether the node provides storage without running VMs or the overlay.}
+              ready: {type: boolean, description: "Whether Blip has synchronized its required watches and renewed the node's Keepalive within its durationSeconds."}
+              readyTime: {type: string, description: RFC 3339 timestamp of the last change to ready.}
+              session: {type: string, description: "Identifier for one continuous period of readiness. It changes when the host rejoins, so controllers can detect stale VM and storage reports."}
+---
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata:
+  name: volumes.compute.tenon.io
+spec:
+  group: compute.tenon.io
+  managed: true
+  scope: Namespaced
+  names: {plural: volumes, singular: volume, kind: Volume, listKind: VolumeList}
+  indexes:
+  - {name: gc-volumes, fields: [metadata.namespace]}
+  - {name: node, fields: ["metadata.labels['compute.tenon.io/node']"]}
+  - {name: pool, fields: [metadata.namespace, "metadata.labels['compute.tenon.io/pool']"]}
+  - {name: claim, fields: [metadata.namespace, "metadata.labels['compute.tenon.io/claim']"]}
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: "A writable disk for one consumer. Set the `compute.tenon.io/node` label to a host with a Ready DiskPool and keep it through deletion. Detach the disk before deleting it."
+        example:
+          metadata:
+            name: web-root
+            namespace: apps
+            labels: {compute.tenon.io/node: host-a}
+          spec: {snapshot: busybox}
+        properties:
+          spec:
+            type: object
+            description: "Set exactly one of snapshot or sizeGiB. Matching the local Snapshot's encryption and integrity settings allows an instant copy-on-write clone. A different format requires a full rewrite."
+            properties:
+              snapshot: {type: string, description: "Name of a Snapshot in this namespace. It must be readable on the selected node and determines the disk size."}
+              sizeGiB: {type: integer, minimum: 1, description: Size of a new blank disk in GiB.}
+              encrypted: {type: boolean, description: "Encrypt the disk at rest. This choice is fixed at creation and is independent of the source Snapshot's encryption."}
+              integrity: {type: string, enum: ["", Journal, Direct], description: "Choose 4 KiB block checks at creation. Journal protects against interrupted writes. Direct skips the journal, so a torn block fails to read. Empty disables checks."}
+          status:
+            type: object
+            description: Provisioning progress and the format of the local disk.
+            properties:
+              phase: {type: string, enum: [Pending, Copying, Ready, Failed], description: "Pending waits for storage or a source. A VM can attach the disk while Copying. Ready means the disk is fully local and can be captured. See message for failures."}
+              snapshotUID: {type: string, description: UID of the striped Snapshot used for this clone.}
+              demand: {type: boolean, description: "If true during Copying, the clone reads missing blocks on demand and defers the background copy."}
+              copied: {type: integer, description: Percentage of the disk initialized locally.}
+              message: {type: string, description: Current operation or reason the disk is waiting or failed.}
+              sizeGiB: {type: integer, description: Logical disk size in GiB.}
+              encrypted: {type: boolean, description: Whether the disk is encrypted at rest.}
+              integrity: {type: string, description: "Block integrity mode in use, or empty if disabled."}
+              ancestors: {type: array, items: {type: string}, description: "Snapshot names recorded for incremental copies, nearest ancestor first."}
+---
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata:
+  name: virtualmachines.compute.tenon.io
+spec:
+  group: compute.tenon.io
+  managed: true
+  platformOnly: true
+  scope: Namespaced
+  names: {plural: virtualmachines, singular: virtualmachine, kind: VirtualMachine, listKind: VirtualMachineList}
+  indexes:
+  - {name: gc-virtualmachines, fields: [metadata.namespace]}
+  - {name: node, fields: ["metadata.labels['compute.tenon.io/node']"]}
+  - {name: pool, fields: [metadata.namespace, "metadata.labels['compute.tenon.io/pool']"]}
+  - {name: claim, fields: [metadata.namespace, "metadata.labels['compute.tenon.io/claim']"]}
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: "An internal guest managed by Mortise and Blip on one compute host. The `compute.tenon.io/node` and `compute.tenon.io/provider` labels identify the responsible agent through deletion. Customers request a Sandbox."
+        properties:
+          spec:
+            type: object
+            required: [resources, boot]
+            description: "Blip can attach devices while the VM runs. Changing boot settings or shrinking memory restarts the VM. The `cloud-hypervisor.compute.tenon.io/` annotation prefix is reserved for the provider."
+            properties:
+              running: {type: boolean, default: true, description: "Keep the VM running. Set to false to stop it without deleting the VM or its disks."}
+              init: {type: string, description: "Shell command for the guest bootstrap service. Set before booting the root disk and keep fixed. Do not include secrets."}
+              stopToken: {type: string, description: "A fresh identifier for a request to set running to false. Wait for phase Stopped and a matching status.stoppedToken."}
+              gracePeriodSeconds: {type: integer, minimum: 0, description: "Seconds to allow for guest shutdown before forcing the VM to stop. Zero stops it immediately. Defaults to the agent's stop timeout."}
+              resources:
+                type: object
+                required: [cpus, memoryMiB]
+                description: Virtual CPUs and memory to give the guest.
+                properties:
+                  cpus: {type: integer, minimum: 1, description: Number of virtual CPUs.}
+                  memoryMiB: {type: integer, minimum: 1, description: Guest memory in MiB.}
+                  hugepages: {type: boolean, description: "Back guest memory with huge pages."}
+                  sharedMemory: {type: boolean, description: "Allow other processes to map guest memory, as required by vhost-user devices."}
+              boot:
+                type: object
+                description: "Choose exactly one boot method: load a kernel directly or start firmware. For direct boot, initramfs supplies an optional initial filesystem."
+                properties:
+                  kernel: &file
+                    type: object
+                    description: A boot file that Blip caches on the host while VMs use it.
+                    required: [url]
+                    properties:
+                      url: {type: string, description: "An HTTPS URL or an absolute `file://` URL that resolves under `/var/lib/blip/boot-assets` on the host."}
+                      sha256: {type: string, description: "Expected SHA-256 digest as 64 hexadecimal digits. Required for local files and optional for HTTPS downloads."}
+                  firmware: *file
+                  initramfs: *file
+                  cmdline: {type: string, description: "Kernel command line. For example, `blip.root=root` tells the Blip shim to wait for the disk with serial `root`."}
+              disks:
+                type: array
+                description: Volumes to attach to the VM. Each Volume can appear only once.
+                items:
+                  type: object
+                  required: [volume]
+                  properties:
+                    volume: {type: string, description: "Name of a Volume in the same namespace and on the same node. Blip waits until it is Copying or Ready."}
+                    readOnly: {type: boolean, description: Prevent the guest from writing to this disk.}
+                    serial: {type: string, maxLength: 20, description: "Disk serial visible to the guest. Use printable ASCII without spaces, such as root."}
+              networks:
+                type: array
+                description: NetworkInterfaces to attach to the VM. Each interface can appear only once.
+                items:
+                  type: object
+                  required: [interface]
+                  properties:
+                    interface: {type: string, description: "Name of a NetworkInterface in the same namespace and on the same node. Blip waits until it is Ready."}
+          status:
+            type: object
+            description: The VM state and disk attachments last observed by Blip.
+            properties:
+              phase: {type: string, enum: [Pending, Running, Stopped, Failed], description: "Pending waits for devices or the hypervisor. Running confirms the VM has started, not that guest applications are ready. Stopped confirms the hypervisor has exited. See message for failures."}
+              userspace: {type: boolean, description: "The guest bootstrap service has reported in. Does not imply init success or application readiness."}
+              init:
+                type: object
+                description: Result reported by the guest when the requested command exits.
+                required: [exitCode]
+                properties:
+                  exitCode: {type: integer, minimum: 0, maximum: 255, description: "Shell exit status. Zero means success."}
+              session: {type: string, description: "BlipHost session observed before confirming Running. Compare with the host's current session to detect a stale report."}
+              stoppedToken: {type: string, description: "The spec.stopToken acknowledged after the hypervisor exited. Only valid in phase Stopped."}
+              message: {type: string, description: What the VM is waiting for or why the last operation failed.}
+              volumes: {type: array, items: {type: string}, description: Names of the Volumes attached to the running VM.}
+---
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata:
+  name: networkinterfaces.compute.tenon.io
+spec:
+  group: compute.tenon.io
+  managed: true
+  platformOnly: true
+  scope: Namespaced
+  names: {plural: networkinterfaces, singular: networkinterface, kind: NetworkInterface, listKind: NetworkInterfaceList}
+  immutableFields: [spec.ip, spec.prefixLength, spec.type, "metadata.labels['compute.tenon.io/node']"]
+  indexes:
+  - {name: node, fields: ["metadata.labels['compute.tenon.io/node']"]}
+  - {name: pool, fields: [metadata.namespace, "metadata.labels['compute.tenon.io/pool']"]}
+  - {name: address, fields: [spec.ip], unique: true}
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: "An internal VM's connection to the IPv4 overlay. Mortise assigns the node and reserves the address until the VM releases the interface and deletion completes."
+        properties:
+          spec:
+            type: object
+            required: [ip, prefixLength]
+            description: "Blip configures a tap device and serves the guest's network settings over DHCP. The node label, type, ip and prefixLength cannot change."
+            properties:
+              type: {type: string, enum: [tap], default: tap, description: "A tap device for a VM."}
+              ip: {type: string, description: "Unique guest IPv4 address, such as 10.1.0.5. Avoid host, network, router and broadcast addresses."}
+              prefixLength: {type: integer, minimum: 1, maximum: 30, description: "Number of bits in the network prefix, such as 24. The first usable address in the prefix is the guest's router."}
+              mac: {type: string, description: "The guest's MAC address, like 52:54:00:12:34:56; the hypervisor picks one if empty."}
+              dns: {type: array, items: {type: string}, description: IPv4 addresses of DNS servers offered to the guest over DHCP.}
+          status:
+            type: object
+            description: Interface setup on the assigned host.
+            properties:
+              phase: {type: string, enum: [Ready, Failed], description: "Ready means Blip has configured the tap and DHCP server. Failed means setup could not complete."}
+              tap: {type: string, description: "Host tap device name derived from the interface's UID."}
+              message: {type: string, description: Reason interface setup failed.}
+---
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata:
+  name: diskpools.compute.tenon.io
+spec:
+  group: compute.tenon.io
+  managed: true
+  scope: Cluster
+  names: {plural: diskpools, singular: diskpool, kind: DiskPool, listKind: DiskPoolList}
+  indexes:
+  - {name: node, fields: ["metadata.labels['compute.tenon.io/node']"]}
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: "A Linux dm-thin pool for Snapshots and Volumes. Set the `compute.tenon.io/node` label to the host name and keep it through deletion. Delete the pool's Volumes and Snapshots first."
+        example:
+          metadata:
+            name: local
+            labels: {compute.tenon.io/node: host-a}
+          spec: {devices: [{sizeGiB: 10}]}
+        properties:
+          spec:
+            type: object
+            required: [devices]
+            description: "Reserve creation for administrators. Blip writes a pool header to each device. The layout and device list are fixed once the pool is created."
+            properties:
+              layout: {type: string, enum: [Linear, Striped], default: Linear, description: "Linear joins devices end to end. Striped spreads writes across devices, using only as much space on each as the smallest device provides."}
+              devices:
+                type: array
+                minItems: 1
+                description: Distinct local block devices or slab files that supply the pool's storage.
+                items:
+                  type: object
+                  description: Specify exactly one of path or sizeGiB for each device.
+                  properties:
+                    path: {type: string, description: "Path to an unused, blank block device on the selected node. Prefer a stable path from BlipHost.status.blockDevices."}
+                    sizeGiB: {type: integer, minimum: 1, description: Size in GiB of a slab file that Blip creates in its state directory and deletes with the pool.}
+          status:
+            type: object
+            description: Pool health and capacity as of the last check.
+            properties:
+              phase: {type: string, enum: [Ready, Failed], description: "Ready means Blip assembled and verified the pool. Failed means assembly or a health check failed."}
+              sizeGiB: {type: integer, description: "Usable data capacity after headers and metadata, rounded down to whole GiB."}
+              freeMiB: {type: integer, description: "Unallocated data space in MiB. Placement checks space without reserving it. Writes to a full pool can fail."}
+              message: {type: string, description: Reason for the last pool failure.}
+---
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata:
+  name: snapshots.compute.tenon.io
+spec:
+  group: compute.tenon.io
+  managed: true
+  scope: Namespaced
+  indexes:
+  - {name: gc-snapshots, fields: [metadata.namespace]}
+  names: {plural: snapshots, singular: snapshot, kind: Snapshot, listKind: SnapshotList}
+  immutableFields: ["metadata.labels['blip.tenon.io/stripe-uid']", "metadata.labels['blip.tenon.io/stripe-seed']"]
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: "A read-only disk created once from a Volume or an OCI image. Set the `hosts.compute.tenon.io/<node>` label to the string `\"true\"` for each full replica or striped reader. Keep the labels through deletion so Blip can remove every copy."
+        example:
+          metadata:
+            name: busybox
+            namespace: apps
+            labels: {hosts.compute.tenon.io/host-a: 'true'}
+          spec: {image: docker.io/library/busybox:1.37, sizeGiB: 1}
+        properties:
+          spec:
+            type: object
+            description: "Set volume alone or image with sizeGiB. Each replica needs a Ready DiskPool. Replication uses NVMe over a shared underlay and can skip unchanged blocks when hosts share a common ancestor."
+            properties:
+              volume: {type: string, description: "Name of a Volume in this namespace. For unstriped captures, include its node among the host labels. The disk keeps its size, encryption and integrity settings. Live captures are crash-consistent. On a public Sandbox save this identifies the writing Sandbox by UID."}
+              image: {type: string, description: "OCI image to import as an ext4 root filesystem, such as docker.io/library/busybox:1.37. One host resolves the tag and pulls the image for all replicas."}
+              striping:
+                type: object
+                description: "Mirror each 4 MiB chunk across two hosts. Requires host-status and snapshot-stripes (blip-fabric-stripes for sandbox fleets) and at least three eligible hosts. The spec is fixed at creation. Keep the source available through distribution."
+                properties:
+                  width: {type: integer, minimum: 3, description: "Number of distinct storage hosts. Defaults to all eligible hosts, capped at the parent's stripe width for an incremental save. Spare hosts can replace failed ones."}
+                  cachePolicy: {type: string, enum: [OnDemand, Hydrate], description: "Hydrate (default) copies the entire disk to each reader in the background. OnDemand caches frequently read blocks and depends on remote shards. It requires readers in demand mode."}
+              sizeGiB: {type: integer, minimum: 1, description: "Size in GiB of the disk for an image import. Omit for a Volume capture."}
+              encrypted: {type: boolean, description: "Encrypt the imported image at rest. Same-format copy-on-write clones share the Snapshot's key."}
+              integrity: {type: string, enum: ["", Journal, Direct], description: "Check an authentication tag on every 4 KiB block read from the imported disk. Journal protects against interrupted writes. Direct skips the journal, so a torn block fails to read. Empty disables checks."}
+          status:
+            type: object
+            description: "Recorded disk identity and format. Check hosts for local availability and striping for the health of the mirrored chunks."
+            properties:
+              phase: {type: string, enum: [Pending, Ready], description: "For public Sandbox saves. Pending reserves the name; Ready means the saved disk can be used by another Sandbox."}
+              disk: {type: string, description: Disk serial in the Sandbox that reserved this Snapshot.}
+              origin: {type: string, description: "Node that created the disk, or the original storage tenant for a public Sandbox save."}
+              backingUID: {type: string, description: UID of the physical Snapshot in the original storage tenant for a public Sandbox save.}
+              volumeSource:
+                type: object
+                description: Volume identity recorded before capture so retries cannot use a replacement with the same name.
+                required: [node, uid]
+                properties:
+                  node: {type: string, description: Node that holds the source Volume.}
+                  uid: {type: string, description: UID of the source Volume.}
+              striping:
+                type: object
+                description: Placement and availability of the striped Snapshot across storage hosts.
+                properties:
+                  phase: {type: string, enum: [Pending, Distributing, Ready, Degraded, Unavailable], description: "Pending waits for placement. Distributing builds the first mirrors. Ready means every chunk has two copies online. Degraded means some have only one. Unavailable means at least one chunk has none."}
+                  generation: {type: integer, description: Placement version that increases when a slot is reassigned or its host rejoins.}
+                  slots:
+                    type: array
+                    description: "Ordered ring of storage hosts. Each slot stores its own chunks and a mirror of the preceding slot's chunks."
+                    items:
+                      type: object
+                      properties:
+                        node: {type: string, description: Host assigned to this slot.}
+                        generation: {type: integer, description: Assignment version the host must report in its shard field to confirm completion.}
+                        offline: {type: boolean, description: Whether the controller has excluded this slot because its host or storage is unavailable.}
+                        session: {type: string, description: BlipHost readiness session for this assignment.}
+                  automatic: {type: object, additionalProperties: {type: boolean}, description: "Nodes whose host labels the controller added for storage or distribution. These labels alone do not request a reader."}
+                  source: {type: string, description: Host selected to import the image or capture the Volume for initial distribution.}
+                  uid: {type: string, description: UID of the original fabric Snapshot shared by all NVMe subsystems for this disk.}
+                  parentUID: {type: string, description: Original fabric UID of the captured parent. The top-level status.parentUID names its local projection.}
+                  peers:
+                    type: object
+                    description: Storage peers from the active fabric, keyed by node name. Only present on infrastructure Snapshots.
+                    additionalProperties:
+                      type: object
+                      required: [endpoint, publicKey]
+                      properties:
+                        endpoint: {type: string, description: Mesh underlay endpoint pinned by the fabric.}
+                        publicKey: {type: string, pattern: '^[0-9a-f]{64}$', description: Public storage key for the current host.}
+                        rdmaUnderlay: {type: string, description: Storage underlay enabled for RDMA.}
+                  specHash: {type: string, description: SHA-256 digest used to detect changes to the original striped Snapshot spec.}
+                  reuse:
+                    type: object
+                    description: Temporary record of unchanged data that hosts can reuse from the parent during distribution.
+                    properties:
+                      uid: {type: string, description: UID of the parent Snapshot used to verify unchanged data.}
+                      full: {type: string, description: Hexadecimal bitmap of unchanged 4 MiB chunks.}
+                      partial: {type: string, description: Hexadecimal pairs of little-endian chunk index and bit mask identifying unchanged 64 KiB blocks.}
+                      hashes: {type: string, description: Temporary hex records for columns absent on the seed host. Each little-endian chunk index and nonzero mask precedes the SHA-256 digests of its nonzero 64 KiB blocks.}
+              sizeGiB: {type: integer, description: Logical size of the captured or imported disk in GiB.}
+              encrypted: {type: boolean, description: Whether the stored disk is encrypted.}
+              integrity: {type: string, description: "Block integrity mode in use, or empty if disabled."}
+              digest: {type: string, description: Digest of the OCI image resolved at import.}
+              ancestors: {type: array, items: {type: string}, description: "Snapshot names recorded for incremental copies, nearest ancestor first."}
+              parentUID: {type: string, description: UID of the Snapshot from which the captured Volume was created.}
+              hosts:
+                type: object
+                description: "Replica, reader or shard status keyed by node name. Each Blip agent updates its own entry."
+                additionalProperties:
+                  type: object
+                  properties:
+                    phase: {type: string, enum: [Pending, Hydrating, Copying, Ready, Failed, Stored], description: "Pending waits for prerequisites. Copying transfers data. Stored confirms a shard, Hydrating allows reads backed by peers, and Ready means a complete local disk. See message for failures."}
+                    shard: {type: integer, description: Generation of the storage slot completed by this node.}
+                    shardPool: {type: string, description: UID of the DiskPool backing the local stripe device.}
+                    transfer:
+                      type: object
+                      description: Initial remote stripe publication in allocated 64 KiB blocks. Excludes holes, retries, later repairs and reader hydration.
+                      required: [reusedBlocks, replicatedBlocks, mixedBlocks]
+                      properties:
+                        reusedBlocks: {type: integer, description: Blocks shared or copied locally from the verified parent.}
+                        replicatedBlocks: {type: integer, description: Blocks received from the seed including any unproven data.}
+                        mixedBlocks: {type: integer, description: Reused blocks in chunks that also received seed data.}
+                    reading: {type: boolean, description: Whether this node requests access to peer shards for reading or repair.}
+                    from: {type: string, description: Source node for a replica transfer.}
+                    base: {type: string, description: "Name of the common ancestor used for an incremental transfer, or empty for a full copy."}
+                    copied: {type: integer, description: Copy progress on this node as a percentage.}
+                    message: {type: string, description: Current operation or reason this node is waiting or failed.}
+                    exports:
+                      type: array
+                      description: Peers that can read this node's replica or shard over NVMe.
+                      items:
+                        type: object
+                        properties:
+                          host: {type: string, description: Node receiving the export.}
+                          base: {type: string, description: "Common ancestor for this peer's incremental copy, if any."}
+                    keys:
+                      type: array
+                      description: Disk key encrypted separately for each receiving node.
+                      items:
+                        type: object
+                        properties:
+                          host: {type: string, description: Node that can decrypt this disk key.}
+                          publicKey: {type: string, description: "Recipient's public key from BlipHost.status.storage.publicKey."}
+                          key: {type: string, description: Disk key encrypted with the recipient's public key.}

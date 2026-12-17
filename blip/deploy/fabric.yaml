@@ -1,0 +1,553 @@
+# THIS FILE IS GENERATED. DO NOT MODIFY. Edit controllers/fabric.yaml.in and controllers/fabric.lua, then run make controllers.
+# Private to the platform. One projection per node, including nodes with no
+# guest networks. The node role can only read its own projection.
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata: {name: blipnodenetworks.compute.tenon.io}
+spec:
+  group: compute.tenon.io
+  scope: Cluster
+  names: {plural: blipnodenetworks, singular: blipnodenetwork, kind: BlipNodeNetwork, listKind: BlipNodeNetworkList}
+  immutableFields: ["metadata.labels['compute.tenon.io/node']", spec.host]
+  indexes:
+  - {name: node, fields: ["metadata.labels['compute.tenon.io/node']"]}
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: Local mesh policy and verified neighbor keys projected by blip-fabric.
+        required: [spec, status]
+        properties:
+          spec:
+            type: object
+            required: [generation, host, peers, tenants, managed, hosts]
+            properties:
+              generation: {type: string, minLength: 1, description: UID of the active SandboxFabric root.}
+              host:
+                type: object
+                required: [name, uid, address]
+                properties:
+                  name: {type: string, minLength: 1}
+                  uid: {type: string, minLength: 1, description: Infrastructure tenant UID.}
+                  address: {type: string}
+              peers:
+                type: array
+                description: Direct probe and tenant neighbors in stable key order.
+                items:
+                  type: object
+                  required: [name, address, endpoint]
+                  properties:
+                    name: {type: string, minLength: 1}
+                    address: {type: string}
+                    endpoint: {type: string}
+              tenants:
+                type: array
+                description: Networks with a local slice. Peer and Isolated include only the local subnet.
+                items:
+                  type: object
+                  required: [networks, egress]
+                  properties:
+                    networks: {type: object, additionalProperties: {type: string}}
+                    egress: {type: string, enum: [MeshOnly, Internet, Peer, Isolated]}
+                    peer:
+                      type: object
+                      required: [publicKey, endpoint]
+                      properties:
+                        publicKey: {type: string}
+                        endpoint: {type: string}
+              managed:
+                type: array
+                description: Disjoint inclusive IPv4 integer ranges covering all reserved addresses.
+                items: {type: array, minItems: 2, maxItems: 2, items: {type: integer, minimum: 0, maximum: 4294967295}}
+              hosts:
+                type: array
+                description: Overlay host addresses in the same compact range format.
+                items: {type: array, minItems: 2, maxItems: 2, items: {type: integer, minimum: 0, maximum: 4294967295}}
+          status:
+            type: object
+            required: [publicKey, keys]
+            properties:
+              publicKey: {type: string, description: Local key checked against all customer gateways or empty to withhold grants.}
+              keys:
+                type: array
+                description: One key per spec.peers entry. An empty key withdraws that peer.
+                items: {type: string}
+---
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata: {name: blip-fabric}
+rules:
+- apiGroups: [tenon.io]
+  resources: [tenontenants]
+  verbs: [aggregate]
+- apiGroups: [compute.tenon.io]
+  resources: [bliphosts]
+  verbs: [list, watch]
+- apiGroups: [compute.tenon.io]
+  resources: [sandboxdeployments, sandboxfabrics]
+  verbs: [get]
+- apiGroups: [compute.tenon.io]
+  resources: [blipnodenetworks]
+  verbs: [get, create, patch]
+---
+apiVersion: tenon.io/v1
+kind: TenonRoleBinding
+metadata: {name: blip-fabric}
+roleRef: {name: blip-fabric}
+subjects:
+- {kind: Group, name: mortise}
+---
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: blip-fabric}
+spec:
+  fleet: true
+  homeShard: 2
+  watches:
+  - {name: bliphosts, scope: all, apiVersion: compute.tenon.io/v1alpha1, resource: bliphosts}
+  - {name: sandboxdeployments, scope: all, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxdeployments, passive: true}
+  - {name: sandboxfabrics, scope: all, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxfabrics, passive: true}
+  - {name: blipnodenetworks, scope: all, apiVersion: compute.tenon.io/v1alpha1, resource: blipnodenetworks, passive: true}
+  script: |
+    do -- controllers/lib/inventory.lua
+    -- The deployment selects one immutable root. Only generation() follows a
+    -- subsequent activation; a load never substitutes another root or part.
+    do
+      local function nonempty(s)
+        return type(s) == "string" and s ~= ""
+      end
+
+      local function live(obj)
+        local deleted = obj and obj.metadata and obj.metadata.deletionTimestamp
+        return obj and (deleted == nil or deleted == "")
+      end
+
+      local function active()
+        local deployment = begin(""):get("sandboxdeployments", "default")
+        if live(deployment) and type(deployment.status) == "table" then
+          local ref = deployment.status.active
+          if type(ref) == "table" and nonempty(ref.uid) then return ref end
+        end
+      end
+
+      function generation()
+        local ref = active()
+        return ref and ref.uid or ""
+      end
+
+      local function chunk(ref)
+        local obj = begin(""):get("sandboxfabrics", ref.name)
+        local m = obj and obj.metadata
+        assert(m and m.name == ref.name and m.uid == ref.uid and live(obj),
+          "missing, stale or deleting SandboxFabric " .. ref.name)
+        assert(type(obj.spec) == "table", "invalid SandboxFabric spec: " .. ref.name)
+        return obj.spec
+      end
+
+      -- ipairs alone would silently drop rows after a hole or in a map.
+      local function row_count(rows)
+        assert(type(rows) == "table", "expected SandboxFabric array")
+        local n = 0
+        for _ in pairs(rows) do n = n + 1 end
+        for i = 1, n do
+          assert(type(rows[i]) == "table", "invalid SandboxFabric array")
+        end
+        return n
+      end
+
+      local function decimal(s, first, last, limit)
+        if first > last then return nil end
+        local n = 0
+        for i = first, last do
+          local digit = s:byte(i) - 48
+          if digit < 0 or digit > 9 then return nil end
+          n = n * 10 + digit
+          if n > limit then return nil end
+        end
+        return n
+      end
+
+      local function ipv4(s)
+        assert(type(s) == "string" and #s <= 15, "invalid IPv4 address")
+        local ip, start = 0, 1
+        for i = 1, 4 do
+          local stop = i == 4 and #s + 1 or plain_find(s, ".", start)
+          local octet = stop and decimal(s, start, stop - 1, 255)
+          assert(octet and (stop == start + 1 or s:byte(start) ~= 48), "invalid IPv4 address: " .. s)
+          ip = (ip << 8) | octet
+          start = stop + 1
+        end
+        return ip
+      end
+
+      local function private(ip)
+        local a, b = ip >> 24, (ip >> 16) & 255
+        return a == 10 or (a == 172 and b >= 16 and b <= 31) or (a == 192 and b == 168)
+      end
+
+      local function endpoint(s)
+        local colon = type(s) == "string" and plain_find(s, ":", 1)
+        local port = colon and decimal(s, colon + 1, #s, 65535)
+        assert(port and port > 0, "invalid WireGuard endpoint")
+        local ip = ipv4(s:sub(1, colon - 1))
+        local a = ip >> 24
+        assert(a > 0 and a < 224 and a ~= 127 and ip >> 16 ~= 0xa9fe, "invalid WireGuard endpoint: " .. s)
+        return ip, port
+      end
+
+      local function network(cidr)
+        local slash = type(cidr) == "string" and plain_find(cidr, "/", 1)
+        assert(slash, "invalid CIDR")
+        -- Like Rust's unsigned prefix parser, allow an explicit plus sign.
+        local start = slash + 1
+        if cidr:sub(start, start) == "+" then start = start + 1 end
+        local len = decimal(cidr, start, #cidr, 30)
+        assert(len and len > 0, "invalid fabric prefix: " .. cidr)
+        local ip = ipv4(cidr:sub(1, slash - 1))
+        local size = 1 << (32 - len)
+        local last = ip + size - 1
+        assert(ip % size == 0 and private(ip) and private(last), "expected a private network address: " .. cidr)
+        return ip, last
+      end
+
+      local function validate(f)
+        -- Sort just the numeric starts, reserving both ends of every guest
+        -- network and a single address for each host, endpoint and gateway.
+        local starts, ends = {}, {}
+        local overlap = "overlapping fabric networks or host addresses"
+        local function reserve(first, last)
+          assert(not ends[first], overlap)
+          starts[#starts + 1], ends[first] = first, last or first
+        end
+
+        for _, h in ipairs(f.ordered_hosts) do
+          local ip = ipv4(h.address)
+          local addr, port = endpoint(h.endpoint)
+          assert(nonempty(h.name) and nonempty(h.uid) and not f.by_name[h.name] and not f.hosts[h.uid]
+            and type(h.ring) == "string" and math.type(h.cell) == "integer" and h.cell >= 0 and h.cell <= 0xffffffff
+            and port == 51820 and private(ip), "invalid or duplicate fabric host: " .. tostring(h.name))
+          f.by_name[h.name], f.hosts[h.uid] = h, h
+          reserve(ip)
+          reserve(addr)
+        end
+
+        local pools, gateways, keys = {}, {}, {}
+        local zero_key = string.pack("c32", "")
+        for _, t in ipairs(f.ordered_tenants) do
+          assert(nonempty(t.uid) and not f.hosts[t.uid] and not f.tenants[t.uid]
+            and nonempty(t.pool) and not pools[t.pool] and nonempty(t.image) and nonempty(t.class)
+            and type(t.networks) == "table" and next(t.networks)
+            and (t.egress == "MeshOnly" or t.egress == "Internet" or t.egress == "Peer"
+              or (t.egress == "Isolated" and not t.clientCASha256))
+            and (t.egress == "Peer") == (t.peer ~= nil), "invalid or duplicate fabric tenant: " .. tostring(t.uid))
+          f.tenants[t.uid], pools[t.pool] = t, true
+          if t.egress == "Peer" then
+            local p = t.peer
+            assert(type(p) == "table" and nonempty(p.publicKey), "invalid fabric peer")
+            local ip = endpoint(p.endpoint)
+            -- Peers may share an outer destination IP, but never a public key.
+            if not gateways[ip] then
+              reserve(ip)
+              gateways[ip] = true
+            end
+            local key = base64_decode(p.publicKey)
+            assert(key and #key == 32 and key ~= zero_key and not keys[key], "invalid or shared peer public key")
+            keys[key] = true
+          end
+          for host, cidr in pairs(t.networks) do
+            assert(f.by_name[host], "unknown fabric host: " .. tostring(host))
+            reserve(network(cidr))
+          end
+        end
+        table.sort(starts)
+        for i = 2, #starts do assert(ends[starts[i - 1]] < starts[i], overlap) end
+      end
+
+      function load_fabric()
+        local ref = active()
+        assert(ref and nonempty(ref.name), "missing active sandbox deployment reference")
+        local root = chunk(ref)
+        local hosts, tenants = array({}), array({})
+        local function append(spec)
+          table.move(spec.hosts, 1, row_count(spec.hosts), #hosts + 1, hosts)
+          table.move(spec.tenants, 1, row_count(spec.tenants), #tenants + 1, tenants)
+        end
+        append(root)
+        assert(#hosts > 0, "SandboxFabric root has no hosts")
+        if root.parts ~= nil then
+          assert(row_count(root.parts) <= 127, "too many SandboxFabric parts")
+          local seen = {[ref.uid] = true}
+          for i, part in ipairs(root.parts) do
+            assert(part.name == ref.name .. "-" .. i and nonempty(part.uid) and not seen[part.uid],
+              "invalid or duplicate SandboxFabric part: " .. tostring(part.name))
+            seen[part.uid] = true
+          end
+          for _, part in ipairs(root.parts) do
+            local spec = chunk(part)
+            assert(spec.parts == nil, "nested SandboxFabric parts in " .. part.name)
+            append(spec)
+          end
+        end
+        local f = {hosts = {}, by_name = {}, tenants = {}, ordered_hosts = hosts,
+          ordered_tenants = tenants, generation = ref.uid}
+        validate(f)
+        return f
+      end
+    end
+    end
+    -- Only the platform sees the inventory and the cell streams. A node gets
+    -- routing policy for its own slices and a matching vector of keys.
+    local NODE, RESOURCE = "compute.tenon.io/node", "blipnodenetworks"
+    local fabric, managed, hosts, full
+    local nodes, cells, customers, owners = {}, {}, {}, {}
+    local waiting = {}
+
+    -- The loader has already checked syntax, alignment and disjointness. Send
+    -- exact inclusive runs, with no ownership information for unrelated ranges.
+    local function address(s)
+      local a, b, c, d = s:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)")
+      return (tonumber(a) << 24) | (tonumber(b) << 16) | (tonumber(c) << 8) | tonumber(d)
+    end
+
+    local function compact(ends)
+      local starts, runs = {}, array({})
+      for ip in pairs(ends) do starts[#starts+1] = ip end
+      table.sort(starts)
+      for _, ip in ipairs(starts) do
+        local last = runs[#runs]
+        if last and last[2]+1 == ip then last[2] = ends[ip]
+        else runs[#runs+1] = {ip, ends[ip]} end
+      end
+      return runs
+    end
+
+    -- Each peer costs a kernel task. Above 1024 hosts use a ring in each cell
+    -- and two direct links per host into each larger cell. Count slots across
+    -- cells so the reverse edges are spread evenly even for tiny source cells.
+    local function probes()
+      full = #fabric.ordered_hosts <= 1024
+      if full then return end
+      local function link(a, b)
+        if a ~= b then nodes[a].probes[b], nodes[b].probes[a] = true, true end
+      end
+      local ordered = {}
+      for _, cell in pairs(cells) do
+        table.sort(cell.names)
+        ordered[#ordered+1] = cell
+      end
+      table.sort(ordered, function(a, b)
+        if #a.names == #b.names then return a.id < b.id end
+        return #a.names < #b.names
+      end)
+      local slot = 0
+      for i, cell in ipairs(ordered) do
+        for j, name in ipairs(cell.names) do
+          link(name, cell.names[j % #cell.names + 1])
+          for k = i+1, #ordered do
+            local other = ordered[k].names
+            link(name, other[slot % #other + 1])
+            link(name, other[(slot+1) % #other + 1])
+          end
+          slot = slot + 2
+        end
+      end
+    end
+
+    function init()
+      fabric = load_fabric()
+      local reserved, overlay = {}, {}
+      for _, h in ipairs(fabric.ordered_hosts) do
+        local ip, endpoint = address(h.address), address(h.endpoint)
+        overlay[ip], reserved[ip], reserved[endpoint] = ip, ip, endpoint
+        nodes[h.name] = {probes = {}, tenants = array({})}
+        waiting[h.cell] = true
+        local cell = cells[h.cell] or {id = h.cell, names = {}, candidates = {}}
+        cells[h.cell], cell.names[#cell.names+1] = cell, h.name
+      end
+      probes()
+      -- Index just the actual slices, sharing each network map among its nodes.
+      for _, t in ipairs(fabric.ordered_tenants) do
+        if t.peer then
+          customers[t.peer.publicKey] = true
+          local ip = address(t.peer.endpoint)
+          reserved[ip] = ip
+        end
+        local policy = {networks = t.networks, egress = t.egress, peer = t.peer}
+        for name, cidr in pairs(t.networks) do
+          local tenants = nodes[name].tenants
+          -- Reserve every slice globally. Only mesh tenants get guest routes or neighbor edges.
+          if t.egress == "MeshOnly" or t.egress == "Internet" then
+            tenants[#tenants+1] = policy
+          else
+            tenants[#tenants+1] = {networks = {[name] = cidr}, egress = t.egress, peer = t.peer}
+          end
+          local ip, len = address(cidr), tonumber(cidr:match("(%d+)$"))
+          reserved[ip] = ip + (1 << (32-len)) - 1
+        end
+      end
+      managed, hosts = compact(reserved), compact(overlay)
+      -- A fresh controller starts with no keys. Let the first replays finish
+      -- before replacing live projections. Bound the wait for a stalled cell.
+      queue("*", 5)
+      return fabric.generation
+    end
+
+    local function bootstrap()
+      if not waiting then return end
+      waiting = nil
+      for name in pairs(nodes) do queue(name) end
+    end
+
+    -- Probe and tenant links are symmetric, so this also computes exactly the
+    -- recipients of a changed key. Never materialize a fleet-wide tenant clique.
+    local function neighbors(name, out)
+      if full then
+        for peer in pairs(nodes) do out[peer] = true end
+      else
+        for peer in pairs(nodes[name].probes) do out[peer] = true end
+        for _, t in ipairs(nodes[name].tenants) do
+          for peer in pairs(t.networks) do out[peer] = true end
+        end
+      end
+    end
+
+    local function wake(changes)
+      if waiting then return end
+      local dirty = {}
+      for name in pairs(changes) do
+        dirty[name] = true
+        neighbors(name, dirty)
+        if full then break end
+      end
+      for name in pairs(dirty) do queue(name) end
+    end
+
+    -- Remember suppressed candidates too: either owner changing can restore the
+    -- other, even when they share neither a probe edge nor a tenant.
+    local function unique(set)
+      local first = next(set)
+      if first and not next(set, first) then return first end
+    end
+
+    local function update(name, key, changes)
+      local old = nodes[name].key
+      if old == key then return end
+      if old then
+        local set = owners[old]
+        set[name] = nil
+        if not next(set) then owners[old] = nil
+        else
+          local other = unique(set)
+          if other then changes[other] = true end
+        end
+      end
+      if key then
+        local set = owners[key] or {}
+        local other = unique(set)
+        if other then changes[other] = true end
+        owners[key], set[name] = set, true
+      end
+      nodes[name].key, changes[name] = key, true
+    end
+
+    local zero = string.pack("c32", "")
+    local function candidate(obj, deleted)
+      local status = obj.status or {}
+      if deleted or (obj.metadata.deletionTimestamp or "") ~= "" or status.ready ~= true
+          or status.storageOnly == true then return end
+      local k = (status.network or {}).publicKey
+      local raw = type(k) == "string" and #k == 44 and base64_decode(k)
+      if raw and #raw == 32 and raw ~= zero and not customers[k] then return k end
+    end
+
+    function changed(resource, cell, uid, obj, deleted)
+      local h = fabric.hosts[uid]
+      if resource ~= "bliphosts" or not h or h.cell ~= cell or key(obj) ~= h.name then return end
+      local c, k = cells[cell], candidate(obj, deleted)
+      if c.candidates[h.name] == k then return end
+      c.candidates[h.name] = k
+      if persist then persist(h.name, k) end
+      if c.ready then
+        local changes = {}
+        update(h.name, k, changes)
+        wake(changes)
+      end
+    end
+
+    -- Restore only candidates, never grants. The watch must certify them again.
+    function restore(name, k)
+      cells[fabric.by_name[name].cell].candidates[name] = k
+    end
+
+    function lifecycle(resource, cell, phase)
+      local c = cells[cell]
+      if resource ~= "bliphosts" or not c then return end
+      -- No grants from a partial replay, or from an earlier connection.
+      local changes = {}
+      if phase == "ready" then
+        for _, name in ipairs(c.names) do update(name, c.candidates[name], changes) end
+        c.ready = true
+      else
+        if c.ready then
+          for _, name in ipairs(c.names) do update(name, nil, changes) end
+        end
+        c.ready = false
+        if phase == "reset" then
+          if persist then for name in pairs(c.candidates) do persist(name, nil) end end
+          c.candidates = {}
+        end
+      end
+      if waiting and phase ~= "reset" then
+        waiting[cell] = nil
+        if not next(waiting) then bootstrap() end
+      else
+        wake(changes)
+      end
+    end
+
+    local function project(name)
+      local h, set, names = fabric.by_name[name], {}, {}
+      neighbors(name, set)
+      set[name] = nil
+      for peer in pairs(set) do names[#names+1] = peer end
+      table.sort(names)
+      local peers, keys = array({}), array({})
+      for i, peer in ipairs(names) do
+        local remote, k = fabric.by_name[peer], nodes[peer].key
+        peers[i] = {name = peer, address = remote.address, endpoint = remote.endpoint}
+        keys[i] = k and unique(owners[k]) and k or ""
+      end
+      -- Echo the checked local key instead of distributing every customer's
+      -- gateway key to every node. A new local key starts in quarantine.
+      return {generation = fabric.generation, host = {name = name, uid = h.uid, address = h.address},
+              peers = peers, tenants = nodes[name].tenants, managed = managed, hosts = hosts},
+             {publicKey = nodes[name].key or "", keys = keys}
+    end
+
+    function reconcile(name)
+      if name == "*" then return bootstrap() end
+      local tx = begin("")
+      -- Fence an in-flight writer from an earlier deployment at commit, too.
+      local deployment = tx:get("sandboxdeployments", "default")
+      if not deployment or deployment.metadata.deletionTimestamp
+          or ((deployment.status or {}).active or {}).uid ~= fabric.generation then return end
+      local old = tx:get(RESOURCE, name)
+      local spec, status = project(name)
+      if not old then
+        tx:create(RESOURCE, {apiVersion = "compute.tenon.io/v1alpha1", kind = "BlipNodeNetwork",
+          metadata = {name = name, labels = {[NODE] = name}}, spec = spec, status = status})
+      else
+        assert(not old.metadata.deletionTimestamp and (old.metadata.labels or {})[NODE] == name,
+          "invalid or deleting network projection: " .. name)
+        local patch = {}
+        if json_encode(old.spec) ~= json_encode(spec) then patch.spec = spec end
+        if json_encode(old.status) ~= json_encode(status) then patch.status = status end
+        if not next(patch) then return end
+        tx:patch(RESOURCE, name, patch)
+      end
+      local ok, code = tx:commit()
+      if not ok then error("committing network for " .. name .. ": " .. code) end
+    end

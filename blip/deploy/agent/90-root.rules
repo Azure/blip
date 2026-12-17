@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="block", ATTR{serial}=="root", ATTR{queue/read_ahead_kb}="2048"

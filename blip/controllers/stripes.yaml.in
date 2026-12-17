@@ -1,0 +1,35 @@
+# A storage host's slot owns every Nth chunk and the preceding slot's mirror. Replace slots in place:
+# neither a host joining the cluster nor a repair changes any surviving assignment.
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata: {name: mortise-stripes}
+rules:
+- apiGroups: [compute.tenon.io]
+  resources: [snapshots]
+  verbs: [get, list, watch, patch]
+- apiGroups: [compute.tenon.io]
+  resources: [bliphosts, diskpools]
+  verbs: [get, list, watch]
+- apiGroups: [compute.tenon.io]
+  resources: [volumes]
+  verbs: [get]
+---
+apiVersion: tenon.io/v1
+kind: TenonRoleBinding
+metadata: {name: mortise-stripes}
+roleRef: {name: mortise-stripes}
+subjects:
+- {kind: Group, name: mortise}
+---
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: snapshot-stripes}
+spec:
+  perTenant: true
+  tenantSelector: {blip.tenon.io/infrastructure: "true"}
+  watches:
+  - {name: snapshots, apiVersion: compute.tenon.io/v1alpha1, resource: snapshots}
+  - {name: hosts, apiVersion: compute.tenon.io/v1alpha1, resource: bliphosts, scope: all}
+  - {name: pools, apiVersion: compute.tenon.io/v1alpha1, resource: diskpools, scope: all}
+  - {name: volumes, apiVersion: compute.tenon.io/v1alpha1, resource: volumes, passive: true}
+  script: |

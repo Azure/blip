@@ -1,17 +1,2 @@
-# Copyright (c) Microsoft Corporation.
-# Licensed under the MIT License.
-
-/bin/
-/build/
-/kubectl-blip
-/blip-*
-*.test
-/blipchat
-/inference-proxy/
-
-# Playwright test artifacts.
-/hack/e2e/opencode/browser/node_modules/
-/hack/e2e/blipchat-ui/node_modules/
-/hack/e2e/blipchat-ui/package-lock.json
-/hack/e2e/opencode/browser/test-results/
-/hack/e2e/opencode/browser/playwright-report/
+target/
+__pycache__/

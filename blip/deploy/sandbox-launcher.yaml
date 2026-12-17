@@ -1,0 +1,14 @@
+# Bind to controller:<UID> in the customer tenant. The controller keeps any
+# mutable aliases on its own resources; only the scheduler publishes saves.
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata: {name: sandbox-launcher}
+rules:
+- apiGroups: [compute.tenon.io]
+  resources: [sandboxes]
+  namespaces: [default]
+  verbs: [get, list, watch, create, delete]
+- apiGroups: [compute.tenon.io]
+  resources: [snapshots]
+  namespaces: [default]
+  verbs: [get, list, watch]

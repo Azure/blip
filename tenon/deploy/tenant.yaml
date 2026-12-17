@@ -1,0 +1,18 @@
+apiVersion: tenon.io/v1
+kind: TenonNamespace
+metadata: {name: default}
+---
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata: {name: tenant-operator}
+rules:
+- {apiGroups: [tenon.io], resources: [tenonnamespaces], verbs: [get, list, watch, create, patch]}
+- {apiGroups: [mortise.tenon.io], resources: [controllers], verbs: [get, list, watch, create, delete]}
+- {apiGroups: [tenon.io], resources: [tenonroles, tenonrolebindings], verbs: [get, list, watch, create, delete]}
+---
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata: {name: tenant-user}
+rules:
+- {apiGroups: [tenon.io], resources: [tenonnamespaces], verbs: [get, list, watch]}
+- {apiGroups: [mortise.tenon.io], resources: [controllers], verbs: [get, list, watch]}

@@ -1,0 +1,1980 @@
+# THIS FILE IS GENERATED. DO NOT MODIFY. Edit controllers/scheduler.yaml.in and controllers/scheduler.lua, then run make controllers.
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: blip-scheduler}
+spec:
+  fleet: true
+  homeShard: 1
+  settings: {shard: 0, count: 1, workers: 16}
+  watches:
+  - {name: sandboxes, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxes, scope: all, partition: uid}
+  - {name: sandboxplacements, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxplacements, partition: compute.tenon.io/placement-hash}
+  - {name: virtualmachineclaims, apiVersion: compute.tenon.io/v1alpha1, resource: virtualmachineclaims, namespace: default, partition: compute.tenon.io/placement-hash}
+  - {name: virtualmachinepools, apiVersion: compute.tenon.io/v1alpha1, resource: virtualmachinepools, namespace: default}
+  - {name: snapshots, apiVersion: compute.tenon.io/v1alpha1, resource: snapshots, passive: true}
+  - {name: sandboxattempts, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxattempts, passive: true}
+  - {name: sandboxdeployments, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxdeployments, passive: true}
+  - {name: sandboxfabrics, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxfabrics, passive: true}
+  - {name: transcripts, apiVersion: compute.tenon.io/v1alpha1, resource: transcripts, passive: true}
+  - {name: streams, apiVersion: tenon.io/v1, resource: tenonstreams, passive: true}
+  script: |
+    do -- controllers/lib/inventory.lua
+    -- The deployment selects one immutable root. Only generation() follows a
+    -- subsequent activation; a load never substitutes another root or part.
+    do
+      local function nonempty(s)
+        return type(s) == "string" and s ~= ""
+      end
+
+      local function live(obj)
+        local deleted = obj and obj.metadata and obj.metadata.deletionTimestamp
+        return obj and (deleted == nil or deleted == "")
+      end
+
+      local function active()
+        local deployment = begin(""):get("sandboxdeployments", "default")
+        if live(deployment) and type(deployment.status) == "table" then
+          local ref = deployment.status.active
+          if type(ref) == "table" and nonempty(ref.uid) then return ref end
+        end
+      end
+
+      function generation()
+        local ref = active()
+        return ref and ref.uid or ""
+      end
+
+      local function chunk(ref)
+        local obj = begin(""):get("sandboxfabrics", ref.name)
+        local m = obj and obj.metadata
+        assert(m and m.name == ref.name and m.uid == ref.uid and live(obj),
+          "missing, stale or deleting SandboxFabric " .. ref.name)
+        assert(type(obj.spec) == "table", "invalid SandboxFabric spec: " .. ref.name)
+        return obj.spec
+      end
+
+      -- ipairs alone would silently drop rows after a hole or in a map.
+      local function row_count(rows)
+        assert(type(rows) == "table", "expected SandboxFabric array")
+        local n = 0
+        for _ in pairs(rows) do n = n + 1 end
+        for i = 1, n do
+          assert(type(rows[i]) == "table", "invalid SandboxFabric array")
+        end
+        return n
+      end
+
+      local function decimal(s, first, last, limit)
+        if first > last then return nil end
+        local n = 0
+        for i = first, last do
+          local digit = s:byte(i) - 48
+          if digit < 0 or digit > 9 then return nil end
+          n = n * 10 + digit
+          if n > limit then return nil end
+        end
+        return n
+      end
+
+      local function ipv4(s)
+        assert(type(s) == "string" and #s <= 15, "invalid IPv4 address")
+        local ip, start = 0, 1
+        for i = 1, 4 do
+          local stop = i == 4 and #s + 1 or plain_find(s, ".", start)
+          local octet = stop and decimal(s, start, stop - 1, 255)
+          assert(octet and (stop == start + 1 or s:byte(start) ~= 48), "invalid IPv4 address: " .. s)
+          ip = (ip << 8) | octet
+          start = stop + 1
+        end
+        return ip
+      end
+
+      local function private(ip)
+        local a, b = ip >> 24, (ip >> 16) & 255
+        return a == 10 or (a == 172 and b >= 16 and b <= 31) or (a == 192 and b == 168)
+      end
+
+      local function endpoint(s)
+        local colon = type(s) == "string" and plain_find(s, ":", 1)
+        local port = colon and decimal(s, colon + 1, #s, 65535)
+        assert(port and port > 0, "invalid WireGuard endpoint")
+        local ip = ipv4(s:sub(1, colon - 1))
+        local a = ip >> 24
+        assert(a > 0 and a < 224 and a ~= 127 and ip >> 16 ~= 0xa9fe, "invalid WireGuard endpoint: " .. s)
+        return ip, port
+      end
+
+      local function network(cidr)
+        local slash = type(cidr) == "string" and plain_find(cidr, "/", 1)
+        assert(slash, "invalid CIDR")
+        -- Like Rust's unsigned prefix parser, allow an explicit plus sign.
+        local start = slash + 1
+        if cidr:sub(start, start) == "+" then start = start + 1 end
+        local len = decimal(cidr, start, #cidr, 30)
+        assert(len and len > 0, "invalid fabric prefix: " .. cidr)
+        local ip = ipv4(cidr:sub(1, slash - 1))
+        local size = 1 << (32 - len)
+        local last = ip + size - 1
+        assert(ip % size == 0 and private(ip) and private(last), "expected a private network address: " .. cidr)
+        return ip, last
+      end
+
+      local function validate(f)
+        -- Sort just the numeric starts, reserving both ends of every guest
+        -- network and a single address for each host, endpoint and gateway.
+        local starts, ends = {}, {}
+        local overlap = "overlapping fabric networks or host addresses"
+        local function reserve(first, last)
+          assert(not ends[first], overlap)
+          starts[#starts + 1], ends[first] = first, last or first
+        end
+
+        for _, h in ipairs(f.ordered_hosts) do
+          local ip = ipv4(h.address)
+          local addr, port = endpoint(h.endpoint)
+          assert(nonempty(h.name) and nonempty(h.uid) and not f.by_name[h.name] and not f.hosts[h.uid]
+            and type(h.ring) == "string" and math.type(h.cell) == "integer" and h.cell >= 0 and h.cell <= 0xffffffff
+            and port == 51820 and private(ip), "invalid or duplicate fabric host: " .. tostring(h.name))
+          f.by_name[h.name], f.hosts[h.uid] = h, h
+          reserve(ip)
+          reserve(addr)
+        end
+
+        local pools, gateways, keys = {}, {}, {}
+        local zero_key = string.pack("c32", "")
+        for _, t in ipairs(f.ordered_tenants) do
+          assert(nonempty(t.uid) and not f.hosts[t.uid] and not f.tenants[t.uid]
+            and nonempty(t.pool) and not pools[t.pool] and nonempty(t.image) and nonempty(t.class)
+            and type(t.networks) == "table" and next(t.networks)
+            and (t.egress == "MeshOnly" or t.egress == "Internet" or t.egress == "Peer"
+              or (t.egress == "Isolated" and not t.clientCASha256))
+            and (t.egress == "Peer") == (t.peer ~= nil), "invalid or duplicate fabric tenant: " .. tostring(t.uid))
+          f.tenants[t.uid], pools[t.pool] = t, true
+          if t.egress == "Peer" then
+            local p = t.peer
+            assert(type(p) == "table" and nonempty(p.publicKey), "invalid fabric peer")
+            local ip = endpoint(p.endpoint)
+            -- Peers may share an outer destination IP, but never a public key.
+            if not gateways[ip] then
+              reserve(ip)
+              gateways[ip] = true
+            end
+            local key = base64_decode(p.publicKey)
+            assert(key and #key == 32 and key ~= zero_key and not keys[key], "invalid or shared peer public key")
+            keys[key] = true
+          end
+          for host, cidr in pairs(t.networks) do
+            assert(f.by_name[host], "unknown fabric host: " .. tostring(host))
+            reserve(network(cidr))
+          end
+        end
+        table.sort(starts)
+        for i = 2, #starts do assert(ends[starts[i - 1]] < starts[i], overlap) end
+      end
+
+      function load_fabric()
+        local ref = active()
+        assert(ref and nonempty(ref.name), "missing active sandbox deployment reference")
+        local root = chunk(ref)
+        local hosts, tenants = array({}), array({})
+        local function append(spec)
+          table.move(spec.hosts, 1, row_count(spec.hosts), #hosts + 1, hosts)
+          table.move(spec.tenants, 1, row_count(spec.tenants), #tenants + 1, tenants)
+        end
+        append(root)
+        assert(#hosts > 0, "SandboxFabric root has no hosts")
+        if root.parts ~= nil then
+          assert(row_count(root.parts) <= 127, "too many SandboxFabric parts")
+          local seen = {[ref.uid] = true}
+          for i, part in ipairs(root.parts) do
+            assert(part.name == ref.name .. "-" .. i and nonempty(part.uid) and not seen[part.uid],
+              "invalid or duplicate SandboxFabric part: " .. tostring(part.name))
+            seen[part.uid] = true
+          end
+          for _, part in ipairs(root.parts) do
+            local spec = chunk(part)
+            assert(spec.parts == nil, "nested SandboxFabric parts in " .. part.name)
+            append(spec)
+          end
+        end
+        local f = {hosts = {}, by_name = {}, tenants = {}, ordered_hosts = hosts,
+          ordered_tenants = tenants, generation = ref.uid}
+        validate(f)
+        return f
+      end
+    end
+    end
+    do -- controllers/lib/capacity.lua
+    -- Cell-local hints. A credit bounds speculative offers; only the destination's
+    -- pool transaction can actually allocate a VM.
+    function new_capacity(fabric, shard, count, wake, available)
+      local TTL, ORIGIN, DESTINATION, CELL = 30, 512, 256, 480
+      local tail = -2.0 * count -- two more rounds of offers across the shards
+      -- Leave workers for other destinations during a partition. These permits
+      -- bound concurrent deliveries, independently of the outstanding offer cap.
+      local parallel = math.min(8, math.ceil((settings and settings.workers or 16) / 4))
+      local capacity, origins, destinations, cells, expiry = {}, {}, {}, {}, {}
+      -- Direct probes supplement the bounded heap sample on wide fabrics.
+      -- Collisions and withdrawals are harmless: recheck the slice and name.
+      local copies, readers = {}, {}
+      local function copy_slot(name) return fnv1a(name) % 2048 end
+
+      -- Each tenant has a heap of cells, each cell a heap of slices. Its best
+      -- price is always at the root, even for a tenant spanning the whole fleet.
+      -- A slice can also be in the expiry heap. Neither heap keeps old entries.
+      local function before(a, b, key)
+        return a[key] < b[key] or a[key] == b[key] and a.rank < b.rank
+      end
+
+      local function index(heap, v, priority)
+        local key, slot = "priority", "slot"
+        if heap == expiry then key, slot = "expires", "pos" end
+        if v[key] == priority then return end
+        local i = v[slot] or #heap + 1
+        v[key] = priority
+        if not priority then
+          v[slot] = nil
+          v = table.remove(heap)
+          if i > #heap then return end
+        end
+        while i > 1 and before(v, heap[i >> 1], key) do
+          local parent = heap[i >> 1]
+          heap[i], parent[slot] = parent, i
+          i = i >> 1
+        end
+        while heap[2*i] do
+          local child = 2*i
+          if heap[child+1] and before(heap[child+1], heap[child], key) then child = child+1 end
+          if not before(heap[child], v, key) then break end
+          heap[i], heap[child][slot] = heap[child], i
+          i = child
+        end
+        heap[i], v[slot] = v, i
+      end
+
+      -- Join only actual network slices. For an unsharded scheduler break ties
+      -- by unsigned rendezvous rank (flip the sign bit for Lua comparisons).
+      local by_name = {}
+      for uid, h in pairs(fabric.hosts) do
+        local d = {host=h, pools={}, offered=0, active=0}
+        by_name[h.name], destinations[uid] = d, d
+        cells[h.cell] = cells[h.cell] or {}
+      end
+      local function by_host(a, b) return a.dest.host.name < b.dest.host.name end
+      for uid, t in pairs(fabric.tenants) do
+        local o = {tenant=t, cells={}, holds={}, used=0}
+        origins[uid] = o
+        local members, size = {}, 0
+        for name, cidr in pairs(t.networks) do
+          local d = by_name[name]
+          local h = d.host
+          local b = o.cells[h.cell]
+          if not b then
+            b = {left=CELL, rank=math.maxinteger}
+            if count == 1 then b.rank = fnv1a(string.pack(">I8", h.cell) .. uid) ~ math.mininteger end
+            o.cells[h.cell], size = b, size + 1
+          end
+          local s = {origin=o, dest=d, budget=b, cidr=cidr, heartbeat=0, claimed=0,
+            outstanding=0, spent=0, carried=0}
+          if count == 1 then s.rank = fnv1a((h.ring or "") .. uid) ~ math.mininteger end
+          members[#members+1] = s
+          d.pools[t.pool] = s
+          local slices = cells[h.cell]
+          slices[#slices+1] = s
+        end
+        -- Reserve 32 offers for another cell only if this origin has one.
+        if size == 1 then members[1].budget.left = ORIGIN end
+        if count > 1 then
+          -- Stripe the tenant, not each (often singleton) ring. Watch order,
+          -- outages and refills must not reshuffle the shards' starting points.
+          table.sort(members, by_host)
+          local start = #members > count and shard * #members // count or shard
+          for i, s in ipairs(members) do
+            s.rank = (i - 1 - start) % #members
+            s.bias = s.rank * math.min(1, count / #members)
+            s.budget.rank = math.min(s.budget.rank, s.rank)
+          end
+        end
+      end
+
+      local function free(s, at)
+        if not s.parked or s.deadline <= at then return 0 end
+        return math.max(0, s.parked - s.outstanding - s.spent)
+      end
+
+      local function refresh(s, at, skip)
+        local b, slots = s.budget, free(s, at)
+        local price
+        if slots > 0 and not skip and not cells[s.dest.host.cell].replaying and s.dest.offered < DESTINATION then
+          -- Watch updates lag a burst. Budget as if each peer issued as many
+          -- unseen offers as we did. This affects order only: an uneven shard
+          -- can borrow every real credit when it runs out of its share. A queue
+          -- that already covers the parks is a last resort even then.
+          price = slots <= s.backlog and math.huge or
+            s.backlog - slots + (count - 1.0) * (s.outstanding + s.spent)
+          -- A few newly reported parks can attract every shard at once. Stagger
+          -- the last two rounds by stripe, by less than one round of offers.
+          if count > 1 and price >= tail then price = price + s.bias end
+        end
+        index(b, s, price)
+        index(s.origin, b, b.left > 0 and b[1] and b[1].priority or nil)
+      end
+
+      local function unsigned(n)
+        return type(n) == "number" and n >= 0 and math.tointeger(n) ~= nil
+      end
+
+      local function update(s, obj, at)
+        local previous, st = s.parked, obj.status
+        s.parked = nil
+        if type(st) ~= "table" or type(st.healthy) ~= "boolean" or not unsigned(st.heartbeat)
+            or not unsigned(st.parked) or not unsigned(st.backlog)
+            or st.claimed ~= nil and not unsigned(st.claimed) then return end
+        local t, cached, local_disks = s.origin.tenant, false
+        if st.localImages ~= nil then
+          if type(st.localImages) ~= "table" then return end
+          for i, image in pairs(st.localImages) do
+            if math.type(i) ~= "integer" or i < 1 or i > #st.localImages or type(image) ~= "string" then return end
+            if image == t.image then cached = true
+            elseif i <= 32 and #image <= 253 then
+              local_disks = local_disks or {}
+              local_disks[image] = true
+            end
+          end
+        end
+        local beat, wall = st.heartbeat, math.floor(now())
+        if beat == 0 or beat < s.heartbeat or beat == s.future then return end
+        if beat > wall + 5 then
+          -- A relist must not age this stamp into eligibility. Allow correction.
+          s.future = beat
+          return
+        end
+        local spec, deleting = obj.spec, obj.metadata.deletionTimestamp
+        local eligible = st.healthy and (not deleting or deleting == "") and type(spec) == "table"
+          and spec.sandboxTenantUID == t.uid and spec.sandboxImage == t.image and spec.sandboxClass == t.class
+          and type(spec.network) == "table" and spec.network.cidr == s.cidr
+        -- A parked drop and a claimed rise may describe the same binds.
+        local claimed = st.claimed or 0
+        local matched = math.max(0, (previous or 0) - st.parked, claimed - s.claimed)
+        local deadline = at + math.max(0, TTL - math.max(0, wall - beat))
+        if beat > s.heartbeat then
+          s.heartbeat, s.future, s.deadline = beat, nil, deadline
+          -- The next inventory can predate some binds. Carry unmatched debits
+          -- through one renewal only: releases and refills can mask a bind.
+          s.spent = math.max(0, s.spent - math.max(matched, s.carried))
+          s.carried = s.spent
+        else
+          -- Even across a disconnect or a clock step, a replay cannot renew TTL.
+          s.deadline = math.min(s.deadline, deadline)
+          if previous and eligible and s.deadline > at and matched > 0 then
+            s.spent = math.max(0, s.spent - matched)
+            s.carried = math.max(0, s.carried - matched)
+          end
+        end
+        s.claimed = claimed
+        if eligible then
+          s.parked, s.backlog, s.cached, s.local_disks = st.parked, st.backlog, cached, local_disks
+          if local_disks then
+            for name in pairs(local_disks) do copies[copy_slot(name)] = s end
+          end
+        end
+      end
+
+      function capacity:pool(uid, obj, deleted)
+        local d, m = destinations[uid], obj.metadata or obj
+        local s = d and m.namespace == "default" and d.pools[m.name]
+        if not s or deleted and m.uid and s.uid and m.uid ~= s.uid then return end
+        -- Tenon RVs are decimal u64s. An equal version can be replayed after a
+        -- gap, but a delayed add must not resurrect a deleted pool.
+        local rv = m.resourceVersion and tostring(m.resourceVersion)
+        if rv and s.rv and (#rv < #s.rv or #rv == #s.rv and rv < s.rv or rv == s.rv and s.deleted) then return end
+        s.rv, s.deleted, s.saved = rv or s.rv, deleted, nil
+        local at = monotonic()
+        local before = free(s, at)
+        if deleted then
+          s.parked = nil
+        else
+          if m.uid ~= s.uid then s.parked, s.uid, s.reader = nil, m.uid, nil end
+          update(s, obj, at)
+        end
+        if not s.parked then s.local_disks, s.reader = nil, nil end
+        if persist then
+          persist("pool:" .. uid .. "/" .. m.name, {uid = s.uid, rv = s.rv, deleted = deleted,
+            parked = s.parked, claimed = s.claimed, backlog = s.backlog, cached = s.cached,
+            heartbeat = s.heartbeat, future = s.future, expires = s.deadline and now() + s.deadline - at})
+        end
+        index(expiry, s, s.parked and s.deadline > at and s.deadline or nil)
+        refresh(s, at)
+        if s.slot then
+          local o = s.origin
+          local added = math.min(free(s, at), s.budget.left, ORIGIN - o.used, DESTINATION - d.offered) - before
+          if added > 0 then wake(o.tenant.uid, added) end
+        end
+      end
+
+      -- Saved hints remain quarantined through a resume, including across another
+      -- disconnect. Do not treat a new sample after a gap as a consecutive one.
+      function capacity:load(uid, name, row)
+        local s = destinations[uid].pools[name]
+        s.uid, s.rv, s.deleted = row.uid, row.rv, row.deleted
+        s.saved, s.claimed, s.backlog, s.cached = row.parked, row.claimed, row.backlog, row.cached
+        s.heartbeat, s.future = row.heartbeat, row.future
+        s.deadline = row.expires and monotonic() + math.min(TTL, row.expires - now())
+      end
+
+      function capacity:disconnect(cell, pause)
+        local slices = cells[cell]
+        if not slices then return end
+        if pause then slices.replaying = true end
+        local at = monotonic()
+        for _, s in ipairs(slices) do
+          if pause then s.saved = s.parked or s.saved
+          else
+            s.saved = nil
+            if persist then persist("pool:" .. s.dest.host.uid .. "/" .. s.origin.tenant.pool, nil) end
+          end
+          s.parked, s.reader = nil, nil
+          if not pause then s.local_disks = nil end
+          index(expiry, s, nil)
+          refresh(s, at)
+        end
+      end
+
+      -- For streaming watch replays, bracket the pool calls with reset(cell)
+      -- and sync(cell). No partial inventory is eligible or wakes waiters.
+      function capacity:reset(cell)
+        if not cells[cell] then return end
+        self:disconnect(cell)
+        cells[cell].replaying = true
+      end
+
+      function capacity:sync(cell)
+        local slices = cells[cell]
+        if not slices or not slices.replaying then return end
+        slices.replaying = nil
+        local at = monotonic()
+        for _, s in ipairs(slices) do
+          if s.saved then
+            s.parked, s.saved = s.saved, nil
+            index(expiry, s, s.deadline > at and s.deadline or nil)
+          end
+          refresh(s, at)
+          if s.slot then
+            local slots = math.min(free(s, at), s.budget.left, ORIGIN - s.origin.used, DESTINATION - s.dest.offered)
+            if slots > 0 then wake(s.origin.tenant.uid, slots) end
+          end
+        end
+      end
+
+      function capacity:expire()
+        local at = monotonic()
+        while expiry[1] and expiry[1].deadline <= at do
+          local s = expiry[1]
+          index(expiry, s, nil)
+          refresh(s, at)
+        end
+      end
+
+      -- A budget crossing hides a whole cell at once. Only a destination limit
+      -- crossing changes the readiness of other tenants' pools on this host.
+      local function charge(s, delta, at, bound)
+        local o, d, b = s.origin, s.dest, s.budget
+        o.used, d.offered = o.used + delta, d.offered + delta
+        b.left = b.left - delta
+        if not bound then s.outstanding = s.outstanding + delta end
+        if d.offered == (delta == 1 and DESTINATION or DESTINATION - 1) then
+          for _, other in pairs(d.pools) do refresh(other, at) end
+        else
+          refresh(s, at)
+        end
+      end
+
+      local function spend(o, work, s)
+        s.spent = s.spent + 1
+        o.last, o.last_uid = s.spent == 1 and s or nil, work.uid
+      end
+
+      function capacity:observe(work, uid, claim)
+        local d, o = destinations[uid], origins[work.origin]
+        local s = d and o and d.pools[o.tenant.pool]
+        local spec, st = claim.spec, claim.status
+        if not s or type(spec) ~= "table" or spec.pool ~= o.tenant.pool or type(st) ~= "table" or st.node ~= d.host.name
+            or type(st.virtualMachine) ~= "string" or st.virtualMachine == "" then return end
+        -- The VM is already off the parked list while its disks attach. Let the
+        -- next inventory pay this debit without waiting for Ready. The exchange
+        -- changes neither free slots nor offer limits and is idempotent on replay.
+        if o.holds[work.uid] == s then
+          o.holds[work.uid] = {bound=s}
+          s.outstanding = s.outstanding - 1
+          spend(o, work, s)
+        end
+        -- A Ready reader can leave hot OnDemand blocks, not necessarily a full
+        -- disk. Keep at most 2048 such hints and only the last set per slice.
+        if st.phase ~= "Ready" or not s.parked or type(spec.disks) ~= "table" or #spec.disks > 16 then return end
+        local slot = fnv1a(uid .. "\0" .. spec.pool) % 2048
+        if readers[slot] then readers[slot].reader = nil end
+        local reader = {monotonic() + TTL}
+        for _, disk in ipairs(spec.disks) do
+          local name = type(disk) == "table" and disk.snapshot
+          if type(name) == "string" and #name <= 253 then
+            reader[name] = true
+            if name ~= o.tenant.image then
+              local i = copy_slot(name)
+              local copy = copies[i]
+              if not (copy and copy.local_disks and copy.local_disks[name]) then copies[i] = s end
+            end
+          end
+        end
+        readers[slot], s.reader = s, reader
+      end
+
+      -- A pool's configured root may be remotely readable. For restores use
+      -- only exact backing names. An eligible capture host can fork the complete
+      -- COW origin shard; a neighbour in its storage ring is a weaker hint.
+      local function locality(s, sources, at)
+        local h, reader = s.dest.host, s.reader
+        if reader and reader[1] <= at then s.reader, reader = nil, nil end
+        if not sources then
+          return reader and reader[s.origin.tenant.image] and 2 or s.cached and 1 or 0, 0
+        end
+        local score, near = 0, 0
+        for name, origin in pairs(sources) do
+          local source = fabric.hosts[origin]
+          if s.local_disks and s.local_disks[name] then score = score + 4
+          elseif h.uid == origin then score = score + 2
+          elseif reader and reader[name] then score = score + 1 end
+          if source then
+            if h.ring and h.ring ~= "" and h.ring == source.ring then near = near + 2 end
+            if h.cell == source.cell then near = near + 1 end
+          end
+        end
+        return score, near
+      end
+
+      local function better(s, best, home, at, sources)
+        if not s or s == best or not s.slot or not s.budget.slot or s.deadline <= at then return false end
+        -- Do not queue behind a saturated delivery permit or an advertised
+        -- backlog while another host can take an immediate bind.
+        local ready = s.priority < math.huge and s.dest.active < parallel
+        if ready ~= (best.priority < math.huge and best.dest.active < parallel) then return ready end
+        -- With room for another two full rounds, a warm restore is worth one
+        -- park of skew. Never pay this premium for proximity alone.
+        if s.priority ~= best.priority then
+          if sources and s.priority < tail and best.priority < tail and math.abs(s.priority - best.priority) <= 1 then
+            local warm = s.backlog == 0 and locality(s, sources, at) > 0
+            if warm ~= (best.backlog == 0 and locality(best, sources, at) > 0) then return warm end
+          end
+          return s.priority < best.priority
+        end
+        if s.priority == math.huge then
+          local a, b = free(s, at) - s.backlog, free(best, at) - best.backlog
+          if a ~= b then return a > b end
+        end
+        if s.backlog ~= best.backlog then return s.backlog < best.backlog end
+        -- Stagger the partial rounds at the end of a burst. Otherwise every
+        -- shard can take the same last warm park before any pool watch catches up.
+        if count > 1 and s.priority >= tail then return s.rank < best.rank end
+        local score, near = locality(s, sources, at)
+        local other, far = locality(best, sources, at)
+        if score ~= other then return score > other end
+        if near ~= far then return near > far end
+        if s.budget ~= best.budget then
+          if home == s.budget or home == best.budget then return home == s.budget end
+          if count == 1 then return s.budget.rank < best.budget.rank end
+        end
+        return s.rank < best.rank
+      end
+
+      local function choose(o, home, at, sources)
+        -- Expiry is also lazy: keep withdrawing stale winners until the best
+        -- live price is visible. Inspect all small fleets, a bounded prefix on
+        -- larger ones, and probe the home cell and disk locations directly.
+        while o[1] and o[1][1].deadline <= at do refresh(o[1][1], at) end
+        if not o[1] then return end
+        local best, left = o[1][1], 16
+        for _, b in ipairs(o) do
+          local n = math.min(left, #b)
+          for i = 1, n do
+            if better(b[i], best, home, at, sources) then best = b[i] end
+          end
+          left = left - n
+          if left == 0 then break end
+        end
+        if left == 0 then
+          if home and better(home[1], best, home, at, sources) then best = home[1] end
+          if sources then
+            for name, origin in pairs(sources) do
+              local d = destinations[origin]
+              local s = d and d.pools[o.tenant.pool]
+              if better(s, best, home, at, sources) then best = s end
+              s = copies[copy_slot(name)]
+              if s and s.origin == o and (s.local_disks and s.local_disks[name]
+                  or s.reader and s.reader[1] > at and s.reader[name])
+                  and better(s, best, home, at, sources) then best = s end
+            end
+          end
+        end
+        return best
+      end
+
+      function capacity:place(work, tenant, previous, sources)
+        local o = origins[work.origin]
+        if not o or tenant.uid ~= work.origin or o.used >= ORIGIN or o.holds[work.uid] then return nil end
+        -- The previous destination is a fallback only, even across cells.
+        local d, at = destinations[previous], monotonic()
+        local old = d and d.pools[o.tenant.pool]
+        if old then refresh(old, at, true) end
+        local s = choose(o, o.cells[work.cell], at, sources)
+        if old then
+          refresh(old, at)
+          if not s and old.slot and old.budget.left > 0 then s = old end
+        end
+        if not s then return nil end
+        o.holds[work.uid] = s
+        charge(s, 1, at)
+        -- The eligibility checks above belong to this exact pool version. Open
+        -- can condition on it instead of doing a second cross-cell read.
+        return s.dest.host.uid, s.rv
+      end
+
+      -- Replay unresolved Offered placements independently of live inventory and
+      -- limits. These holds survive expiry/disconnect until handoff resolves them.
+      function capacity:restore(work, dest)
+        local o, d = origins[work.origin], destinations[dest]
+        local s = o and d and d.pools[o.tenant.pool]
+        if not s or o.holds[work.uid] ~= nil then return end
+        o.holds[work.uid] = s
+        charge(s, 1, monotonic())
+      end
+
+      -- Pool deltas wake directly. The handoff queue uses the return values of
+      -- release(work, true) and retire to wake one waiter on Ready or recycle.
+      function capacity:release(work, spent)
+        local o = origins[work.origin]
+        if not o then return false end
+        local hold = o.holds[work.uid]
+        -- Ready can beat even the first Offered watch event. Until retirement or
+        -- a Closed/absent placement, false fences a late restore without a charge.
+        if spent then o.holds[work.uid] = false else o.holds[work.uid] = nil end
+        if not hold then return false end
+        if spent and not hold.bound then spend(o, work, hold) end
+        charge(hold.bound or hold, -1, monotonic(), hold.bound)
+        return true
+      end
+
+      function capacity:retire(work, gone)
+        local o = origins[work.origin]
+        if not o then return false end
+        local s = o.holds[work.uid]
+        if s then
+          if not gone and not s.bound then
+            -- A rejection consumes the stale hint until the next inventory.
+            o.last = nil
+            s.spent, s.carried = s.spent + 1, s.carried + 1
+          end
+          self:release(work, false)
+          return false
+        end
+        o.holds[work.uid] = nil
+        -- Only a deleted Sandbox can cancel its own unmatched serial bind.
+        if not o.last or o.last_uid ~= work.uid then return false end
+        s, o.last = o.last, nil
+        if not gone or s.spent ~= 1 then return false end
+        local waiting = not s.slot
+        s.spent, s.carried = 0, 0
+        refresh(s, monotonic())
+        return waiting and s.slot ~= nil
+      end
+
+      -- Recovery targets the recorded UID even while its cell is disconnected.
+      function capacity:acquire(uid, work)
+        local d = destinations[uid]
+        if not d then return false end
+        if d.active >= parallel then
+          if work then
+            d.waiters = d.waiters or {}
+            work.busy = d.waiters
+          end
+          return false
+        end
+        d.active = d.active + 1
+        return true
+      end
+
+      function capacity:finish(uid)
+        local d = destinations[uid]
+        if d and d.active > 0 then
+          d.active = d.active - 1
+          if d.waiters and d.waiters[1] then available(d.waiters) end
+        end
+      end
+
+      return capacity
+    end
+    end
+    do -- controllers/lib/seal.lua
+    -- Only a platform writer can create a managed stream. Check that before
+    -- pinning the server-assigned UID; a tenant can copy names and labels.
+    function transcript_stream(tx, record)
+      local st, uid = record.status, record.metadata.name
+      local name = "log-" .. uid
+      local stream = tx:get("streams", "default/" .. name)
+      if not stream or not stream.spec.managed or stream.metadata.deletionTimestamp
+          or (stream.metadata.labels or {})["compute.tenon.io/transcript"] ~= "true" then return end
+      local ref = st.streamRef
+      if ref and (ref.name ~= name or ref.uid ~= stream.metadata.uid) then return end
+      return {name = name, uid = stream.metadata.uid}
+    end
+
+    -- Fence in-flight appends in the same transaction that revokes the offer.
+    function transcript_seal(tx, uid, phase, record)
+      local k = "default/" .. uid
+      record = record or tx:get("transcripts", k)
+      if not record or (record.status or {}).phase ~= "Open" then return end
+      local ref = transcript_stream(tx, record)
+      if ref then tx:patch("streams", "default/" .. ref.name, {spec = {sealed = true}}) end
+      tx:patch("transcripts", k, {status = {phase = phase, streamRef = ref}})
+    end
+    end
+    do -- controllers/lib/retire.lua
+    -- Called in the transaction that revokes the offer and clears runner state.
+    function retire_agent(tx, sandbox)
+      local status, meta = sandbox.status or {}, sandbox.metadata
+      local c = status.control or {}
+      if c.transcript then transcript_seal(tx, meta.uid, "Interrupted") end
+
+      local ref = status.parent
+      if type(ref) ~= "table" or type(ref.name) ~= "string" then return end
+      if c.active == nil and not c.pending and #(c.reports or {}) == 0 then return end
+      local k = "default/" .. ref.name
+      local parent = tx:get("sandboxes", k)
+      if not parent or parent.metadata.uid ~= ref.uid or parent.metadata.deletionTimestamp then return end
+
+      -- Use the next turn so a summary already delivered for the last completed
+      -- turn cannot hide an interruption of queued work. Keep one unread summary.
+      local pc = (parent.status or {}).control or {}
+      local children, turn = copy(pc.children or {}), c.turn or 0
+      assert(math.type(turn) == "integer" and turn >= 0 and turn < math.maxinteger, "invalid control turn")
+      turn = turn + 1
+      for _, row in ipairs(children) do
+        if type(row) == "table" and row.name == meta.name then
+          if math.type(row.reported) == "integer" and row.reported >= turn then return end
+          row.reported, row.busy = turn, false
+          local reports = array({})
+          for _, r in ipairs(pc.reports or {}) do
+            if type(r) ~= "table" or r.child ~= meta.name then reports[#reports + 1] = r end
+          end
+          reports[#reports + 1] = {child = meta.name, uid = meta.uid, turn = turn, text = "Sandbox interrupted"}
+          tx:patch("sandboxes", k, {status = {control = {children = children, reports = reports}}})
+          return
+        end
+      end
+    end
+    end
+    do -- controllers/lib/handoff.lua
+    -- One placement step for a Sandbox UID. Only the origin may choose an offer;
+    -- only its recorded destination may bind or retire it. Watches are hints.
+    do
+      local VERSION = "compute.tenon.io/v1alpha1"
+      local FINALIZER, OWNER = "compute.tenon.io/sandbox", "compute.tenon.io/sandbox-attempt"
+      local FENCE = "compute.tenon.io/sandbox-fence"
+      local PLACEMENT_HASH = "compute.tenon.io/placement-hash"
+      local BOX, PLACEMENT, ATTEMPT = "sandboxes", "sandboxplacements", "sandboxattempts"
+      local POOL, CLAIM = "virtualmachinepools", "virtualmachineclaims"
+
+      local function text(v) return type(v) == "string" and v or nil end
+      local function uint(v) return math.type(v) == "integer" and v >= 0 end
+      local function deleting(o) return o.metadata.deletionTimestamp ~= nil end
+      local function live(o) return o and (not deleting(o) or o.metadata.deletionTimestamp == "") end
+
+      local function held(o)
+        for _, f in ipairs(o.metadata.finalizers or {}) do if f == FINALIZER then return true end end
+        return false
+      end
+
+      local function finalizers(o, hold)
+        local list = {}
+        for _, f in ipairs(o.metadata.finalizers or {}) do
+          if f ~= FINALIZER then list[#list + 1] = f end
+        end
+        if hold then list[#list + 1] = FINALIZER end
+        return #list > 0 and list or null
+      end
+
+      local function record(kind, namespace, name, spec)
+        return {apiVersion = VERSION, kind = kind, spec = spec,
+          metadata = {namespace = namespace, name = name, finalizers = {FINALIZER}}}
+      end
+
+      -- Route both private watches like the origin Sandbox, even on a different host.
+      local function placement_hash(offer)
+        return string.format("%016x", fnv1a(offer.origin .. "\0" .. offer.sandbox))
+      end
+
+      local function commit(tx, capacity, work)
+        local ok, code = tx:commit()
+        if not ok then
+          -- Only a definite conflict rules out our choice. A lost reply may
+          -- have committed the offer, so keep its credit until the next read.
+          if code == 409 and capacity then capacity:release(work, false) end
+          error("origin commit failed: " .. tostring(code))
+        end
+      end
+
+      -- Only these explanations cross the tenant boundary. Claim messages can
+      -- contain host names, storage paths and errors from the infrastructure.
+      local messages = {
+        ClassUnavailable = "Choose a hardware class offered to this tenant.",
+        ImageUnavailable = "Choose an image approved for this tenant.",
+        InvalidSource = "Specify exactly one image or valid Snapshot name.",
+        InvalidDisk = "Choose unique disk names other than root and one Snapshot or size per disk. "
+          .. "ReadOnly disks need a Snapshot and cannot be saved.",
+        SnapshotNotFound = "The requested Snapshot was not found in this namespace or is being deleted.",
+        SnapshotNotReady = "Wait for the requested Snapshot to be Ready before creating a new Sandbox.",
+        SnapshotReplaced = "A pinned Snapshot has been replaced. Create a new Sandbox to use the replacement.",
+        InvalidSaveName = "Choose distinct valid save names different from all input Snapshots.",
+        SaveNameTaken = "The save name is already in use. Choose a new Snapshot name.",
+        ReservingSave = "Reserving Snapshot names for saving disks on deletion.",
+        WaitingForCapacity = "Waiting for capacity for this request. Placement will retry automatically.",
+        RetryingPlacement = "The offer could not be used. Waiting for it to close before retrying.",
+        SavePending = "Startup failed after disk capture. Delete this Sandbox to finish saving. "
+          .. "Wait for the Snapshots to become Ready before restoring them.",
+        WaitingForRecovery = "Waiting for the original VM and disks to become ready again.",
+        PlacementLost = "The original VM is unavailable. It will not be recreated automatically. "
+          .. "Contact an operator before deleting this Sandbox if you need its data.",
+        RunnerLost = "The agent runner was lost. Its work will not be replayed.",
+        TranscriptFull = "TranscriptFull",
+        TranscriptUnavailable = "TranscriptUnavailable",
+      }
+
+      local function project(sandbox, phase, address, hold, reason)
+        local status = {phase = phase, address = address or null, reason = reason or null,
+          message = reason and assert(messages[reason]) or null}
+        for k in pairs(sandbox.status or {}) do
+          if status[k] == nil and k ~= "sources" and k ~= "control" and k ~= "parent" then
+            status[k] = null
+          end
+        end
+        local patch = {status = status}
+        if hold ~= held(sandbox) then patch.metadata = {finalizers = finalizers(sandbox, hold)} end
+        return patch
+      end
+
+      -- Rebuild the wire value for exact comparison with the destination and
+      -- with a fresh read at the origin. Only claim fields cross to the host.
+      local function read_offer(o)
+        assert(type(o) == "table" and text(o.origin) and text(o.sandbox) and uint(o.attempt)
+          and text(o.destination) and text(o.pool) and text(o.class) and text(o.image)
+          and text(o.name) and type(o.disks) == "table" and (o.disks[1] or {}).name == "root"
+          and text(o.disks[1].snapshot), "invalid placement offer")
+        local disks = {}
+        for i, d in ipairs(o.disks) do
+          disks[i] = {name = d.name, snapshot = d.snapshot, sizeGiB = d.sizeGiB, readOnly = d.readOnly, save = d.save}
+        end
+        return {origin = o.origin, sandbox = o.sandbox, name = o.name, attempt = o.attempt,
+          destination = o.destination, pool = o.pool, class = o.class, image = o.image, disks = disks, init = o.init}
+      end
+
+      local function claim_spec(o)
+        return {pool = o.pool, disks = o.disks, init = o.init}
+      end
+
+      local function claim_name(offer)
+        local id = offer.origin .. "/" .. offer.sandbox .. "/" .. offer.attempt
+        return "sb-" .. sha256(id):sub(1, 48)
+      end
+
+      -- These names become transaction keys, including during deletion. Host disk
+      -- names are always derived from UIDs, never from the public Snapshot spec.
+      local function snapshot_name(s)
+        if not text(s) or #s > 253 or not s:match("^[a-z0-9.-]+$") then return false end
+        local parts = "." .. s .. "."
+        return not parts:match("%.[.-]") and not parts:match("[.-]%.")
+      end
+
+      local function backing(origin, uid) return "save-" .. sha256(origin .. "/" .. uid):sub(1, 48) end
+
+      -- All names are public until resolution. Validate the whole request before
+      -- reserving anything; several disks may clone the same input independently.
+      local function request_disks(spec)
+        if (spec.snapshot == nil) == (spec.image == nil) then return nil, "InvalidSource" end
+        local disks = {{name = "root", snapshot = spec.snapshot, save = spec.save}}
+        local names, inputs, outputs = {root = true}, {}, {}
+        for i, d in ipairs(spec.disks or {}) do
+          local n = text(d.name)
+          if i > 15 or not n or #n > 20 or not n:match("^[a-z0-9][a-z0-9-]*$") or names[n]
+              or (d.snapshot == nil) == (d.sizeGiB == nil)
+              or (d.sizeGiB ~= nil and (not uint(d.sizeGiB) or d.sizeGiB == 0))
+              or (d.mode and d.mode ~= "CopyOnWrite" and d.mode ~= "ReadOnly")
+              or (d.mode == "ReadOnly" and (not d.snapshot or d.save)) then return nil, "InvalidDisk" end
+          names[n] = true
+          disks[i + 1] = {name = n, snapshot = d.snapshot, save = d.save, sizeGiB = d.sizeGiB,
+            readOnly = d.mode == "ReadOnly" or nil}
+        end
+        for _, d in ipairs(disks) do
+          if d.snapshot then
+            if not snapshot_name(d.snapshot) then return nil, "InvalidSource" end
+            inputs[d.snapshot] = true
+          end
+        end
+        for _, d in ipairs(disks) do
+          if d.save then
+            if not snapshot_name(d.save) or inputs[d.save] or outputs[d.save] then return nil, "InvalidSaveName" end
+            outputs[d.save] = true
+          end
+        end
+        return disks
+      end
+
+      -- A single conditional read per distinct name, including absent outputs.
+      local function snapshots(tx, namespace, disks, saving, cached)
+        local reads, index = {}, {}
+        local function add(name)
+          if not name or index[name] then return end
+          reads[#reads + 1] = {"snapshots", namespace .. "/" .. name}
+          index[name] = #reads
+        end
+        for _, d in ipairs(disks) do
+          if not saving and not (cached and cached[d.snapshot]) then add(d.snapshot) end
+          add(d.save)
+        end
+        if #reads == 0 then return {} end
+        local rows, found = {tx:reads(table.unpack(reads))}, {}
+        for name, i in pairs(index) do found[name] = rows[i] end
+        return found
+      end
+
+      -- A burst of restores often shares the same public inputs. Keep only
+      -- verified Ready mappings in a fixed number of slots. A hash collision is
+      -- a miss, and a hit is still a read condition on the origin transaction.
+      local recent = {}
+      local function source_key(work, name)
+        local id = work.origin .. "\0" .. work.namespace .. "/" .. name
+        return fnv1a(id) % 1024, id
+      end
+
+      local function resolve(tx, req, work, pinned, initial)
+        local cached = {}
+        if initial then
+          for _, d in ipairs(req.disks) do
+            local name = d.snapshot
+            if name and not cached[name] then
+              local slot, id = source_key(work, name)
+              local s = recent[slot]
+              if s and s.id == id then
+                tx:expect("snapshots", work.namespace .. "/" .. name, s.rv)
+                cached[name] = s
+              end
+            end
+          end
+        end
+        local found = snapshots(tx, work.namespace, req.disks, false, cached)
+        for _, d in ipairs(req.disks) do
+          if d.snapshot then
+            local src = cached[d.snapshot]
+            if not src then
+              local slot, id = source_key(work, d.snapshot)
+              recent[slot] = nil
+              local s = found[d.snapshot]
+              if not live(s) then return found, "SnapshotNotFound" end
+              local st, uid = s.status or {}, s.metadata.uid
+              if st.phase ~= "Ready" or not text(st.origin) or not text(st.backingUID)
+                  or not text((s.spec or {}).volume) or not text(uid) then return found, "SnapshotNotReady" end
+              src = {id = id, uid = uid, origin = st.origin, rv = s.metadata.resourceVersion}
+              cached[d.snapshot] = src
+              if src.rv and src.rv ~= "0" then recent[slot] = src end
+            end
+            if pinned and pinned[d.name] ~= src.uid then return found, "SnapshotReplaced" end
+            req.sources, req.locality = req.sources or {}, req.locality or {}
+            req.sources[d.name] = src.uid
+            d.snapshot = backing(work.origin, src.uid)
+            req.locality[d.snapshot] = src.origin
+          end
+        end
+        return found
+      end
+
+      -- Check the capture belongs to this exact attempt and disk. A striped
+      -- origin can stop at Stored; only the completed layout certifies the save.
+      local function finish_save(tx, k, saved, previous, disk)
+        local spec, st = saved.spec or {}, saved.status or {}
+        local source, node = st.volumeSource or {}, st.origin
+        local suffix = disk:match("%-") and ".disk-" .. disk .. "-v.vol" or "-" .. disk
+        if not live(saved) or spec.volume ~= claim_name(previous) .. suffix or not text(saved.metadata.uid)
+            or not text(node) or source.node ~= node or not text(source.uid)
+            or source.uid ~= (saved.metadata.annotations or {})["compute.tenon.io/volume-uid"]
+            or not uint(st.sizeGiB) or st.sizeGiB == 0 then return false end
+        if spec.striping or st.striping then
+          if (st.striping or {}).phase ~= "Ready" then return false end
+        elseif ((st.hosts or {})[node] or {}).phase ~= "Ready" then return false end
+        -- The placement disappears on close. Keep the exact attempt so GC can
+        -- independently verify the writer and disk without guessing claim names.
+        tx:patch("snapshots", k, {
+          metadata = {annotations = {["compute.tenon.io/save-attempt"] = tostring(previous.attempt)}},
+          status = {origin = previous.destination, phase = "Ready", sizeGiB = st.sizeGiB, backingUID = saved.metadata.uid}})
+        return true
+      end
+
+      -- The public names stay at the origin. After Closed even an unserved
+      -- attempt may have captured disks: never issue those backing names again.
+      local function prepare(tx, work, tenant, sandbox, state, placement, gone, initial)
+        local spec, status = sandbox and sandbox.spec or {}, sandbox and sandbox.status or {}
+        local req = {}
+        if spec.class ~= tenant.class then req.failure = "ClassUnavailable"
+        elseif spec.image and spec.image ~= tenant.image then req.failure = "ImageUnavailable" end
+        if state ~= "Closed" then return req end
+        local previous = placement and placement.spec.offer
+        if gone and previous then
+          -- A forced removal can leave only the private placement to finish GC.
+          req.disks = {}
+          for i, d in ipairs(previous.disks) do
+            req.disks[i] = {name = d.name, save = (placement.spec.saves or {})[d.name]}
+          end
+        else
+          if req.failure and not gone then return req end
+          req.disks, req.failure = request_disks(spec)
+          if not req.disks then return req end
+        end
+        local found
+        if gone then
+          found = snapshots(tx, work.namespace, req.disks, true)
+        else
+          found, req.failure = resolve(tx, req, work, status.sources, initial)
+          if spec.image then req.disks[1].snapshot = spec.image end
+        end
+        local captures, reserve = nil, {}
+        for i, d in ipairs(req.disks) do
+          if d.save then
+            local name = d.save
+            local k, s = work.namespace .. "/" .. name, found[name]
+            local old = previous and previous.disks[i]
+            local st = s and s.status or {}
+            local id = s and backing(work.origin, s.metadata.uid)
+            if not s and not previous then
+              reserve[#reserve + 1] = d
+            elseif live(s) and (s.spec or {}).volume == work.uid and st.phase == "Pending"
+                and st.disk == d.name and not st.origin and (not previous or old and old.name == d.name and old.save == id) then
+              if previous and not captures then
+                captures = snapshots(begin(previous.destination), "default", previous.disks, true)
+              end
+              local saved = captures and captures[id]
+              if gone then
+                if saved then
+                  if not finish_save(tx, k, saved, previous, d.name) then return nil, "wait" end
+                elseif placement and placement.spec.readyClaimUID then
+                  -- Never erase a served disk's reservation on a missing read.
+                  return nil, "wait"
+                else
+                  tx:delete("snapshots", k)
+                end
+              elseif saved then
+                req.failure = "SavePending"
+              else
+                req.saves = req.saves or {}
+                req.saves[d.name], d.save = name, id
+              end
+            elseif not gone then
+              req.failure = req.failure or "SaveNameTaken"
+            end
+          end
+        end
+        if gone or req.failure then return req end
+        if previous and json_encode(previous.disks) ~= json_encode(req.disks) then
+          req.failure = "SnapshotReplaced"
+        elseif #reserve > 0 then
+          for _, d in ipairs(reserve) do
+            tx:create("snapshots", {apiVersion = VERSION, kind = "Snapshot",
+              metadata = {namespace = work.namespace, name = d.save}, spec = {volume = work.uid},
+              status = {phase = "Pending", disk = d.name}})
+          end
+          local patch = project(sandbox, "Pending", nil, true, "ReservingSave")
+          patch.status.sources = req.sources
+          tx:patch(BOX, work.key, patch)
+          commit(tx)
+          return nil, "now"
+        end
+        return req
+      end
+
+      local function ipv4(s)
+        if not text(s) or #s > 15 then return end
+        local a, b, c, d = s:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+        if not a then return end
+        a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+        if a <= 255 and b <= 255 and c <= 255 and d <= 255 and s == string.format("%d.%d.%d.%d", a, b, c, d) then
+          return ((a * 256 + b) * 256 + c) * 256 + d
+        end
+      end
+
+      -- Only a network-aligned slice, excluding network, router and broadcast.
+      local function in_slice(address, cidr)
+        if not cidr then return false end
+        local base, len = cidr:match("^([%d.]+)/(%+?%d+)$")
+        local ip = ipv4(address)
+        base, len = ipv4(base), tonumber(len)
+        if not ip or not base or not len or len < 1 or len > 30 then return false end
+        local size = 1 << (32 - len)
+        return base % size == 0 and ip > base + 1 and ip < base + size - 1
+      end
+
+      local function matches(pool, offer, cidr)
+        local s = pool and pool.spec
+        return s and live(pool) and cidr and s.sandboxTenantUID == offer.origin
+          and s.sandboxImage == offer.image and s.sandboxClass == offer.class and (s.network or {}).cidr == cidr
+      end
+
+      -- A hash hit is never proof of identity. In particular, do not adopt a
+      -- replacement claim, even when the intent is to delete it.
+      local function decide(offer, name, closing, attempt, claim, pinned)
+        if not attempt then
+          if claim then return nil, "claim without attempt" end
+          return closing and "Retire" or "Open"
+        end
+        local s = attempt.spec or {}
+        if not held(attempt) or not s.offer or json_encode(s.offer) ~= json_encode(offer) then
+          return nil, "attempt identity mismatch"
+        end
+        if s.phase ~= "Offered" and s.phase ~= "Closing" then return nil, "invalid attempt state" end
+        if pinned ~= nil and s.claimUID ~= pinned then return nil, "claim identity mismatch" end
+        if not claim then
+          if not closing then return "Revoke" end
+          return deleting(attempt) and "Retire" or "Delete"
+        end
+        local m, phase = claim.metadata, (claim.status or {}).phase
+        if (m.annotations or {})[OWNER] ~= name or not text(m.uid) or m.uid == ""
+            or (s.claimUID ~= nil and s.claimUID ~= m.uid)
+            or not claim.spec or json_encode(claim.spec) ~= json_encode(claim_spec(offer)) then
+          return nil, "claim identity mismatch"
+        end
+        if closing or deleting(attempt) or deleting(claim) or s.phase == "Closing"
+            or phase == "Failed" or phase == "Releasing" then return "Stop" end
+        return "Observe"
+      end
+
+      local function deliver(work, tenant, host, offer, mode, open, pinned)
+        local name = claim_name(offer)
+        local k, pk = "default/" .. name, "default/" .. offer.pool
+        -- Register before the first read so an event racing a commit reply wakes us.
+        if track_claim then track_claim(work, offer.destination, name, host.cell, mode == "Open") end
+        local tx = open and open.tx or begin(offer.destination)
+        local pool, attempt, claim
+        -- Durable Closing precedes this read. Even when the pool disappeared an
+        -- Open may have won just beforehand, so read both rows *after* the pool.
+        if mode == "Close" then pool = tx:get(POOL, pk) end
+        if mode == "Open" then
+          tx:expect(ATTEMPT, k, "0")
+          tx:expect(CLAIM, k, "0")
+        else
+          attempt, claim = tx:reads({ATTEMPT, k}, {CLAIM, k})
+        end
+        local action, err = decide(offer, name, mode == "Close", attempt, claim, pinned)
+        -- Once Ready, even an empty destination is a loss, never permission to
+        -- open again. Only the pinned claim can still be observed.
+        -- Revoke still needs the conditional absence check below: the claim's
+        -- storage group may lag the attempt, even after another worker saw both.
+        if mode == "Observe" and action ~= "Revoke" and action ~= "Observe" then
+          return "Closing", "now"
+        end
+        assert(action, err)
+        local phase, next_step, address = "Closing", "now"
+        local cidr = tenant.networks[host.name]
+        if action == "Open" then
+          if not open and not matches(tx:get(POOL, pk), offer, cidr) then
+            -- An earlier Open may have landed just before pool withdrawal.
+            local a, c = begin(offer.destination):reads({ATTEMPT, k}, {CLAIM, k})
+            if a or c then return "Stale" end
+            return "Closing", "now"
+          end
+          -- Absence can recur after retirement. The exact offer must be witnessed
+          -- *after* taking the pool RV. Our successful create is such a witness;
+          -- recovery, a late pool read or a merge patch still needs a fresh GET.
+          if not open or not open.created then
+            local p = begin(offer.origin):get(PLACEMENT, work.key)
+            if not p or not held(p) or deleting(p) or (p.spec or {}).phase ~= "Offered" or p.spec.readyClaimUID
+                or not p.spec.offer or json_encode(p.spec.offer) ~= json_encode(offer) then return "Stale" end
+          end
+          tx:create(ATTEMPT, record("SandboxAttempt", "default", name, {offer = offer, phase = "Offered"}))
+          tx:create(CLAIM, {apiVersion = VERSION, kind = "VirtualMachineClaim", spec = claim_spec(offer),
+            metadata = {namespace = "default", name = name, annotations = {[OWNER] = name},
+              labels = {[PLACEMENT_HASH] = placement_hash(offer)}}})
+          phase, next_step = "Offered", "watch"
+        elseif action == "Revoke" then
+          -- Seeing only the attempt can be a partial read of a successful Open.
+          -- A conditional write must validate claim absence before revocation.
+          if not deleting(attempt) and attempt.spec.phase == "Offered" then
+            tx:patch(ATTEMPT, k, {spec = {phase = "Closing"}})
+          end
+        elseif action == "Delete" then
+          tx:delete(ATTEMPT, k)
+        elseif action == "Retire" then
+          -- Force a version change even on retry with both rows absent. Every
+          -- suspended Open carries an older pool version and must now conflict.
+          if pool then
+            local bit = (pool.metadata.annotations or {})[FENCE] == "1" and "0" or "1"
+            tx:patch(POOL, pk, {metadata = {annotations = {[FENCE] = bit}}})
+          end
+          if attempt then tx:patch(ATTEMPT, k, {metadata = {finalizers = finalizers(attempt, false)}}) end
+          phase = "Closed"
+        else
+          local status = claim.status or {}
+          local ready = status.phase == "Ready"
+          local valid = (not text(status.node) or status.node == host.name) and in_slice(status.address, cidr)
+          -- A stale Recover may have read the origin before a concurrent Ready
+          -- publication. Only a *committed* origin Closing authorizes deletion.
+          tx:patch(ATTEMPT, k, {spec = {claimUID = claim.metadata.uid,
+            phase = mode == "Close" and "Closing" or nil}})
+          if mode == "Close" then
+            tx:delete(CLAIM, k)
+            next_step = "watch"
+          elseif action == "Observe" and ready and valid then
+            phase, address = "Ready", status.address
+          elseif action == "Observe" and not ready then
+            phase, next_step = "Offered", "watch"
+          end
+        end
+        local ok, code = tx:commit()
+        if not ok then
+          -- A stale inventory or competing retirement needs an immediate reread.
+          if (open or action == "Retire") and code == 409 then return "Stale" end
+          error("destination commit failed: " .. tostring(code))
+        end
+        return phase, next_step, address, claim
+      end
+
+      -- A busy or unknown destination may still allow an origin-only transition.
+      local function with_host(work, fabric, capacity, uid, fn)
+        local host = fabric.hosts[uid]
+        if not capacity:acquire(uid, work) then return fn(nil) end
+        local ok, phase, step, address, claim = pcall(fn, host)
+        capacity:finish(uid)
+        if not ok then error(phase, 0) end
+        return phase, step, address, claim
+      end
+
+      -- A queued child alone does not establish a runner.
+      local function runner_loss(control)
+        local failure = text(control.failure)
+        if failure == "TranscriptFull" or failure == "TranscriptUnavailable" then return failure end
+        if failure or (text(control.runner) and control.runner ~= "") then return "RunnerLost" end
+      end
+
+      local function publish(tx, k, sandbox, state, patch)
+        local phase = patch.status.phase
+        if type((sandbox.status or {}).control) == "table" and (state == "Offered" or state == "Closed")
+            and (phase == "Closing" or phase == "Failed") then
+          -- Report interrupted child work and seal transcripts in the same
+          -- transaction that revokes the offer. Never replay it on a new root.
+          retire_agent(tx, sandbox)
+          patch.status.control = {ready = false, active = null, pending = null, pendingReceipt = null, requests = array({}),
+            answers = array({}), reports = array({}), cancel = null}
+        end
+        tx:patch(BOX, k, patch)
+      end
+
+      -- work identifies the origin tenant, namespace/name key and Sandbox UID.
+      -- fabric indexes immutable tenants/hosts by UID; capacity owns local credits
+      -- and destination permits. Return a queue action, or raise for caller retry.
+      function place(work, fabric, capacity)
+        local tenant = assert(fabric.tenants[work.origin], "unknown origin")
+        local tx, k = begin(work.origin), work.key
+        local sandbox, placement = work.initial
+        local initial = sandbox ~= nil
+        work.initial = nil
+        if sandbox then
+          -- A watch can lag deletion, name reuse, or a concurrent offer. Consume
+          -- it just once; any conflict or ambiguous reply takes the read path.
+          tx:expect(BOX, k, sandbox.metadata.resourceVersion)
+          tx:expect(PLACEMENT, k, "0")
+        else
+          sandbox, placement = tx:reads({BOX, k}, {PLACEMENT, k})
+        end
+        if sandbox and sandbox.metadata.uid ~= work.uid then sandbox = nil end
+        local previous, state = nil, "Closed"
+        if placement then
+          previous = read_offer((placement.spec or {}).offer)
+          assert(previous.origin == work.origin and held(placement), "invalid private placement")
+          if previous.sandbox ~= work.uid then
+            -- The old UID has its own ticket, possibly on another shard.
+            capacity:release(work, false)
+            return sandbox and "wait" or "done"
+          end
+          state = assert(text(placement.spec.phase), "missing placement phase")
+        end
+        local gone = not sandbox or deleting(sandbox)
+        local status = sandbox and sandbox.status or {}
+        local control = status.control or {}
+        local pinned = placement and placement.spec.readyClaimUID
+        local agent = runner_loss(control)
+        local retain = pinned and not gone and not agent
+        local function lost()
+          -- Keep both finalizers and the offer. Only Sandbox deletion may move
+          -- this placement into Closing, even if the policy later changes back.
+          if placement and state ~= "Failed" then tx:patch(PLACEMENT, k, {spec = {phase = "Failed"}}) end
+          publish(tx, k, sandbox, state, project(sandbox, "Failed", nil, true, "PlacementLost"))
+          commit(tx)
+          capacity:release(work, placement ~= nil)
+          return "done"
+        end
+        if not gone then
+          if state == "Failed" or (retain and state ~= "Offered") then return lost() end
+          -- Ready and its private pin commit together. A lost pin or placement
+          -- must never turn a live Sandbox back into an unserved request.
+          if not pinned and (placement or held(sandbox))
+              and (status.phase == "Ready" or status.reason == "WaitingForRecovery") then return lost() end
+          if not placement and held(sandbox) and (status.phase == "Offered" or status.reason == "PlacementLost") then
+            return lost()
+          end
+        end
+        -- Bound the wait for a live runner, including when its writer is offline.
+        if gone and state == "Offered" and control.ready == true then
+          local t = math.floor(now())
+          if not uint(control.drainUntil) then
+            tx:patch(BOX, k, {status = {control = {drainUntil = t + 20}}})
+            commit(tx)
+            return "wait"
+          end
+          if t < control.drainUntil then return "wait" end
+        end
+        local req, step = prepare(tx, work, tenant, sandbox, state, placement, gone, initial)
+        if not req then return step end
+        local draining = placement and deleting(placement)
+        -- Even a queued child already occupies a slot on the parent.
+        local hold = placement ~= nil or type(status.parent) == "table" or sandbox and held(sandbox)
+        local phase, address, fresh, open, reason, claim
+        if state == "Closed" then
+          capacity:release(work, false)
+          if gone or draining then
+            -- Preserve the attempt counter until the Sandbox is going away too.
+            if placement and not draining then
+              tx:delete(PLACEMENT, k)
+            elseif placement and gone then
+              tx:patch(PLACEMENT, k, {metadata = {finalizers = finalizers(placement, false)}})
+            end
+            hold = placement ~= nil and not draining
+            phase, step = gone and "Closing" or "Pending", hold and "now" or "done"
+          elseif agent or req.failure then
+            phase, step, reason = "Failed", "done", agent or req.failure
+          else
+            local uid, pool_rv = capacity:place(work, tenant, previous and previous.destination, req.locality)
+            if uid then
+              local attempt = previous and previous.attempt or 0
+              assert(attempt < math.maxinteger, "attempt overflow")
+              fresh = {origin = work.origin, sandbox = work.uid, name = work.name, attempt = attempt + 1,
+                destination = uid, pool = tenant.pool, image = tenant.image, class = tenant.class, init = sandbox.spec.init,
+                disks = req.disks}
+              local spec = {offer = fresh, saves = req.saves, phase = "Offered"}
+              -- Freeze the watched pool fence before committing the origin. No
+              -- destination RPC until that commit succeeds. Retirement must now
+              -- invalidate this version even if both destination names are free.
+              if pool_rv and pool_rv ~= "0" then
+                open = {tx = begin(uid), created = not placement}
+                open.tx:expect(POOL, "default/" .. fresh.pool, pool_rv)
+              end
+              if placement then
+                tx:patch(PLACEMENT, k, {spec = spec})
+              else
+                local ticket = record("SandboxPlacement", work.namespace, work.name, spec)
+                ticket.metadata.labels = {[PLACEMENT_HASH] = placement_hash(fresh)}
+                tx:create(PLACEMENT, ticket)
+              end
+              hold, phase, step = true, "Offered", "now"
+            else
+              phase, step, reason = "Pending", "pending", "WaitingForCapacity"
+            end
+          end
+        elseif state == "Offered" or state == "Closing" or state == "Failed" then
+          phase, step, address, claim = with_host(work, fabric, capacity, previous.destination, function(host)
+            local dest = fabric.hosts[previous.destination]
+            local eligible = not req.failure and not text(control.failure) and previous.pool == tenant.pool
+              and previous.image == tenant.image and previous.class == tenant.class
+              and dest and tenant.networks[dest.name] ~= nil
+            -- Publish deletion even during a rejection drain or an outage. The
+            -- destination close must wait for durable revocation at the origin.
+            if state == "Failed" or (gone and sandbox and status.phase ~= "Closing")
+                or (state == "Offered" and (gone or draining or not eligible)) then
+              return "Closing", "now"
+            end
+            if state == "Offered" and not pinned and not held(sandbox) then return "Offered", "now" end
+            if not host then return end
+            local mode = state == "Closing" and "Close" or pinned and "Observe" or "Recover"
+            return deliver(work, tenant, host, previous, mode, nil, pinned)
+          end)
+          if not phase then return "wait" end
+          if phase == "Stale" then return "now" end
+          if phase == "Ready" or (phase == "Offered" and pinned) then
+            -- A competing pre-Ready rejection must lose the same origin CAS.
+            if not pinned then tx:patch(PLACEMENT, k, {spec = {readyClaimUID = claim.metadata.uid}}) end
+            local released = capacity:release(work, true)
+            if phase == "Ready" then step = released and "ready" or "idle"
+            else reason = "WaitingForRecovery" end
+          elseif phase == "Closing" or phase == "Closed" then
+            if retain then return lost() end
+            if phase == "Closed" then step = capacity:retire(work, gone) and "recycled" or "now" end
+            if phase ~= state then tx:patch(PLACEMENT, k, {spec = {phase = phase}}) end
+            if gone then phase = "Closing"
+            elseif agent then phase, reason = "Failed", agent
+            else phase, reason = "Pending", "RetryingPlacement" end
+          end
+        else
+          error("invalid placement phase")
+        end
+        if sandbox then
+          local patch = project(sandbox, phase, address, hold and (not gone or held(sandbox)), reason)
+          if phase == "Ready" then
+            local vm = claim.status
+            if vm.userspace then patch.status.userspace = true end
+            if previous.init and vm.init and math.type(vm.init.exitCode) == "integer" then
+              patch.status.init = {exitCode = vm.init.exitCode}
+            end
+          end
+          if not req.failure then patch.status.sources = req.sources end
+          publish(tx, k, sandbox, state, patch)
+        elseif state == "Offered" and phase == "Closing" then
+          -- An orphaned offer can outlive the runner's Sandbox.
+          transcript_seal(tx, work.uid, "Interrupted")
+        end
+        commit(tx, state == "Closed" and capacity or nil, work)
+        -- Start delivery before yielding this worker to the rest of the burst.
+        if fresh then
+          local reply = with_host(work, fabric, capacity, fresh.destination, function(host)
+            if host then return deliver(work, tenant, host, fresh, "Open", open) end
+          end)
+          if reply == "Offered" then return "watch" end
+          if not reply then return "wait" end
+        end
+        return step
+      end
+    end
+    end
+    -- Each shard checkpoints queued inputs, reverse routes and inventory.
+    -- The handoff validates watched versions before making them authoritative.
+    local BOX, PLACEMENT = "sandboxes", "sandboxplacements"
+    local CLAIM, POOL = "virtualmachineclaims", "virtualmachinepools"
+    local LIMIT = 16384
+    local fabric, capacity, shard, count, workers, parallel
+    local cells, lanes, tickets = {}, {}, {}
+    local idle, assigned, turns, inputs = {}, {}, {}, {}
+    local active, deferred, sleepers, serial, cell_count = 0, 0, 0, 0, 0
+    local dispatching
+    local save = persist or function() end
+
+    local function cell(n)
+      if not cells[n] then
+        cells[n] = {active = 0, running = 0, parked = {}, intake = {}, claims = {},
+          sandboxes = {}, sandboxplacements = {}, replay = {}, routes = {}}
+        cell_count = cell_count + 1
+      end
+      return cells[n]
+    end
+
+    -- Intrusive FIFOs. A ticket is either in intake, runnable, asleep or running;
+    -- a lane has at most one turn, including when parked behind a cell limit.
+    local function append(q, item)
+      if q.tail then q.tail.next = item else q.head = item end
+      q.tail = item
+    end
+
+    local function pop(q)
+      local item = q.head
+      q.head, item.next = item.next, nil
+      if not q.head then q.tail = nil end
+      return item
+    end
+
+    local function kick()
+      if turns.head and #idle > 0 and not dispatching then
+        dispatching = true
+        queue("dispatch")
+      end
+    end
+
+    local function turn(lane)
+      if lane.head and not lane.queued and lane.running < parallel then
+        lane.queued = true
+        append(turns, lane)
+        kick()
+      end
+    end
+
+    -- Capacity is awarded in original ticket order, even after a failed wake
+    -- doubles the oldest waiter's backoff. Keep independent indexed heaps for
+    -- tenants waiting for credit and destinations waiting for an RPC slot.
+    local function pending(t, h)
+      local i = t.index
+      if h then
+        t.heap = h
+        i = #h + 1
+      elseif i then
+        h, t.heap, t.index = t.heap, nil, nil
+        t = table.remove(h)
+        if i > #h then return end
+      else
+        return
+      end
+      while i > 1 and h[i//2].order > t.order do
+        local p = h[i//2]
+        h[i], p.index, i = p, i, i//2
+      end
+      while h[2*i] do
+        local j = 2*i
+        if h[j+1] and h[j+1].order < h[j].order then j = j+1 end
+        if h[j].order >= t.order then break end
+        h[i], h[j].index, i = h[j], i, j
+      end
+      h[i], t.index = t, i
+    end
+
+    local function runnable(t)
+      pending(t)
+      if t.due then sleepers = sleepers - 1; save(t.work.id, true) end
+      t.due = nil
+      append(t.lane, t)
+      turn(t.lane)
+    end
+
+    -- changed() cannot block its stream. At saturation keep one deduplicated
+    -- hint per key, rotate the blocked inputs, and reserve the last active slot
+    -- for another origin cell. Deferred tickets never need readmission on wake.
+    local function admit()
+      local blocked
+      while inputs.head and active < LIMIT and inputs.head ~= blocked do
+        local c = pop(inputs)
+        if cell_count == 1 or c.active < LIMIT - 1 then
+          local t = pop(c.intake)
+          active, c.active = active + 1, c.active + 1
+          t.lane.size = t.lane.size + 1
+          runnable(t)
+        else
+          blocked = blocked or c
+        end
+        if c.intake.head then append(inputs, c) end
+      end
+    end
+
+    local function intake(t)
+      local c = t.cell
+      if not c.intake.head then append(inputs, c) end
+      append(c.intake, t)
+      admit()
+    end
+
+    local function push(w, deadline)
+      local t = tickets[w.id]
+      if not t then
+        local lane = lanes[w.origin] or {running = 0, size = 0, pending = {}}
+        lanes[w.origin] = lane
+        serial = serial + 1
+        t = {work = w, cell = cells[w.cell], lane = lane, order = serial}
+        tickets[w.id] = t
+        if deadline and deadline > now() then
+          local delay = math.max(0, math.min(30, deadline - now()))
+          t.shed, t.due = true, monotonic() + delay
+          queue(w.id, delay)
+          return
+        end
+        save(w.id, true)
+        intake(t)
+      elseif t.running then
+        t.dirty = true
+      elseif t.due then
+        if t.shed then
+          t.shed, t.due = nil, nil
+          save(w.id, true)
+          intake(t)
+        else
+          runnable(t)
+        end
+      end
+    end
+
+    local function wake(origin, slots)
+      local lane = lanes[origin]
+      if not lane then return end
+      for _ = 1, slots do
+        local waiter = lane.pending[1]
+        if not waiter then break end
+        runnable(waiter)
+      end
+    end
+
+    local function dispatch()
+      local limit = cell_count > 1 and math.max(1, workers - 1) or workers
+      while #idle > 0 and turns.head do
+        local lane = pop(turns)
+        local c = lane.head.cell
+        if c.running >= limit then
+          append(c.parked, lane)
+        else
+          local t, k = pop(lane), table.remove(idle)
+          c.running, lane.running = c.running + 1, lane.running + 1
+          lane.queued, t.running, assigned[k] = nil, true, t
+          turn(lane)
+          queue(k)
+        end
+      end
+      dispatching = false
+    end
+
+    -- Only the handoff can register a reverse route, before its first destination
+    -- read. A claim (even a deletion stub) can wake it but cannot supply an origin.
+    local function forget(w)
+      local routes = cells[w.cell].routes
+      local r = routes[w.id]
+      if r then
+        r.claims[r.key], routes[w.id] = nil, nil
+        save("route:" .. w.id, nil)
+      end
+    end
+
+    function track_claim(w, dest, name, n, fresh)
+      forget(w)
+      local claims, k = cell(n).claims, dest .. "/" .. name
+      if claims[k] then return end
+      local r = {claims = claims, key = k, work = w, ready = not fresh}
+      claims[k], cells[w.cell].routes[w.id] = r, r
+      save("route:" .. w.id, {cell = n, key = k})
+    end
+
+    local function backoff(old, floor)
+      return math.min(6.4, math.max(floor, (old or 0) * 2))
+    end
+
+    local function finish(k, t, step)
+      local w, lane, c = t.work, t.lane, t.cell
+      local busy = w.busy
+      w.busy = nil
+      assigned[k], idle[#idle + 1], t.running = nil, k, nil
+      c.running, lane.running = c.running - 1, lane.running - 1
+      -- Restore parked turns before an immediate retry or an in-flight change.
+      while c.parked.head do append(turns, pop(c.parked)) end
+      turn(lane)
+      if step == "watch" or step == "ready" or step == "idle" then
+        -- A collision must not let a second attempt sleep without a route.
+        if not c.routes[w.id] then step = step == "watch" and "wait" or "watch" end
+      else
+        forget(w)
+      end
+      if step == "ready" or step == "recycled" then wake(w.origin, 1) end
+      if not t.deferred and deferred < LIMIT and (step == "pending" or step == "watch") then
+        t.deferred, deferred = true, deferred + 1
+        active, c.active = active - 1, c.active - 1
+      end
+      local done = step == "done" or step == "ready" or step == "idle"
+      -- Let a tenant's only ticket retry a brief race without a full repair,
+      -- but not so many of them that a burst of stalled tenants fills every slot.
+      local room = active < LIMIT//2 or (lane.size == 1 and sleepers < LIMIT//4
+        and (step == "wait" or step == "conflict"))
+      local delay
+      if t.dirty or step == "now" or step == "recycled" then
+        t.dirty, t.capacity_delay, t.retry = nil, nil, nil
+        runnable(t)
+      elseif done or (not t.deferred and not room) then
+        lane.size = lane.size - 1
+        if t.deferred then deferred = deferred - 1
+        else active, c.active = active - 1, c.active - 1 end
+        if done then
+          tickets[w.id] = nil
+          save(w.id, nil)
+        else
+          -- Mortise cannot request a relist. Keep the exact UID to repair a shed
+          -- retry, even if both origin objects disappear before that timer fires.
+          t.shed, delay = true, 30
+        end
+      elseif step == "watch" then
+        t.capacity_delay, t.retry, delay = nil, nil, 30
+      elseif step == "pending" then
+        t.retry, t.capacity_delay = nil, backoff(t.capacity_delay, 0.2)
+        delay = t.capacity_delay
+        pending(t, lane.pending)
+      else
+        if busy and step == "wait" then pending(t, busy) end
+        t.retry = backoff(t.retry, step == "conflict" and 0.025 or 0.2)
+        delay = t.retry
+      end
+      if delay then
+        if not t.shed then sleepers = sleepers + 1 end
+        t.due = monotonic() + delay
+        save(w.id, now() + delay)
+        queue(w.id, delay)
+      end
+      admit()
+      kick()
+    end
+
+    function init()
+      local s = settings or {}
+      shard, count, workers = s.shard or 0, s.count or 1, s.workers or 16
+      assert(math.type(shard) == "integer" and math.type(count) == "integer" and shard >= 0
+        and shard < count and math.type(workers) == "integer" and workers >= 1 and workers <= 1024,
+        "scheduler requires a shard in 0..count and 1..1024 workers")
+      parallel = math.min(16, (workers + 1)//2)
+      for i = workers, 1, -1 do idle[#idle + 1] = "worker:" .. i end
+      fabric = load_fabric()
+      for _, host in pairs(fabric.hosts) do cell(host.cell) end
+      capacity = new_capacity(fabric, shard, count, wake, function(heap) runnable(heap[1]) end)
+      queue("expire", 1)
+      return fabric.generation
+    end
+
+    function reconcile(k)
+      if k == "dispatch" then return dispatch() end
+      if k == "expire" then
+        capacity:expire()
+        queue(k, 1)
+        return
+      end
+      local t = assigned[k]
+      if t then
+        -- An ambiguous commit must retry the same origin, retaining its credit.
+        local deadline, initial = monotonic() + 8, t.work.initial ~= nil
+        local ok, step = pcall(place, t.work, fabric, capacity)
+        if monotonic() >= deadline then
+          -- A suspended scoped RPC cannot be cancelled by another Lua callback.
+          -- Keep the ticket serialized until it returns, then reread the origin.
+          step = "wait"
+        elseif not ok then
+          local message = tostring(step)
+          if message:sub(1, 512):match("%f[%d]409%f[%D]") then
+            -- place consumes the optimistic input once. Repair a stale hint with
+            -- a read immediately; repeated contention still backs off.
+            step = initial and "now" or "conflict"
+          else log(t.work.uid .. ": " .. message); step = "wait" end
+        end
+        finish(k, t, step)
+      else
+        -- A change can preempt a timer and start another retry before the old
+        -- timer fires. Mortise coalesces to the earliest deadline for this key.
+        t = tickets[k]
+        if t and t.due then
+          local left = t.due - monotonic()
+          if left > 0 then queue(k, left) else push(t.work) end
+        end
+      end
+    end
+
+    local function owns(origin, uid)
+      if count == 1 then return true end
+      -- fnv1a returns an i64. Take the remainder of the unsigned bit pattern.
+      local h = fnv1a(origin .. "\0" .. uid)
+      local half = (h >> 1) % count
+      local twice = half >= count - half and half - (count - half) or 2 * half
+      return (twice + (h & 1)) % count == shard
+    end
+
+    local function claim_changed(c, dest, obj, deleted)
+      if c.replay[CLAIM] then return end
+      local m = obj.metadata
+      local r = c.claims[dest .. "/" .. m.name]
+      if not r then return end
+      local phase, was_ready = type(obj.status) == "table" and obj.status.phase, r.ready
+      r.ready = phase == "Ready"
+      -- The bind can precede Ready by the entire disk attach. Use it only as
+      -- a capacity hint on an established route; handoff validates the attempt.
+      if (phase == "Pending" or r.ready) and not deleted and (m.deletionTimestamp or "") == ""
+          and (m.annotations or {})["compute.tenon.io/sandbox-attempt"] == m.name then
+        capacity:observe(r.work, dest, obj)
+      end
+      if deleted or was_ready or r.ready or phase == "Failed" or phase == "Releasing"
+          or (m.deletionTimestamp or "") ~= "" then push(r.work) end
+    end
+
+    local function removed(resource, old)
+      old.work.initial = nil
+      save(resource .. ":" .. old.work.cell .. "/" .. old.work.origin .. "/" .. old.work.key, nil)
+      if resource == PLACEMENT then capacity:release(old.work, false) end
+      push(old.work)
+    end
+
+    local function work(c, n, origin, slot, ns, name, uid)
+      local box, placement = c[BOX][slot], c[PLACEMENT][slot]
+      if box and box.work.uid == uid then return box.work end
+      if placement and placement.work.uid == uid then return placement.work end
+      local id = "retry:" .. n .. "/" .. slot .. "/" .. uid
+      local prior = tickets[id] or c.routes[id]
+      return prior and prior.work or {origin = origin, name = name, uid = uid, namespace = ns,
+        key = ns .. "/" .. name, cell = n, id = id}
+    end
+
+    local function origin_changed(c, n, resource, origin, obj, deleted)
+      local m, k = obj.metadata, key(obj)
+      local slot = origin .. "/" .. k
+      local index = c[resource]
+      local old, replay = index[slot], c.replay[resource]
+      local spec = type(obj.spec) == "table" and obj.spec or {}
+      local offer = spec.offer
+      local uid = m.uid
+      if resource == PLACEMENT then uid = type(offer) == "table" and offer.sandbox end
+      local sibling = c[resource == BOX and PLACEMENT or BOX][slot]
+      if type(uid) ~= "string" or uid == "" then
+        -- A placement UID is not the Sandbox UID. A delete stub may have neither.
+        if not deleted then return end
+        if old then
+          if m.uid and m.uid ~= "" and old.uid and old.uid ~= m.uid then return end
+          index[slot] = nil
+          removed(resource, old)
+        elseif sibling then
+          push(sibling.work)
+        end
+        return
+      end
+      if old and old.work.uid ~= uid then
+        -- A replacement can be on a different shard. Repair the previous UID
+        -- even when this shard is not responsible for the replacement.
+        if not deleted then index[slot] = nil; removed(resource, old) end
+        old = nil
+      end
+      if not owns(origin, uid) then return end
+      local w = work(c, n, origin, slot, m.namespace, m.name, uid)
+      w.initial = nil
+      if deleted then
+        if old then index[slot] = nil; removed(resource, old); return end
+        if resource == PLACEMENT then capacity:release(w, false) end
+        push(w)
+        return
+      end
+      local row = old or {work = w}
+      index[slot], row.seen, row.uid = row, replay, m.uid
+      local deleting = (m.deletionTimestamp or "") ~= ""
+      if resource == BOX and not old then save(resource .. ":" .. n .. "/" .. slot, uid) end
+      if resource == PLACEMENT then
+        if c.missing then c.missing[w.id] = nil end
+        if spec.phase == "Offered" then
+          -- Only charge an offer belonging to this origin and pool. The
+          -- checkpoint is fenced by the fabric generation, so it needs just
+          -- the validated destination, not another copy of both identities.
+          local dest = offer.origin == origin and offer.pool == fabric.tenants[origin].pool
+            and offer.destination or nil
+          if row.attempt ~= offer.attempt or row.dest ~= dest then
+            if row.attempt then capacity:release(w, false) end
+            row.attempt, row.dest = offer.attempt, dest
+            if dest then capacity:restore(w, dest) end
+          end
+        elseif spec.phase == "Closed" then
+          row.attempt, row.dest = nil, nil
+          capacity:release(w, false)
+        end
+        save(resource .. ":" .. n .. "/" .. slot, {sandbox = uid, uid = m.uid, attempt = row.attempt, dest = row.dest})
+        -- A live offer is driven by the Sandbox ticket. Replays must also
+        -- recover orphans whose Sandbox disappeared during a gap.
+        if spec.phase == "Offered" and not replay and not deleting and (tickets[w.id] or c.routes[w.id]) then return end
+      elseif not old and not sibling and not replay and not deleting and active < LIMIT - 1
+          and not m.finalizers and not obj.status and m.resourceVersion and m.resourceVersion ~= "0"
+          and (not spec.image or spec.image == fabric.tenants[origin].image) and spec.class == fabric.tenants[origin].class
+          and not spec.init and not spec.save and (not spec.disks or active < LIMIT//16) then
+        -- A request can have 16 disks. Leave wide requests on the read path
+        -- under pressure and never retain annotations or an init script.
+        -- Replays, updates and retries use reads. The offer CAS checks this
+        -- exact Sandbox version, placement absence and every source version.
+        w.initial = {metadata = {uid = uid, resourceVersion = m.resourceVersion},
+          spec = {image = spec.image, class = spec.class, snapshot = spec.snapshot, disks = spec.disks}}
+      elseif old and not replay and not deleting then
+        -- The request is create-only. Ignore our own status publications.
+        for _, f in ipairs(m.finalizers or {}) do
+          if f == "compute.tenon.io/sandbox" then return end
+        end
+      end
+      push(w)
+    end
+
+    local function split(path, delimiter)
+      local i = assert(plain_find(path, delimiter or "/"))
+      return path:sub(1, i - 1), path:sub(i + 1)
+    end
+
+    -- Mortise restores compact rows in key order. A worker number or dispatch
+    -- token is not work: the exact origin UID survives even after both watched
+    -- objects are gone. Never restore an optimistic first read or an RPC permit.
+    function restore(k, value)
+      local kind, path = split(k, ":")
+      if kind == "pool" then
+        local dest, name = split(path)
+        return capacity:load(dest, name, value)
+      end
+      if kind == "route" then path = path:sub(7) end -- retry:
+      local n, rest = split(path)
+      local origin, key = split(rest)
+      local ns, name = split(key)
+      local uid
+      if kind == BOX then uid = value
+      elseif kind == PLACEMENT then uid = value.sandbox
+      else name, uid = split(name) end
+      n = tonumber(n)
+      local c, slot = cell(n), origin .. "/" .. ns .. "/" .. name
+      local w = work(c, n, origin, slot, ns, name, uid)
+      if kind == BOX then
+        c[BOX][slot] = {work = w, uid = uid}
+      elseif kind == PLACEMENT then
+        local row = {work = w, uid = value.uid, attempt = value.attempt, dest = value.dest}
+        c[PLACEMENT][slot] = row
+        if row.attempt and row.dest and tickets[w.id] then capacity:restore(w, row.dest) end
+      elseif kind == "route" then
+        local dest, claim = split(value.key)
+        -- Conservatively wake a restored route on its first claim change.
+        track_claim(w, dest, claim, value.cell, false)
+      elseif kind == "retry" then
+        push(w, type(value) == "number" and value)
+      end
+    end
+
+    function changed(resource, n, tenant, obj, deleted)
+      local m = obj.metadata
+      if not m or not m.name or not m.namespace or m.namespace == "" then return end
+      local c = cell(n)
+      if resource == POOL or resource == CLAIM then
+        local host = fabric.hosts[tenant]
+        if not host or host.cell ~= n or m.namespace ~= "default" then return end
+        if resource == CLAIM then
+          claim_changed(c, tenant, obj, deleted)
+        else
+          capacity:pool(tenant, obj, deleted)
+        end
+      elseif (resource == BOX or resource == PLACEMENT) and fabric.tenants[tenant] then
+        origin_changed(c, n, resource, tenant, obj, deleted)
+      end
+    end
+
+    function lifecycle(resource, n, phase)
+      local c = cell(n)
+      if phase ~= "ready" then
+        -- A new token invalidates even a partial replay that disconnected before
+        -- the closing bookmark. Retain the previous UID index until then.
+        c.replay[resource] = phase == "reset" and {} or nil
+        if resource == POOL then
+          if phase == "reset" then capacity:reset(n)
+          elseif phase == "disconnected" then capacity:disconnect(n, true) end
+        elseif resource == PLACEMENT and phase == "reset" then
+          -- A Ready claim can outlive both origin objects without this stream
+          -- ever seeing the placement. Snapshot routes before consuming the replay.
+          c.missing = {}
+          for id, r in pairs(c.routes) do c.missing[id] = r.work end
+        end
+        return
+      end
+      local replay = c.replay[resource]
+      c.replay[resource] = nil
+      if resource == POOL then
+        capacity:sync(n)
+      elseif not replay then
+        return -- resume delivered deltas, including tombstones, not a replacement set
+      elseif resource == CLAIM then
+        -- The gap could hide a deletion, including for a Ready claim with no ticket.
+        for _, r in pairs(c.claims) do push(r.work) end
+      elseif resource == PLACEMENT or resource == BOX then
+        for slot, row in pairs(c[resource]) do
+          if row.seen ~= replay then
+            c[resource][slot] = nil
+            removed(resource, row)
+          end
+        end
+        if resource == PLACEMENT and c.missing then
+          for _, w in pairs(c.missing) do push(w) end
+          c.missing = nil
+        elseif resource == BOX then
+          -- A Sandbox may have vanished before this watch's first complete scan.
+          for slot, p in pairs(c.sandboxplacements) do
+            local box = c.sandboxes[slot]
+            if not box or box.work.uid ~= p.work.uid then push(p.work) end
+          end
+        end
+      end
+    end

@@ -1,0 +1,68 @@
+# Access for Mortise processes, authenticated by client certificates with CN=mortise:NAME and
+# O=mortise. This covers Mortise itself; grant the group whatever the Controllers' scripts need
+# too: watch on their watches' resources, get and list on what they get and list, and the verbs
+# of their writes. Transactions need no rule of their own: each item is checked as its own
+# request. The labelRules reserve the labels Mortise stamps on Keepalives, so no other role can
+# set them.
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata:
+  name: mortise
+rules:
+- apiGroups: [tenon.io]
+  resources: [tenontenants]
+  verbs: [use, list, watch, aggregate]
+- apiGroups: [tenon.io]
+  resources: [tenonresourcedefinitions]
+  resourceNames: [controllers.mortise.tenon.io, keepalives.coordination.tenon.io]
+  verbs: [get, create]
+- apiGroups: [tenon.io]
+  resources: [tenonstreams]
+  namespaces: [default]
+  resourceNames: [mortise-scaling]
+  verbs: [get]
+- apiGroups: [tenon.io]
+  resources: [tenonstreams/records]
+  namespaces: [default]
+  resourceNames: [mortise-scaling]
+  verbs: [create]
+- apiGroups: [tenon.io]
+  resources: [tenonstreams, tenonstreams/records]
+  namespaces: [default]
+  verbs: [get, create]
+  labelSelector:
+    matchLabels: {mortise.tenon.io/checkpoint: fleet}
+- apiGroups: [mortise.tenon.io]
+  resources: [controllers]
+  verbs: [get, list, watch, patch]
+- apiGroups: [coordination.tenon.io]
+  resources: [keepalives]
+  verbs: [get, list, watch, create, patch, delete]
+  labelSelector:
+    matchLabels: {mortise.tenon.io/keepalive: member}
+- apiGroups: [coordination.tenon.io]
+  resources: [keepalives]
+  verbs: [get, list, watch, create, patch]
+  labelSelector:
+    matchLabels: {mortise.tenon.io/keepalive: shard}
+- apiGroups: [coordination.tenon.io]
+  resources: [keepalives]
+  verbs: [get, list, watch, patch, delete]
+  labelSelector:
+    matchLabels: {mortise.tenon.io/guest: "true"}
+- apiGroups: [compute.tenon.io]
+  resources: [sandboxes]
+  namespaces: [default]
+  verbs: [delete]
+  labelSelector:
+    matchLabels: {mortise.tenon.io/guest: "true"}
+labelRules:
+- {labelKeys: ["mortise.tenon.io/*"], verbs: [set]}
+---
+apiVersion: tenon.io/v1
+kind: TenonRoleBinding
+metadata:
+  name: mortise
+roleRef: {name: mortise}
+subjects:
+- {kind: Group, name: mortise}

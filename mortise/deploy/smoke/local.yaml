@@ -1,0 +1,10 @@
+# THIS FILE IS GENERATED. DO NOT MODIFY. Edit controllers/local.yaml.in and controllers/local.lua, then run make controllers.
+# Tenant-only smoke fixture: Mortise must never run this controller.
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: local}
+spec:
+  watches:
+  - {name: items, apiVersion: smoke.tenon.io/v1, resource: items, scope: all}
+  script: |
+    function reconcile(k) patch('items', k, {status = {ranLocal = true}}) end

@@ -1,0 +1,64 @@
+# Substitute the reviewer's UID and append review.lua as shown in the README.
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata: {name: agentreviews.example.org}
+spec:
+  group: example.org
+  scope: Namespaced
+  names: {plural: agentreviews, singular: agentreview, kind: AgentReview, listKind: AgentReviewList}
+  immutableFields: [spec.uid]
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        required: [spec]
+        properties:
+          spec:
+            type: object
+            required: [uid]
+            properties:
+              uid: {type: string, minLength: 1}
+          status: {type: object, x-kubernetes-preserve-unknown-fields: true}
+---
+apiVersion: tenon.io/v1
+kind: TenonRole
+metadata: {name: review}
+rules:
+- apiGroups: [example.org]
+  resources: [agentreviews]
+  namespaces: [default]
+  verbs: [get, list, watch, patch]
+- apiGroups: [compute.tenon.io]
+  resources: [sandboxes]
+  resourceNames: [reviewer]
+  namespaces: [default]
+  verbs: [get]
+- apiGroups: [compute.tenon.io]
+  resources: [sandboxes/steer]
+  resourceNames: [reviewer]
+  namespaces: [default]
+  verbs: [create]
+- apiGroups: [compute.tenon.io]
+  resources: [transcripts]
+  resourceNames: ['SANDBOX_UID']
+  namespaces: [default]
+  verbs: [get]
+- apiGroups: [tenon.io]
+  resources: [tenonstreams, tenonstreams/records]
+  resourceNames: ['log-SANDBOX_UID']
+  namespaces: [default]
+  verbs: [get]
+---
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: review}
+spec:
+  watches:
+  - {name: jobs, apiVersion: example.org/v1, resource: agentreviews, namespace: default, scope: all}
+  - {name: boxes, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxes, passive: true}
+  - {name: logs, apiVersion: compute.tenon.io/v1alpha1, resource: transcripts, passive: true}
+  - {name: streams, apiVersion: tenon.io/v1, resource: tenonstreams, passive: true}
+  script: |

@@ -1,0 +1,201 @@
+"""Workstation-side setup for an Azure Blip fleet and the Mortise guest pool."""
+
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+import admin
+from azurevm import node, operations
+from azurevm.node import SLOT_LIMIT
+from blip.deploy import fabric
+
+
+REPO = Path(__file__).resolve().parents[2]
+BLIP = REPO / 'blip/deploy'
+
+
+def arguments(create):
+    hosts = create.add_argument_group('VM pools')
+    hosts.add_argument('--tenon-replicas', type=int, default=3, help='storage/API nodes including the three seeds')
+    hosts.add_argument('--mortise-replicas', type=int, default=0, help='additional global Mortise VMs')
+    hosts.add_argument('--mortise-size', default='Standard_D4ds_v5')
+    hosts.add_argument('--blip-replicas', type=int, default=0, help='compute hosts; enables sandbox installation')
+    hosts.add_argument('--blip-capacity', type=int, help='pre-enroll this many hosts for future scale-out')
+    hosts.add_argument('--blip-size', default='Standard_D8s_v5', help='size supporting nested KVM')
+    hosts.add_argument('--blip-storage', type=int, default=40, metavar='GiB', help='file-backed DiskPool per host')
+    guest = create.add_argument_group('sandbox installation (--blip-replicas > 0)')
+    guest.add_argument('--guest-kernel', type=Path, help='local x86_64 guest kernel')
+    guest.add_argument('--guest-initramfs', type=Path, help='local initramfs (default: build the Blip shim)')
+    guest.add_argument('--guest-cmdline', default='console=ttyS0 quiet blip.root=root rootfstype=ext4 rw panic=0')
+    guest.add_argument('--guest-cpus', type=int, default=1)
+    guest.add_argument('--guest-memory-mib', type=int, default=512)
+    guest.add_argument('--parked-per-host', type=int, default=1)
+    guest.add_argument('--scheduler-shards', type=int, default=1)
+    guest.add_argument('--cloud-hypervisor', type=Path, help='Linux amd64 cloud-hypervisor binary (default: PATH)')
+    guest.add_argument('--crane', type=Path, help='Linux amd64 crane binary (default: PATH)')
+    guest.add_argument('--mortise-image', metavar='REGISTRY/REPO:TAG', help='push Mortise instead of staging its rootfs privately')
+    guest.add_argument('--base-image', metavar='LOCALDOCKERTAG', help='stage a local Docker image; read its pin from Key Vault secret tenon-base')
+    guest.add_argument('--mortise-cidr', type=ipaddress.IPv4Network, default='10.70.0.0/16')
+
+
+def configure(args):
+    pools = {}
+    for role, replicas, size in [('tenon', args.tenon_replicas, args.node_size),
+                                 ('mortise', args.mortise_replicas, args.mortise_size),
+                                 ('blip', args.blip_replicas, args.blip_size)]:
+        minimum = len(node.SEEDS) if role == 'tenon' else 0
+        if not minimum <= replicas <= SLOT_LIMIT:
+            raise ValueError(f'--{role}-replicas must be in {minimum}..{SLOT_LIMIT}')
+        if not operations.valid_size(size):
+            raise ValueError(f'invalid {role} VM size')
+        if replicas:
+            pools[role] = dict(replicas=replicas, size=size, zones=['1', '2', '3'])
+    if not args.blip_replicas:
+        if any([args.guest_kernel, args.guest_initramfs, args.mortise_image, args.base_image, args.cloud_hypervisor, args.crane,
+                args.blip_capacity]):
+            raise ValueError('guest assets require --blip-replicas')
+        return dict(pools=pools)
+    if not args.guest_kernel:
+        raise ValueError('--blip-replicas requires --guest-kernel')
+    capacity = args.blip_replicas if args.blip_capacity is None else args.blip_capacity
+    if args.blip_replicas < 3 <= capacity:
+        raise ValueError('striped images require at least three active Blip hosts')
+    if not args.blip_replicas <= capacity <= SLOT_LIMIT:
+        raise ValueError('--blip-capacity must cover the initial pool and be at most 1000')
+    if args.mortise_image is not None and not re.fullmatch(
+            r'(?!local/)[a-z0-9][a-z0-9.:-]*/[a-z0-9_./-]+:[a-zA-Z0-9_][a-zA-Z0-9_.-]*', args.mortise_image):
+        raise ValueError('--mortise-image must be REGISTRY/REPO:TAG')
+    if args.base_image is not None and not re.fullmatch(r'[a-z0-9][a-zA-Z0-9._:/-]*', args.base_image):
+        raise ValueError('--base-image must be a local Docker tag')
+    if (not 1 <= args.scheduler_shards <= 64 or not node.valid_storage(args.blip_storage)
+            or min(args.guest_cpus, args.guest_memory_mib, args.parked_per_host) <= 0):
+        raise ValueError('expected 1..64 scheduler shards, 8..4063 GiB storage and positive guest sizes/counts')
+    cidr = args.mortise_cidr
+    if (not any(cidr.subnet_of(ipaddress.ip_network(n)) for n in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
+            or any(cidr.overlaps(ipaddress.ip_network(n)) for n in ('10.42.0.0/20', '10.255.0.0/22'))
+            or cidr.num_addresses >> (capacity - 1).bit_length() < args.parked_per_host + 3):
+        raise ValueError('--mortise-cidr must fit all guests and be private and disjoint from host networks')
+    guest = dict(tag=args.mortise_image, cidr=str(cidr), shards=args.scheduler_shards,
+                 parked=args.parked_per_host, cmdline=args.guest_cmdline,
+                 resources=dict(cpus=args.guest_cpus, memoryMiB=args.guest_memory_mib))
+    if args.base_image:
+        guest['base'] = args.base_image
+    return dict(pools=pools, capacity=capacity, storage_gib=args.blip_storage, guest=guest,
+                udev=(BLIP / '59-blip.rules').read_text())
+
+
+def assets(args):
+    if not args.blip_replicas:
+        return {}
+    paths = {'kernel': args.guest_kernel, 'initramfs': args.guest_initramfs,
+             'cloud-hypervisor': args.cloud_hypervisor, 'crane': args.crane}
+    for name in ('cloud-hypervisor', 'crane'):
+        path = paths[name] or shutil.which(name)
+        if not path:
+            if name == 'crane' and not args.mortise_image:
+                del paths[name]
+                continue
+            raise ValueError(f'pass --{name} PATH or put {name} on PATH')
+        paths[name] = Path(path).resolve()
+    if not paths['initramfs']:
+        if not args.skip_build:
+            subprocess.run([REPO / 'blip/shim/build.sh', '--vsock'], check=True, stdout=sys.stderr)
+        paths['initramfs'] = REPO / 'blip/shim/target/guest.cpio'
+    for name, path in paths.items():
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f'missing {name} file: {path}')
+    return paths
+
+
+def rootfs(tag, name, upload):
+    with tempfile.NamedTemporaryFile() as tar:
+        container = subprocess.check_output(['docker', 'create', '--pull=never', '--entrypoint=/bin/true', tag],
+                                            text=True).strip()
+        try:
+            subprocess.run(['docker', 'export', container], check=True, stdout=tar)
+        finally:
+            subprocess.run(['docker', 'rm', '-v', container], check=True, stdout=sys.stderr)
+        return f'local/{name}@sha256:' + upload(name + '-rootfs', Path(tar.name))
+
+
+def image(config, crane, upload):
+    tag = config['guest']['tag'] or 'tenon-mortise:' + config['controller_id']
+    with tempfile.TemporaryDirectory() as temp:
+        ca = Path(temp) / 'ca.crt'
+        ca.write_text(config['server_ca'])
+        env = dict(os.environ, MORTISE_BIN=str(REPO / 'mortise/target/release/mortise'))
+        subprocess.run([REPO / 'mortise/deploy/build.sh', tag, ca], env=env, check=True, stdout=sys.stderr)
+    if not config['guest']['tag']:
+        return rootfs(tag, 'mortise', upload)
+    subprocess.run(['docker', 'push', tag], check=True, stdout=sys.stderr)
+    digest = subprocess.check_output([crane, 'digest', tag], text=True).strip()
+    if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+        raise ValueError('expected the published Mortise image digest')
+    return tag.rsplit(':', 1)[0] + '@' + digest
+
+
+def install(config, kube):
+    def setup(*args):
+        subprocess.run([sys.executable, '-B', BLIP / 'sandboxes.py', '--kubeconfig', kube, *args],
+                       check=True, stdout=sys.stderr)
+
+    guest = config['guest']
+    boot = {k: dict(url=f'file://{node.BOOT_DIR}/{k}', sha256=config['assets'][k + '_sha'])
+            for k in ('kernel', 'initramfs')}
+    boot['cmdline'] = guest['cmdline']
+    pool = dict(boot=boot, parkedPerHost=guest['parked'], resources=guest['resources'],
+                network={'dns': ['1.1.1.1', '8.8.8.8']})
+    with tempfile.NamedTemporaryFile('w') as file:
+        json.dump(pool, file)
+        file.flush()
+        setup('install', '--pool', file.name, '--scheduler-shards', str(guest['shards']))
+    hosts = {}
+    k = ['kubectl', '--kubeconfig', str(kube)]
+    for n in range(config['capacity']):
+        name = f'blip-{n}'
+        # Cell zero hosts the platform. Spread infrastructure tenants over the others.
+        cell = 1 + n % (config['cells'] - 1) if config['cells'] > 1 else 0
+        address = ipaddress.IPv4Address('10.255.0.11') + n
+        setup('add-host', name, '--endpoint', node.private_ip(name), '--address', str(address),
+              '--ring', f'zone-{n % 3 + 1}', '--cell', str(cell), '--storage', str(config['storage_gib']))
+        # Only this deployment's pre-enrolled slots, never unrelated add-host
+        # calls that happen to use an Azure-style node name.
+        registration = fabric.get(k, 'tenontenants', fabric.HOST_PREFIX + name)
+        hosts[name] = fabric.host(registration, name)['uid']
+        fabric.grant_azure_drain(k, name, hosts[name], 'entra:' + config['controller_id'])
+    setup('enable', 'mortise-system', '--isolated', '--cell', '0', '--cidr', guest['cidr'],
+          '--snapshot', 'runtime', '--image', config['execution_image'])
+    # Blip pins its projection on startup. Finish activation before the VM pool is published.
+    generation = admin._kubectl(kube, 'get', 'sandboxdeployment', 'default', '-o', 'jsonpath={.status.active.uid}')
+    for _ in range(60):
+        items = json.loads(admin._kubectl(kube, 'get', 'blipnodenetworks', '-o', 'json'))['items']
+        projected = {o['metadata']['name']: o['spec']['host']['uid'] for o in items
+                     if o['spec']['generation'] == generation and not o['metadata'].get('deletionTimestamp')}
+        if generation and hosts.items() <= projected.items():
+            break
+        time.sleep(3)
+    else:
+        raise RuntimeError('timed out waiting for Blip network projections; inspect controller/blip-fabric')
+    install_health(kube, hosts)
+
+
+def install_health(kube, hosts):
+    # Mortise already reads host leases and pools across cells. Pin the same
+    # infrastructure UIDs as Blip and the per-slot AzureVM drain grants.
+    watches = [dict(name='leases', apiVersion='coordination.tenon.io/v1alpha1', resource='keepalives',
+                    scope='all', metadataOnly=True, selector='compute.tenon.io/node'),
+               dict(name='hosts', apiVersion='compute.tenon.io/v1alpha1', resource='bliphosts', metadataOnly=True),
+               dict(name='pools', apiVersion='compute.tenon.io/v1alpha1', resource='diskpools', metadataOnly=True),
+               dict(name='slots', apiVersion='azure.tenon.io/v1alpha1', resource='azurevms', passive=True)]
+    script = (Path(__file__).with_name('controllers') / 'blip-health.lua').read_text()
+    controller = dict(apiVersion='mortise.tenon.io/v1alpha1', kind='Controller',
+                      metadata=dict(name='azure-blip-health'),
+                      spec=dict(fleet=True, settings=dict(hosts=hosts), watches=watches, script=script))
+    admin._kubectl(kube, 'apply', '--validate=false', '-f', '-', stdin=json.dumps(controller))

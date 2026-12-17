@@ -1,0 +1,14 @@
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: blip-agent-control}
+spec:
+  fleet: true
+  serve: true
+  watches:
+  - {name: transcripts, apiVersion: compute.tenon.io/v1alpha1, resource: transcripts, scope: all}
+  - {name: streams, apiVersion: tenon.io/v1, resource: tenonstreams, passive: true}
+  - {name: sandboxes, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxes, metadataOnly: true}
+  - {name: sandboxplacements, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxplacements, passive: true}
+  - {name: sandboxdeployments, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxdeployments, passive: true}
+  - {name: sandboxfabrics, apiVersion: compute.tenon.io/v1alpha1, resource: sandboxfabrics, passive: true}
+  script: |

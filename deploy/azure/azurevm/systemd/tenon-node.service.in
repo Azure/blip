@@ -1,0 +1,29 @@
+[Unit]
+Description=Tenon storage node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=tenon
+Group=tenon
+StateDirectory=tenon-node
+StateDirectoryMode=0750
+ExecStart=/opt/tenon/active/tenon-node node \
+  --listen 0.0.0.0:6443 \
+  --cert /etc/tenon/server.crt --key /etc/tenon/server.key \
+  --client-ca /etc/tenon/client-ca.crt{extensions} \
+  --workload-issuer https://{public_ip}:6443 --workload-signing-key /etc/tenon/workload.key \
+  --peer-cert /etc/tenon/node.crt --peer-key /etc/tenon/node.key --peer-ca /etc/tenon/peer-ca.crt \
+  --data /var/lib/tenon-node --ordinal {ordinal} \
+  --peer-listen 0.0.0.0:7000 --peer-advertise {ip}:7000 \
+  {coordinators} \
+  --cells {cells} --cores {cores} \
+  --max-requests-inflight {max_read} --max-mutating-requests-inflight {max_write} \
+  --health-listen 0.0.0.0:8080 --shutdown-mode restart --shutdown-delay-duration 15s
+Restart=always
+RestartSec=2
+TimeoutStopSec=3600
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
