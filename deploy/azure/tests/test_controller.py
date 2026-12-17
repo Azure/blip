@@ -13,6 +13,22 @@ from tests.test_provision import CONFIG
 
 
 class FailoverTest(unittest.TestCase):
+    def test_measurement_retry_is_pinned_to_instance(self):
+        vm = slot(0)
+        fresh = deepcopy(vm)
+        fresh['metadata']['resourceVersion'] = '2'
+        with patch.object(controller, 'exchange', return_value={'tenon_api_reads_running': 5}) as probe:
+            with patch.object(controller, 'request', side_effect=[controller.Conflict(), fresh, {}]) as api:
+                controller.sample_node(None, vm)
+                self.assertEqual(probe.call_args.args[1:3], (node.private_ip('tenon-0'), '/tenon/admin/capacity'))
+                patch_body = api.call_args.args[2]
+                self.assertEqual(patch_body['metadata']['resourceVersion'], '2')
+                self.assertEqual(patch_body['status']['tenon']['vmID'], vm['status']['vmID'])
+            fresh['status']['vmID'] = 'replacement'
+            with patch.object(controller, 'request', side_effect=[controller.Conflict(), fresh]) as api:
+                controller.sample_node(None, vm)
+                self.assertEqual(api.call_count, 2)
+
     def test_retry_transport_or_unavailable_but_not_precondition(self):
         self.enterContext(patch.object(controller, '_endpoints', node.SEEDS))
         with patch.object(controller, 'exchange', side_effect=[TimeoutError(), controller.HTTPException(),

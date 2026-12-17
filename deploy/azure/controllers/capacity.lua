@@ -13,7 +13,9 @@ local function replay(pool, prior)
     return tx:reads({"stream", "streams", STREAM, {uid = uid, after = cursor, headersOnly = true}})
   end
   local same = prior.uid == uid
-  local h = {uid = uid, durations = same and prior.durations or array({}), continuous = same}
+  local h = {uid = uid, durations = same and prior.durations or array({}), continuous = same,
+    decision = same and prior.decision or 0, outcome = same and prior.outcome or 0,
+    blocked = same and prior.blocked or 0}
   local page = read(same and prior.cursor or 0)
   if page.code == 410 and page.earliest then
     h.continuous, h.durations = false, array({})
@@ -31,17 +33,25 @@ local function replay(pool, prior)
   for _, row in ipairs(page.records) do
     local r = row.headers or {}
     if r.poolUID == pool.metadata.uid then
-      if r.type == "outcome" and r.result == "Ready" and r.desiredReplicas > r.previousReplicas then
-        h.durations[#h.durations+1] = r.at - r.started
-        if #h.durations > 20 then table.remove(h.durations, 1) end
+      if r.type == "decision" then
+        h.decision = r.at
+      elseif r.type == "outcome" and r.result == "Blocked" then
+        h.blocked = r.started
+      elseif r.type == "outcome" and r.started ~= h.outcome then
+        h.outcome = r.started
+        if r.result == "Ready" and r.desiredReplicas > r.previousReplicas then
+          h.durations[#h.durations+1] = r.at - r.started
+          if #h.durations > 20 then table.remove(h.durations, 1) end
+        end
       elseif r.type == "sample" then
         if not h.continuous and r.durations then h.durations = r.durations end
-        recovered, seen = r.observation, r.at
+        recovered, seen = r, r.at
       end
     end
   end
   h.cursor = page.next
-  h.continuous = h.continuous and seen ~= nil and now() - seen <= 35
+  local last = ((pool.status or {}).autoscaling or {}).observation
+  h.continuous = h.continuous and seen ~= nil and last ~= nil and seen == last.at and now() - seen <= 35
   return h, recovered
 end
 
@@ -61,18 +71,21 @@ local function publish(tx, pool, cp, o, batches)
       row.role, row.poolUID = pool.spec.role, pool.metadata.uid
       batch[#batch+1] = {headers = row}
     end
+    -- Only replay acknowledges an append. Retry a lost write; a lost response
+    -- is recognized by its pool + decision timestamp on the following round.
     local d = prev.lastDecision
-    if d and prev.recordedDecision ~= d.started then
+    if d and h.decision ~= d.started then
       add({type = "decision", at = d.started, previousReplicas = d.previousReplicas,
            desiredReplicas = d.desiredReplicas, reason = d.reason})
-      state.recordedDecision = d.started
     end
     add({type = "sample", at = o.at, observation = o, durations = h.durations,
-         recommendation = rec.replicas, reason = rec.reason})
-    if d and d.result ~= "Pending" and prev.recordedOutcome ~= d.finished then
+         policy = rec.policy, recommendation = rec.replicas, reason = rec.reason})
+    if d and d.result == "Pending" and cp.status.phase == "Blocked" and h.blocked ~= d.started then
+      add({type = "outcome", at = o.at, started = d.started, result = "Blocked",
+           previousReplicas = d.previousReplicas, desiredReplicas = d.desiredReplicas})
+    elseif d and d.result ~= "Pending" and h.outcome ~= d.started then
       add({type = "outcome", at = d.finished, started = d.started, result = d.result,
            previousReplicas = d.previousReplicas, desiredReplicas = d.desiredReplicas})
-      state.recordedOutcome = d.finished
     end
   end
   tx:expect("pools", key(pool), pool.metadata.resourceVersion)

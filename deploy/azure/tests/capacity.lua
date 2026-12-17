@@ -41,7 +41,7 @@ for i = 0, 3 do
   slot(b, i, {tenantUID = "infra" .. i, hostUID = "host", poolUID = "disk", cpus = 4,
               memoryMiB = 4096, sizeGiB = 32, freeMiB = 30000})
 end
-local claimed, outage, gap, freeze = 0, false, false, false
+local claimed, outage, gap, freeze, lose = 0, false, false, false
 function begin(uid)
   local tx = {}
   function tx:list(w, index, ns)
@@ -86,7 +86,9 @@ function begin(uid)
 end
 function append(uid, watch, name, batch)
   assert(uid == "" and watch == "streams" and name == "default/azure-capacity" and batch.uid == stream)
+  if lose == "write" then error("not committed") end
   for _, row in ipairs(batch.records) do records[#records+1] = row end
+  if lose == "response" then error("response lost") end
 end
 local function round(n)
   for _ = 1, n or 1 do
@@ -139,7 +141,13 @@ outage, stream, records = false, "second", {}
 inv.waiting, other.waiting = 0, 0
 b.status.autoscaling.lastDecision = {started = clock - 210, finished = clock, previousReplicas = 3,
   desiredReplicas = 4, reason = "WaitingForCapacity", result = "Ready"}
-round(2)
+lose = "write"
+round()
+assert(#records == 0)
+lose = "response"
+round()
+lose = nil
+round()
 assert(#records == 8 and b.status.autoscaling.observation.provisioningP90Seconds == 210)
 round(58)
 assert(not rec(b).ready)
@@ -156,3 +164,31 @@ b.spec.autoscaling.maxReplicas = 9
 t.spec.autoscaling.minReplicas = 2
 round()
 assert(rec(b).reason == "UnpreparedCapacity" and rec(t).reason == "InvalidBounds")
+
+-- The extra worker and storage slot eventually become removable. All three
+-- co-located workers report, but do not count as additional Mortise VMs.
+t.spec.autoscaling.minReplicas, t.spec.replicas, t.status.readyReplicas = 3, 4, 4
+m.spec.replicas, m.status.readyReplicas = 1, 1
+slot(t, 3, {values = v})
+slot(m, 3, {})
+leases["mortise.mortise-3"] = {metadata = {}, spec = {holder = "mortise-3", durationSeconds = 40, state = {work = w}}}
+v.tenon_api_reads_running, w.running, w.ready, w.oldest = 0, 0, 0, 0
+round(61)
+assert(not rec(t).ready and rec(m).ready and rec(m).replicas == 0)
+round(60)
+assert(rec(t).ready and rec(t).replicas == 3)
+v.tenon_disk_sample_errors_total = 1
+round()
+assert(not rec(t).ready and rec(t).reason == "DiskSampleError")
+w.waitMs = 11
+round()
+assert(not rec(m).ready and rec(m).reason == "Backpressure")
+
+-- Rising demand can exhaust headroom before the next VM is usable. A cold
+-- controller recovers its estimates, but must earn a fresh stability window.
+v.tenon_api_reads_running = 65
+round()
+assert(rec(t).reason == "Forecast" and rec(t).replicas > 4)
+t.status.autoscaling = nil
+round()
+assert(rec(t).reason == "Forecast" and rec(t).since == clock and not rec(t).ready)

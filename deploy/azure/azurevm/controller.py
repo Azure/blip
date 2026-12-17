@@ -119,7 +119,19 @@ def sample_node(tls, vm):
     at = int(time.time())
     sample = exchange(tls, node.private_ip(name), '/tenon/admin/capacity', None, 'GET')
     if sample:
-        status(tls, VMS + '/' + name, vm, tenon=dict(at=at, vmID=st['vmID'], values=sample))
+        path = VMS + '/' + name
+        report = dict(at=at, vmID=st['vmID'], values=sample)
+        try:
+            status(tls, path, vm, tenon=report)
+        except Conflict:
+            # The seed heartbeat runs at the same cadence. Retry once on the
+            # same instance, without replacing a newer report or a new slot.
+            current = request(tls, path)
+            live = (current or {}).get('status') or {}
+            if (current and current['metadata']['uid'] == vm['metadata']['uid']
+                    and live.get('vmID') == st['vmID'] and live.get('privateIP') == st['privateIP']
+                    and (live.get('tenon') or {}).get('at', 0) < at):
+                status(tls, path, current, tenon=report)
 
 
 def measurements(tls, ordinal):

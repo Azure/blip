@@ -76,8 +76,9 @@ function recommend(pool, cp, o, history, recovered)
   if last and (last.coverage ~= 1 or last.ready ~= r or o.at - last.at > 35 or o.at <= last.at
       or old.reason == "Incomplete" or old.reason == "Stale") then last = nil end
   if prev.observation and o.watermark <= prev.observation.watermark then rec.reason = "Stale"; return rec end
-  if not last and recovered and recovered.replicas == r and recovered.coverage == 1 and o.at > recovered.at
-      and o.at - recovered.at <= 35 then last = recovered end
+  if not prev.observation and recovered and recovered.policy == stamp and recovered.observation
+      and recovered.observation.coverage == 1 and recovered.reason ~= "Incomplete" and recovered.reason ~= "Stale"
+      and o.at > recovered.at and o.at - recovered.at <= 35 then last = recovered.observation end
   local active = not cp.spec.paused and not cp.status.targetRelease and cp.spec.release == cp.status.currentRelease
       and (cp.status.phase == "Ready" or (cp.status.phase == "Check" or cp.status.phase == "Reconciling")
         and not cp.status.recovery and not cp.status.parallel and not cp.status.pending)

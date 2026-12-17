@@ -689,11 +689,20 @@ async fn instance(
                 if let Some(worker) = &worker {
                     let keys = queue.keys.lock().unwrap();
                     let now = unix();
-                    let ready = keys.waiting.iter().filter(|(k, at)| **at > 0. && **at <= now && !keys.running.contains(*k)).count();
+                    // A failed key uses zero in the checkpoint until its retry.
+                    // It is neither runnable work nor a wait since the Unix epoch.
+                    let mut ready = 0;
+                    let mut oldest = 0f64;
+                    for (key, &at) in &keys.waiting {
+                        if at > 0. && at <= now && !keys.running.contains(key) {
+                            ready += 1;
+                            oldest = oldest.max(now - at);
+                        }
+                    }
                     worker.update(metrics::Work {
                         ready, busy: if ready > 0 || !keys.running.is_empty() { 1 << runtime.home() } else { 0 },
                         queued: keys.waiting.len(), running: keys.running.len(),
-                        oldest: keys.waiting.values().copied().reduce(f64::min).map_or(0., |at| (unix() - at).max(0.)),
+                        oldest,
                         failures: failures.len(), shards: 0,
                     });
                 }
