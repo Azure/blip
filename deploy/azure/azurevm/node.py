@@ -272,7 +272,17 @@ def check_attachments(vm, disk, nic):
     if disk:
         matches = not placement and managed and managed.lower() == disk.lower()
     else:
-        matches = not managed and placement.get('option') == 'Local' and placement.get('placement') == 'NvmeDisk'
+        # ARM can return a synthetic managedDisk.id even for ephemeral OS
+        # disks. It must identify the image disk on this VM, never an attachment.
+        matches = (placement.get('option') == 'Local' and placement.get('placement') == 'NvmeDisk'
+                   and storage.get('diskControllerType') == 'NVMe' and os_disk.get('createOption') == 'FromImage')
+        if managed:
+            vm_id = vm.get('id', '').lower()
+            disk_name = os_disk.get('name', '').lower()
+            # Azure truncates the VM prefix for long names. Compare the
+            # returned disk name and parent resource path instead of guessing it.
+            matches = (matches and '/virtualmachines/' in vm_id and disk_name and '/' not in disk_name
+                       and managed.lower() == vm_id.rsplit('/', 2)[0] + '/disks/' + disk_name)
     if (not matches or storage.get('dataDisks')
             or [n['id'].lower() for n in props['networkProfile']['networkInterfaces']] != [nic.lower()]):
         raise RuntimeError('unexpected disk or NIC on Tenon VM')

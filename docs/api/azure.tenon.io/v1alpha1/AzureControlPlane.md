@@ -39,9 +39,9 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `identityID` | string | **Required.** Resource ID of the dedicated metrics publisher identity. Pattern: `(?i)^/subscriptions/[0-9a-f-]+/resourceGroups/[\w.-]+/providers/Microsoft\.ManagedIdentity/userAssignedIdentities/[\w-]+$`. |
+| `identityID` | string | **Required.** Resource ID of the dedicated metrics publisher identity. Pattern: `(?i-u)^/subscriptions/[0-9a-f-]+/resourceGroups/[\w.-]+/providers/Microsoft\.ManagedIdentity/userAssignedIdentities/[\w-]+$`. |
 | `clientID` | string | **Required.** Client ID of the metrics publisher identity. Pattern: `^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`. |
-| `writeURL` | string | **Required.** Prometheus remote-write URL for the workspace default ingestion rule. Pattern: `(?i)^https://[a-z0-9.-]+\.metrics\.ingest\.monitor\.azure\.com/dataCollectionRules/dcr-[0-9a-f]+/streams/Microsoft-PrometheusMetrics/api/v1/write\?api-version=[0-9-]+$`. |
+| `writeURL` | string | **Required.** Prometheus remote-write URL for the workspace default ingestion rule. Pattern: `(?i-u)^https://[a-z0-9.-]+\.metrics\.ingest\.monitor\.azure\.com/dataCollectionRules/dcr-[0-9a-f]+/streams/Microsoft-PrometheusMetrics/api/v1/write\?api-version=[0-9-]+$`. |
 
 ### `spec.strategy`
 

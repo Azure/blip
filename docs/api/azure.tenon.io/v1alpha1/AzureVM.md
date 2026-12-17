@@ -46,6 +46,7 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 | `monitoring` | free-form object | Managed Prometheus settings applied to this VM instance. |
 | `running` | free-form object | Verified running SHA-256 by service. |
 | `executor` | free-form object | Local AzureVM process heartbeat and bundle digest. |
+| `tenon` | free-form object | Timestamped API and disk measurements pinned to this Tenon VM instance. |
 | `blip` | free-form object | Ready Blip lease and host and DiskPool identities projected from the infrastructure tenant for this VM instance. |
 | `staged` | string | UID of the last release staged here. |
 | `cycle` | string | Last completed fleet replacement token. |

@@ -85,6 +85,64 @@ class MonitoringTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'room for'):
             node.local_size('Standard_D4ds_v6', 200)
 
+    def test_azure_local_nvme_with_synthetic_disk_id(self):
+        config = dict(self.config, osDisk=node.LOCAL)
+        vm = node.vm_body(config, 'blip-0-new', 'blip-0', 'Standard_D8ds_v6', {}, 'nic')
+        compute = self.group + '/providers/Microsoft.Compute'
+        vm['id'] = compute + '/virtualMachines/blip-0-new'
+        disk = vm['properties']['storageProfile']['osDisk']
+        disk['name'] = 'blip-0-new_OS__1_abc'
+        disk['managedDisk']['id'] = (compute + '/disks/' + disk['name']).upper()
+        node.check_attachments(vm, None, 'nic')
+        with self.assertRaisesRegex(RuntimeError, 'unexpected disk'):
+            node.check_attachments(vm, None, 'other-nic')
+        with self.assertRaisesRegex(RuntimeError, 'unexpected disk'):
+            node.check_attachments(vm, disk['managedDisk']['id'], 'nic')
+        vm['id'] = compute + '/virtualMachines/mortise-3-' + 'a' * 32
+        disk['name'] = 'mortise-3-' + 'a' * 31 + 'OS__1_' + 'b' * 32
+        disk['managedDisk']['id'] = compute + '/disks/' + disk['name']
+        node.check_attachments(vm, None, 'nic')
+        disk['managedDisk']['id'] = compute.replace('/demo/', '/other/') + '/disks/' + disk['name']
+        with self.assertRaisesRegex(RuntimeError, 'unexpected disk'):
+            node.check_attachments(vm, None, 'nic')
+        disk['managedDisk']['id'] = compute + '/disks/blip-0-osdisk'
+        with self.assertRaisesRegex(RuntimeError, 'unexpected disk'):
+            node.check_attachments(vm, None, 'nic')
+
+    def test_recovery_preserves_release_pins_and_rechecks_operation(self):
+        args = Mock(operation=uuid4(), expected_executor='1' * 64, rg_id=self.group, vault='demo-kv')
+        plane = dict(metadata=dict(uid='cp', resourceVersion='3'), spec=dict(release='old'),
+                     status=dict(currentUID='rel', currentRelease='old', sequence=20))
+        op = dict(metadata=dict(uid=str(args.operation)), spec=dict(request=dict(
+            node='blip-0', action='Attach', osDisk=node.LOCAL, sequence=20)))
+        old = dict(metadata=dict(uid='rel'), spec=dict(tenon='a'*64, blip='b'*64, mortise='c'*64, azurevm=args.expected_executor))
+        seed = dict(metadata=dict(uid='seed'), status=dict(machine='tenon-0', vmID=str(uuid4()),
+                    running=dict(azurevm=args.expected_executor), executor=dict(sha=args.expected_executor)))
+        self.enterContext(patch.object(cli, 'existing', return_value=(self.config, 'kube')))
+        self.enterContext(patch.object(cloud, 'get_resource'))
+        self.enterContext(patch.object(cli.operations, 'check_instance'))
+        self.enterContext(patch.object(cloud, 'storage_key', return_value='test'))
+        self.enterContext(patch.object(cli, 'az'))
+        self.enterContext(patch.object(cloud, 'binary_url', return_value='https://example.org'))
+        create = self.enterContext(patch.object(cli.fabric, 'ensure'))
+        run = self.enterContext(patch.object(cloud, 'run_command'))
+        kube = self.enterContext(patch.object(cli.admin, '_kubectl'))
+        reads = [json.dumps(x) for x in [plane, op, old, seed, plane]]
+        kube.side_effect = reads + [json.dumps(dict(op, metadata=dict(uid=str(uuid4()))))]
+        with self.assertRaisesRegex(ValueError, 'pending local NVMe Attach'):
+            cli.recover_attach(args)
+        run.assert_not_called()
+        kube.side_effect = reads + [json.dumps(op), 'patched']
+        cli.recover_attach(args)
+        script = run.call_args.args[1]
+        subprocess.run(['bash', '-n'], input=script, text=True, check=True)
+        release = create.call_args.args[1][0]
+        self.assertEqual(release['spec'], {**old['spec'], 'azurevm': node.bundle()[0], 'from': 'old'})
+        self.assertEqual(json.loads(kube.call_args.args[-1]), dict(metadata=dict(resourceVersion='3'),
+                                                                   spec=dict(release=release['metadata']['name'])))
+        self.assertIn('systemd-run --collect --uid=azurevm', script)
+        self.assertNotIn('systemctl restart', script)
+
     def test_live_templates_commit_together_without_touching_machines(self):
         plane = dict(metadata=dict(name='default', uid='cp', resourceVersion='10'), spec=dict(release='current'),
                      status=dict(currentRelease='current', currentUID='release', vmTemplateVersion=1, phase='Ready'))

@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 import admin
 import fleet
-from azurevm import certs, cloud, monitoring, node
+from azurevm import certs, cloud, monitoring, node, operations
 from blip.deploy import fabric
 from deployment_config import deployment_settings
 
@@ -597,6 +597,74 @@ def upgrade_templates(kube):
                 admin._kubectl(kube, 'patch', resource, name, '--type=merge', '--patch-file=/dev/stdin', stdin=json.dumps(patch))
 
 
+def recover_attach(args):
+    """Bridge a blocked NVMe Attach to a corrected executor, retaining the other release pins."""
+    config, kube = existing(args)
+
+    def get(kind, name):
+        return json.loads(admin._kubectl(kube, 'get', kind, name, '-o', 'json'))
+
+    def checked_plane():
+        plane = get('azurecontrolplane', 'default')
+        op = get('azureoperation', 'current')
+        req = op['spec']['request']
+        if (op['metadata']['uid'] != str(args.operation) or op.get('status', {}).get('result')
+                or op['metadata'].get('deletionTimestamp') or req['action'] != 'Attach'
+                or req.get('osDisk') != node.LOCAL or req['node'] == 'tenon-0'
+                or req['sequence'] != plane['status']['sequence'] or plane['spec'].get('paused')
+                or plane['status'].get('targetRelease') or plane['spec']['release'] != plane['status']['currentRelease']):
+            raise ValueError('expected the specified pending local NVMe Attach and no other rollout')
+        return plane
+
+    plane = checked_plane()
+    current = plane['status']['currentRelease']
+    old = get('azurerelease', current)
+    sha, bundle = node.bundle()
+    if (old['metadata']['uid'] != plane['status']['currentUID'] or old['spec']['azurevm'] != args.expected_executor
+            or sha == args.expected_executor):
+        raise ValueError('unexpected source release or unchanged executor')
+    seed = get('azurevm', 'tenon-0')
+    st = seed['status']
+    if st['running']['azurevm'] != args.expected_executor or st['executor']['sha'] != args.expected_executor:
+        raise ValueError('seed executor does not match source release')
+    tags, rid, disk, nic = operations.ownership(config, 'tenon-0', seed['metadata']['uid'])
+    rid = operations.physical_id(rid, st['machine'])
+    vm = cloud.get_resource(rid, cloud.COMPUTE, tags)
+    operations.check_instance(vm, tags, None if st.get('osDisk') == node.LOCAL else disk, nic, st['vmID'])
+    config['storage_id'] = args.rg_id + '/providers/Microsoft.Storage/storageAccounts/' + args.vault.replace('-', '')
+    cloud.get_resource(config['storage_id'], cloud.STORAGE, {'tenon-deploy': args.vault})
+    config['azurevm_sha'] = sha
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(bundle)
+        f.flush()
+        env = {k: v for k, v in os.environ.items() if not k.startswith('AZURE_STORAGE_')}
+        env.update(AZURE_STORAGE_KEY=cloud.storage_key(config), AZURE_STORAGE_AUTH_MODE='key')
+        az('storage', 'blob', 'upload', '--account-name', args.vault.replace('-', ''), '-c', 'binaries',
+           '-n', 'azurevm-' + sha, '--file', f.name, '--overwrite', 'true', '--no-progress', env=env)
+    spec = {**old['spec'], 'from': current, 'azurevm': sha}
+    name = 'r-' + hashlib.sha256(fabric.compact(spec).encode()).hexdigest()[:24]
+    log(f'Publishing executor-only {name}: {sha}')
+    fabric.ensure(['kubectl', '--kubeconfig', str(kube)], [json.loads(resource('AzureRelease', name, **spec))])
+    latest = checked_plane()
+    if latest['metadata']['uid'] != plane['metadata']['uid'] or latest['status']['currentUID'] != old['metadata']['uid']:
+        raise ValueError('control plane changed during recovery')
+    patch = dict(metadata=dict(resourceVersion=latest['metadata']['resourceVersion']), spec=dict(release=name))
+    admin._kubectl(kube, 'patch', 'azurecontrolplane', 'default', '--type=merge', '-p', json.dumps(patch))
+    # Keep the active service and its heartbeat untouched. Stage using normal
+    # hash verification. The transient unit exits on release convergence or timeout.
+    script = f'''test "$(curl -fsS -H Metadata:true --noproxy '*' 'http://169.254.169.254/metadata/instance/compute/vmId?api-version=2021-02-01&format=text')" = {uuid.UUID(st['vmID'])}
+cd /opt/tenon
+exec 9>lock
+flock -x 9
+test "$(readlink -f active/azurevm)" = /opt/tenon/releases/{node.digest(args.expected_executor)}/controller
+''' + node.binary(config, 'azurevm') + node.extract_controller(sha) + f'''
+systemd-run --collect --uid=azurevm --unit=azurevm-recovery-{name} --property=RuntimeMaxSec=45min \\
+  --working-directory=/opt/tenon/releases/{sha}/controller /usr/bin/python3 -B -c 'from azurevm import controller; controller.main("{name}")'
+'''
+    cloud.run_command(rid, script)
+    log(f'Started temporary lease worker on tenon-0 for {name}')
+
+
 def monitor(args):
     kube = args.kubeconfig or admin.kubeconfig(args.vault)
 
@@ -825,6 +893,9 @@ def main():
     upload.add_argument('--compatible-from', required=True, help='certified compatible source release')
     upload.add_argument('--skip-build', action='store_true')
     renew = commands.add_parser('refresh', help='stage new 90-day service clients in Key Vault for automated pickup')
+    recover = commands.add_parser('recover-attach', help='publish an executor-only correction for a blocked local NVMe Attach')
+    recover.add_argument('--operation', type=uuid.UUID, required=True)
+    recover.add_argument('--expected-executor', type=node.digest, required=True)
     enroll = commands.add_parser('monitor', help='set the managed Prometheus destination on the live control plane')
     enroll.add_argument('--local-nvme', action='store_true', help='also migrate legacy pools to local NVMe on Ddsv6 VMs')
     enroll.add_argument('--defer-grants', action='store_true', help='assign the publisher identity role externally')
@@ -853,10 +924,10 @@ def main():
     destroy.add_argument('--yes', action='store_true', required=True)
     destroy.add_argument('--delete-empty-group', action='store_true', help='also delete the matching tagged group once empty')
     destroy.add_argument('--defer-grants', action='store_true', help='remove Azure roles externally')
-    for command in (create, destroy, kube, add, grant, revoke, upload, renew, enroll):
+    for command in (create, destroy, kube, add, grant, revoke, upload, renew, enroll, recover):
         command.add_argument('--vault', required=True, help='Key Vault name identifying this deployment')
         command.add_argument('--subscription', help='Azure subscription (defaults to current)')
-    for command in (create, destroy, upload, renew, enroll):
+    for command in (create, destroy, upload, renew, enroll, recover):
         command.add_argument('--resource-group', '-g', required=True)
     args = parser.parse_args()
     configured = args.command == 'deploy'
@@ -900,7 +971,7 @@ def main():
         subprocess.run(['make', '-C', HERE, 'build'], check=True)
         with admin._operator(args.vault) as (k, _):
             return rollout([*k, '--request-timeout=30s'], args)
-    if args.command in ('up', 'down', 'publish', 'refresh', 'monitor'):
+    if args.command in ('up', 'down', 'publish', 'refresh', 'monitor', 'recover-attach'):
         os.umask(0o077)
         args.rg_id = f'/subscriptions/{cloud.CLI}/resourceGroups/{args.resource_group}'
         args.pending = Path.home() / '.local/state/tenon-azure' / (args.vault + '.pending')
@@ -914,6 +985,8 @@ def main():
             refresh(args)
         elif args.command == 'monitor':
             monitor(args)
+        elif args.command == 'recover-attach':
+            recover_attach(args)
         else:
             down(args)
             if args.delete_empty_group:
