@@ -73,7 +73,7 @@ spec:
               replicas: {type: integer, description: Number of owned slots.}
               readyReplicas: {type: integer, description: Slots through the recovery barrier.}
               updatedReplicas: {type: integer, description: 'Ready slots at the requested size, zone, storage and monitoring configuration.'}
-              autoscaling: {type: object, x-kubernetes-preserve-unknown-fields: true, description: Mortise observations, recommendation, stabilization state and last committed scale operation.}
+              autoscaling: {type: object, x-kubernetes-preserve-unknown-fields: true, description: 'Mortise observations, recommendation, stabilization state and last committed scale operation.'}
               message: {type: string, description: Reason for a delay.}
 ---
 apiVersion: tenon.io/v1

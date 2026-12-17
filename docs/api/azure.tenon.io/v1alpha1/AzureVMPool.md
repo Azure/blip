@@ -48,9 +48,19 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 | --- | --- | --- |
 | `role` | string | **Required.** Storage and API nodes, additional controller managers, or compute hosts. Allowed: `tenon`, `mortise`, `blip`. |
 | `replicas` | integer | **Required.** Desired VM count. Tenon includes the three permanent seeds and requires at least three. Range: 0–1,000. |
+| [`autoscaling`](#specautoscaling) | object | Opt into Mortise capacity management. Remove to retain the current desired count under manual control. |
 | `osDisk` | string | Clean ephemeral OS and service storage on local NVMe. Omitted on legacy managed pools. Allowed: `LocalNVMe`. |
 | `size` | string | **Required.** Azure SKU. Changes roll through the pool one slot at a time. Maximum length: 64. Pattern: `^Standard_[A-Z][A-Za-z]*[0-9][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*$`. |
 | `zones` | string[] | Ordered distinct availability zones for workers. Defaults to 1, 2, 3. The three seeds stay in their original zones. Items: 1–3. Allowed items: `1`, `2`, `3`. |
+
+### `spec.autoscaling`
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `minReplicas` | integer | **Required.** Range: 0–1,000. |
+| `maxReplicas` | integer | **Required.** Range: 1–1,000. |
+| `targetUtilization` | number | Fraction of usable capacity. Defaults to 0.70. Range: 0.1–0.95. |
+| `observeOnly` | boolean | Publish recommendations without resizing. Defaults to false. |
 
 ### `status`
 
@@ -60,6 +70,7 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 | `replicas` | integer | Number of owned slots. |
 | `readyReplicas` | integer | Slots through the recovery barrier. |
 | `updatedReplicas` | integer | Ready slots at the requested size, zone, storage and monitoring configuration. |
+| `autoscaling` | free-form object | Mortise observations, recommendation, stabilization state and last committed scale operation. |
 | `message` | string | Reason for a delay. |
 
 ## Indexes

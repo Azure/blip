@@ -31,7 +31,7 @@ On a fresh target it builds the release and guest assets, then bootstraps the
 cluster. On interruption, rerun with the same file and artifacts. When the
 tagged vault already contains the cluster connection, it refreshes the admin
 kubeconfig and reports live state. Changing the file does not resize an existing
-pool or roll out a new binary. See [manage pools](#manage-pools) and
+pool or roll out a new binary. See [manage pools](#manage-pools), [autoscaling](#autoscaling) and
 [roll out a release](#roll-out-a-release) for those operations.
 
 The final check waits for the pools and control plane to be Ready, then shows
@@ -193,6 +193,98 @@ kubectl patch azurevm tenon-0 --type=merge -p '{"spec":{"replace":"repair-1"}}'
 kubectl get azurecontrolplane default -o yaml
 kubectl get azureoperations -o yaml
 ```
+
+## Autoscaling
+
+Opt in per [AzureVMPool](../../docs/api/azure.tenon.io/v1alpha1/AzureVMPool.md#specautoscaling).
+For a new deployment, set both bounds around the starting count in `.deploy.env`.
+For example, with the starting counts and `BLIP_CAPACITY=6` in the example file:
+
+```ini
+TENON_MIN_REPLICAS=3
+TENON_MAX_REPLICAS=9
+TENON_OBSERVE_ONLY=true
+MORTISE_MIN_REPLICAS=0
+MORTISE_MAX_REPLICAS=6
+MORTISE_OBSERVE_ONLY=true
+BLIP_MIN_REPLICAS=3
+BLIP_MAX_REPLICAS=6
+BLIP_TARGET_UTILIZATION=0.70
+BLIP_OBSERVE_ONLY=true
+```
+
+The corresponding `up` flags are `--blip-min-replicas`, `--blip-max-replicas`,
+`--blip-target-utilization` and `--blip-observe-only`, with the same options for
+`tenon` and `mortise`. Each target defaults to 0.70 (range 0.10–0.95). With both
+bounds set, omitting `observeOnly` enables resizing. Observation mode records
+the same demand and recommendations while leaving `spec.replicas` under manual control.
+
+For an existing fleet, [roll out the release](#roll-out-a-release), wait for
+`Ready`, then install the schemas, controller scripts, grants and history stream:
+
+```sh
+$tool refresh -g "$rg" --vault "$vault" --update-controllers
+kubectl patch azurevmpool blip --type=merge -p \
+  '{"spec":{"autoscaling":{"minReplicas":3,"maxReplicas":6,"observeOnly":true}}}'
+kubectl get azurevmpool blip -o yaml
+```
+
+Tenon always keeps the three seeds. Mortise counts **additional** global workers,
+from zero to 61 (64 shards including the seeds). A new deployment can start with
+zero and still create the autoscaled Mortise pool. If an older deployment omitted
+that pool, create it with `role: mortise`, `replicas: 0`, a compatible `size`,
+`osDisk: LocalNVMe` and the desired bounds. Bootstrap prepares Mortise clients
+through the maximum. After adding or increasing the maximum on a live pool, run
+`$tool refresh -g "$rg" --vault "$vault"` again and grant any externally managed
+secret batches before enabling resizing. `UnpreparedCapacity` means the maximum
+exceeds the prepared slots. Blip is limited to the immutable `spec.blipCapacity`
+on `azurecontrolplane/default`. Keep at least three active hosts for striped
+storage, or at least one for deployments with fewer than three enrolled slots.
+
+Inspect `status.autoscaling.observation` for coverage, utilization and forecast,
+`recommendation` for the next count, reason and stabilization progress, and
+`lastDecision` for the last committed resize. To start resizing, or to return
+to manual control at the current desired count:
+
+```sh
+kubectl patch azurevmpool blip --type=merge -p '{"spec":{"autoscaling":{"observeOnly":false}}}'
+# Later, to resume manual control:
+kubectl patch azurevmpool blip --type=merge -p '{"spec":{"autoscaling":null}}'
+```
+
+### How Mortise resizes a pool
+
+The [capacity controller](controllers/capacity.lua) samples every 15 seconds.
+It smooths demand, projects positive growth over the p90 time to ready of the
+last 20 successful expansions (initially five minutes), and applies a bounded
+correction for sustained pressure. Windows require fresh, complete observations.
+
+| Pool | Demand | Sustained growth / maximum step | Sustained spare capacity |
+| --- | --- | --- | --- |
+| Tenon | Shared API admission, active reads/writes and storage above the disk reserve | 2 min / 3 VMs | 30 min |
+| Mortise | Running and runnable work across busy shards, including seed workers | 1 min / 2 VMs | 15 min |
+| Blip | Guests waiting for capacity, claimed slots, CPU, memory and disk across the fleet | 30 sec / 2 VMs | 15 min |
+
+The [rollout controller](controllers/rollout.lua) changes one pool at a time
+between operations, preferring growth. It waits for recovery before scaling
+again. `spec.paused` on the control plane suspends new decisions; previously
+committed operations still recover. Contraction removes one trailing slot at a
+time. Tenon checks room in the retiring zone. Mortise defers on backpressure.
+Blip checks the exact host and surviving capacity before withdrawal. A racing
+claim or a stalled drain can cause a `Declined` result and restoration of the
+desired count while the original DiskPool is still intact.
+
+The `default/azure-capacity` TenonStream retains pool samples, decisions and
+outcomes for up to seven days or 128 MiB, expiring the oldest records first.
+A history gap restarts the scale-in window; fresh live reports can still drive
+scale-out. [Prometheus and Grafana](../../observability/README.md) expose these
+measurements and decisions when installed. Autoscaling also works with metrics
+listeners disabled.
+
+Run `bash deploy/azure/tests/capacity-smoke.sh` from the repository root with
+`jq` and the build prerequisites to exercise both controllers against local
+Tenon and three Mortise processes. It supplies simulated VM inventory and
+scheduler pressure and checks the first Blip enrollment request.
 
 ## Roll out a release
 
