@@ -33,6 +33,23 @@ Check `up` and inventory freshness before interpreting gaps.
 | `blip_interfaces*`, `blip_network_`, `blip_nvme_` | Local readiness counts, installed routes, network apply cost and errors, transport connection attempts, fallbacks and failures. `node_network_*` measures physical interface bytes and drops. |
 | `blip_azure_` ([executor](../deploy/azure/azurevm/metrics.py)) | Operation attempts by `operation` and `result`, elapsed time per attempt and last executor heartbeat. Each executor caches the same pool counts, pending operations, rollout readiness, certificate expiry, machine mapping and expected targets. Deduplicate snapshots by `pool` or `slot,service`; sum local attempt rates. |
 
+## Azure pool autoscaling
+
+The executor exports `blip_azure_pool_` gauges from the pool spec and status.
+Use `max by (pool)` across executors, retaining `reason` for `recommendation_info`.
+`autoscaling_enabled` is zero for observation-only and absent for manual pools.
+Subtract `observation_timestamp_seconds` and `last_decision_timestamp_seconds`
+from `time()` for age. `coverage` is the fraction of fresh sources;
+`history_continuous` indicates whether recent stream samples were recovered.
+`utilization` and `target_utilization` are ratios, `demand` and `forecast` are
+full-VM equivalents including the three seed workers for Mortise. Missing
+measurements do not count as idle. `capacity_exhaustion_seconds` appears only
+for rising demand. `provisioning_p90_seconds` is the bounded horizon used in
+the forecast. `recommended_replicas` is step-limited; `recommendation_ready`
+signals completion of stabilization, before rollout admission. `min_replicas`
+and `max_replicas` use the same units as `desired_replicas` (extra workers
+only for Mortise). No Prometheus query participates in a scaling decision.
+
 ## Startup and coverage
 
 The live scheduler starts a monotonic clock on a newly observed pending

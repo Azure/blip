@@ -7,6 +7,7 @@ TITLES = {
     'compute': 'Blip Compute', 'storage': 'Blip Storage', 'network': 'Blip Networking',
     'mortise': 'Mortise Controllers', 'api': 'Tenon API', 'replication': 'Tenon Storage & Replication',
     'fleet': 'Azure Fleet & Rollouts', 'infrastructure': 'Azure Infrastructure', 'monitoring': 'Monitoring Health',
+    'autoscaling': 'Azure Pool Autoscaling',
 }
 START = 'blip_sandbox_startup_duration_seconds'
 BUDGETS = {'allocation': 0.05, 'userspace': 0.5, 'acp': 1}
@@ -37,7 +38,8 @@ def make(key, config):
     prom = dict(type='prometheus', uid=config['prom_uid'])
     azure = dict(type='grafana-azure-monitor-datasource', uid=config.get('azure_uid', ''))
     panels, variables = [], []
-    host = key not in ('overview', 'fleet', 'sandboxes', 'scheduling')
+    fleet = key in ('fleet', 'autoscaling')
+    host = not fleet and key not in ('overview', 'sandboxes', 'scheduling')
     cell = key in ('api', 'replication', 'sandboxes')
 
     def variable(name, query, single=False):
@@ -70,7 +72,7 @@ def make(key, config):
         variable('instance', f'label_values(up{{{DEPLOY},role=~"$role",zone=~"$zone"}},instance)')
     if cell:
         variable('cell', f'label_values(tenon_cell_ready{{{DEPLOY}}},cell)')
-    if key == 'fleet':
+    if fleet:
         variable('pool', f'label_values(blip_azure_pool_desired_replicas{{{DEPLOY}}},pool)')
 
     def select(match):
@@ -79,7 +81,7 @@ def make(key, config):
         if cell and name.startswith(('tenon_cell_', 'tenon_replication_', 'tenon_api_watch',
                                      'tenon_coordinator_', 'blip_sandbox_phase_')):
             filters += ',cell=~"$cell"'
-        if key == 'fleet' and name.startswith('blip_azure_pool_'):
+        if fleet and name.startswith('blip_azure_pool_'):
             filters += ',pool=~"$pool"'
         return name + '{' + filters + (',' + labels[1:-1] if labels else '') + '}'
 
@@ -268,6 +270,26 @@ def make(key, config):
         panel('Executor heartbeat age', 'time() - blip_azure_executor_heartbeat_timestamp_seconds', 's', '{{instance}}', limit=45)
         panel('Certificate lifetime remaining', 'min by (slot) (blip_azure_certificate_expiry_timestamp_seconds) - time()', 's', '{{slot}}')
         panel('Updated / desired', 'max by (pool) (blip_azure_pool_updated_replicas) / max by (pool) (blip_azure_pool_desired_replicas)', 'percentunit', '{{pool}}')
+    elif key == 'autoscaling':
+        def pool(field):
+            return f'max by (pool) (blip_azure_pool_{field})'
+
+        def series(*fields):
+            return [('{{pool}} · ' + name.replace('_', ' '), pool(name)) for name in fields]
+
+        panel('Recommended, desired and ready VMs', series('recommended_replicas', 'desired_replicas', 'ready_replicas'),
+              dest='fleet', note='Mortise counts additional VMs only. Desired and ready include manually sized pools.')
+        panel('Scaling bounds', series('min_replicas', 'max_replicas'))
+        panel('Utilization vs target', series('utilization', 'target_utilization'), 'percentunit')
+        panel('Demand vs forecast · VM equivalents', series('demand', 'forecast'))
+        panel('Provisioning horizon and capacity runway', series('provisioning_p90_seconds', 'capacity_exhaustion_seconds'), 's',
+              note='Runway is only defined for rising demand. The initial horizon is five minutes.')
+        panel('Recommendation reason', 'max by (pool,reason) (blip_azure_pool_recommendation_info)', legend='{{pool}} · {{reason}}')
+        panel('Automatic changes enabled vs stabilized', series('autoscaling_enabled', 'recommendation_ready'),
+              note='Observation-only pools have enabled = 0. A stabilized recommendation still requires an idle rollout.')
+        panel('Time since last resize request', 'time() - ' + pool('last_decision_timestamp_seconds'), 's', '{{pool}}')
+        panel('Measurement coverage and history', series('coverage', 'history_continuous'), 'percentunit')
+        panel('Observation age', 'time() - ' + pool('observation_timestamp_seconds'), 's', '{{pool}}', limit=45)
     elif key == 'infrastructure':
         panel('CPU busy', '1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[$__rate_interval]))', 'percentunit', '{{instance}}')
         panel('Memory in use', '1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes', 'percentunit', '{{instance}}')

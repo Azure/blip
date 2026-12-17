@@ -1,10 +1,15 @@
 # Blip operator dashboards
 
 Start at **Blip / 01 · Platform Overview**. Follow a panel link to inspect
-the same time window in one of the eleven detail dashboards. **12 · Monitoring
+the same time window in one of the twelve detail dashboards. **12 · Monitoring
 Health** compares the expected services from Tenon with the latest successful
 scrapes. Check inventory age first: if the executors stop publishing, an empty
 missing-targets panel is inconclusive.
+
+**13 · Azure Pool Autoscaling** shows the [Mortise controller's estimates](../deploy/azure/README.md#autoscaling),
+including observation-only pools. Start with coverage and observation age, then
+compare demand, forecast and recommendation to the requested and ready VM counts.
+Only the desired and ready counts are present for manually sized pools.
 
 See [metric definitions and aggregation](metrics.md) for timing boundaries,
 replica deduplication and the meaning of missing series.

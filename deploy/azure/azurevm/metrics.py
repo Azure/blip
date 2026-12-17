@@ -2,6 +2,7 @@
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import logging
+import math
 import os
 import re
 from threading import Lock, Thread
@@ -32,6 +33,38 @@ def record(op, ok, duration):
                 bins[op][i] += 1
 
 
+def capacity(role, policy, state):
+    """Export Mortise's committed measurements, including observation-only pools."""
+    def gauge(name, value, labels=''):
+        return f'blip_azure_pool_{name}{{pool="{role}"{labels}}} {value}'
+
+    yield gauge('autoscaling_enabled', int(not policy.get('observeOnly')))
+    obs = state.get('observation') or {}
+    rec = state.get('recommendation') or {}
+    decision = state.get('lastDecision') or {}
+    fields = {
+        'min_replicas': policy['minReplicas'], 'max_replicas': policy['maxReplicas'],
+        'recommended_replicas': rec.get('replicas'), 'target_utilization': obs.get('target'),
+        'observation_timestamp_seconds': obs.get('at'), 'coverage': obs.get('coverage'),
+        'provisioning_p90_seconds': obs.get('provisioningP90Seconds'),
+        'last_decision_timestamp_seconds': decision.get('started'),
+    }
+    if obs.get('coverage') == 1 and rec.get('reason') not in ('Stale', 'Incomplete'):
+        fields.update(utilization=obs.get('utilization'), demand=obs.get('demand'), forecast=obs.get('forecast'))
+        if obs.get('runway') != -1:
+            fields['capacity_exhaustion_seconds'] = obs.get('runway')
+    for name, value in fields.items():
+        if type(value) in (int, float) and math.isfinite(value):
+            yield gauge(name, value)
+    if rec:
+        yield gauge('recommendation_ready', int(bool(rec.get('ready'))))
+        reason = rec.get('reason')
+        if isinstance(reason, str) and re.fullmatch('[A-Za-z]{1,40}', reason):
+            yield gauge('recommendation_info', 1, f',reason="{reason}"')
+    if 'history' in state:
+        yield gauge('history_continuous', int(bool(state['history'].get('continuous'))))
+
+
 def inventory(items):
     lines = []
     for pool in items(API + 'azurevmpools'):
@@ -40,6 +73,8 @@ def inventory(items):
         for name, value in [('desired', spec['replicas']), ('ready', status.get('readyReplicas', 0)),
                             ('updated', status.get('updatedReplicas', 0))]:
             lines.append(f'blip_azure_pool_{name}_replicas{{pool="{role}"}} {int(value)}')
+        if spec.get('autoscaling'):
+            lines.extend(capacity(role, spec['autoscaling'], status.get('autoscaling') or {}))
     for vm in items(API + 'azurevms'):
         slot = vm['metadata']['name']
         if not slot.partition('-')[2].isdigit() or slot.partition('-')[0] not in ('tenon', 'mortise', 'blip'):

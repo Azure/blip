@@ -78,7 +78,8 @@ def run(tmp, stack):
         job['static_configs'][0]['targets'] = [address]
     (tmp / 'agent.yml').write_text(json.dumps(agent))
     inventory = dict(azurevms=[dict(metadata=dict(name=name)) for name in (slot, 'blip-0')],
-                     azurevmpools=[dict(spec=dict(role='tenon', replicas=4), status=dict(readyReplicas=3))],
+                     azurevmpools=[dict(spec=dict(role='tenon', replicas=4, autoscaling=dict(minReplicas=3, maxReplicas=8)),
+                                        status=dict(readyReplicas=3, autoscaling=dict(recommendation=dict(replicas=5))))],
                      azureoperations=[], azurecontrolplanes=[dict(status=dict(phase='Ready'))])
     os.environ['BLIP_METRICS_PORT'] = addresses['azurevm'].split(':')[1]
     metrics.serve(lambda path: inventory[path.rsplit('/', 1)[1]])
@@ -126,6 +127,7 @@ def run(tmp, stack):
         target.update(expr=expr, instant=True, range=False)
         return list(grafana.query(config, target, end - 120000, end))
     assert samples('fleet', 'Ready replicas') == [({'pool': 'tenon'}, [3])]
+    assert samples('autoscaling', 'Recommended, desired') == [({'pool': 'tenon'}, [5])]
     rates = {labels['stage']: data[-1] for labels, data in samples('sandboxes', 'Observed milestones') if data}
     assert rates['allocation'] == 2 * rates['userspace'] == 2 * rates['acp'] > 0, rates
     missing = {(labels['slot'], labels['service']) for labels, data in samples('monitoring', 'Missing or down') if data}

@@ -48,6 +48,24 @@ class MonitoringTest(unittest.TestCase):
                         self.assertIn('BLIP_METRICS_PORT=' + target['targets'][0].split(':')[1], script)
                 self.assertEqual(agent['remote_write'][0]['azuread']['managed_identity']['client_id'], self.monitor['client_id'])
 
+    def test_capacity_exports_mortise_estimates_and_omits_missing_demand(self):
+        policy = dict(minReplicas=3, maxReplicas=8, observeOnly=True)
+        obs = dict(coverage=1, utilization=.81, forecast=5.5, at=1000, runway=-1)
+        rec = dict(replicas=7, ready=True, reason='Forecast')
+        state = dict(observation=obs, recommendation=rec)
+        pool = dict(spec=dict(role='tenon', replicas=6, autoscaling=policy), status=dict(autoscaling=state))
+        def render():
+            return metrics.inventory(lambda path: [pool] if path.endswith('/azurevmpools') else [])
+        snapshot = render()
+        self.assertIn('blip_azure_pool_autoscaling_enabled{pool="tenon"} 0', snapshot)
+        self.assertIn('blip_azure_pool_forecast{pool="tenon"} 5.5', snapshot)
+        self.assertIn('blip_azure_pool_recommendation_info{pool="tenon",reason="Forecast"} 1', snapshot)
+        self.assertNotIn('capacity_exhaustion', snapshot)
+        obs['coverage'] = .5
+        self.assertNotIn('blip_azure_pool_forecast', render())
+        del pool['spec']['autoscaling']
+        self.assertNotIn('blip_azure_pool_recommended', render())
+
     def test_ephemeral_vm_has_no_managed_attachments(self):
         for slot, size in [('tenon-1', 'Standard_D4ds_v6'), ('mortise-3', 'Standard_D4ds_v6'), ('blip-0', 'Standard_D8ds_v6')]:
             config = dict(self.config, osDisk=node.LOCAL)
