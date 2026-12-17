@@ -1,4 +1,4 @@
-.PHONY: help build check test venv guest-assets status deploy
+.PHONY: help build check test venv guest-assets status deploy release
 .DEFAULT_GOAL := help
 controller_deploy := manifests
 include ../../controllers.mk
@@ -6,7 +6,8 @@ include ../../controllers.mk
 help:
 	@echo '  deploy  Bootstrap or verify the repo-root .deploy.env target (WAIT defaults to 30m)'
 	@echo '  status  Show the control plane, pools and operations (set KUBECONFIG)'
-	@echo '  venv    Prepare .local/venv for the CLI and tests (uv, Python 3.11+)'
+	@echo '  release Build, publish and roll out compatible binaries (WAIT defaults to 45m)'
+	@echo '  venv    Prepare .local/venv for the CLI and tests (uv or venv + pip, Python 3.11+)'
 	@echo '  guest-assets  Build Ubuntu 24.04 guest assets in .local (Docker, Rust, cpio, zstd)'
 	@echo '  build   Build the Linux amd64 release binaries for tenon-azure up --skip-build'
 	@echo '  check   Check that the CLI loads and show its usage'
@@ -18,9 +19,19 @@ deploy: venv
 	@kube=$$(.local/venv/bin/python3 -B tenon-azure deploy) && \
 		$(MAKE_COMMAND) status KUBECONFIG="$$kube" WAIT="$(WAIT)"
 
+release: WAIT = 45m
+release: venv
+	.local/venv/bin/python3 -B tenon-azure release --timeout "$(WAIT)" $(if $(DRY_RUN),--dry-run)
+
+dependencies := asn1crypto==1.5.1 cryptography==46.0.5 PyYAML==6.0.3
 venv:
+ifneq ($(shell command -v uv),)
 	uv venv --allow-existing --python python3 .local/venv
-	uv pip install --python .local/venv/bin/python asn1crypto==1.5.1 cryptography==46.0.5 PyYAML==6.0.3
+	uv pip install --python .local/venv/bin/python $(dependencies)
+else
+	python3 -m venv .local/venv
+	.local/venv/bin/python3 -m pip install $(dependencies)
+endif
 
 # Ubuntu 24.04 amd64 virtual kernel. Cache both packages for offline retries.
 kernel := 6.8.0-155-generic

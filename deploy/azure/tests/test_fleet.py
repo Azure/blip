@@ -26,6 +26,73 @@ loader.exec_module(cli)
 
 
 class FleetTest(unittest.TestCase):
+    def test_release_waits_for_exact_version_and_reuses_immutable_release(self):
+        args = Mock(vault='demo-kv', dry_run=False, timeout=60)
+        live = {'metadata': {'uid': 'plane', 'resourceVersion': '1'}, 'spec': {'release': 'bootstrap'},
+                'status': {'currentRelease': 'bootstrap', 'currentUID': 'old', 'phase': 'Ready'}}
+        releases = {'bootstrap': {'metadata': {'uid': 'old'}, 'spec': {}}}
+        patches = []
+
+        def kubectl(k, verb, kind=None, name=None, *flags, objects=None):
+            if verb == 'get':
+                if kind == 'azurecontrolplane':
+                    return json.dumps(live)
+                return json.dumps(releases.get(name))
+            if verb == 'create':
+                item, = objects
+                self.assertEqual(item['spec']['from'], 'bootstrap')
+                ref = item['metadata']['name']
+                self.assertNotIn(ref, releases)
+                item['metadata']['uid'] = 'new'
+                releases[ref] = item
+                # A status write during publication must not invalidate a fresh precondition.
+                live['metadata']['resourceVersion'] = '2'
+            else:
+                self.assertEqual(verb, 'patch')
+                change = json.loads(flags[flags.index('-p') + 1])
+                self.assertEqual(change['metadata']['resourceVersion'], '2')
+                patches.append(change)
+                live['spec'].update(change['spec'])
+
+        def complete(_):
+            # Old phase still says Ready immediately after patching the desired release.
+            self.assertIn(live['spec']['release'], releases)
+            live['status'].update(currentRelease=live['spec']['release'], currentUID='new')
+
+        def upload(config, skip, assets, env, *flags, dry_run):
+            self.assertEqual(flags, ('--auth-mode', 'login', '--account-name', 'demokv'))
+            self.assertNotIn('AZURE_STORAGE_KEY', env)
+            config.update({k + '_sha': 'a' * 64 for k in ('tenon', 'mortise', 'blip', 'azurevm')})
+
+        with patch.dict(cli.os.environ, AZURE_STORAGE_KEY='unused'), patch.object(cli.fabric, 'kubectl', kubectl), \
+                patch.object(cli, 'upload_artifacts', upload), patch.object(cli.time, 'sleep', side_effect=complete) as sleep:
+            cli.rollout([], args)
+            cli.rollout([], args)
+            sleep.assert_called_once()
+            self.assertEqual(len(patches), 1)
+            self.assertEqual(len(releases), 2)
+
+    def test_rollout_does_not_override_a_concurrent_selection(self):
+        current = {'metadata': {'uid': 'plane'}, 'spec': {'release': 'bootstrap'},
+                   'status': {'currentRelease': 'bootstrap', 'currentUID': 'old', 'phase': 'Ready'}}
+        old = {'metadata': {'uid': 'old'}, 'spec': {}}
+        other = dict(current, spec={'release': 'other'})
+        def upload(config, *args, **kwargs):
+            config.update({k + '_sha': 'a' * 64 for k in ('tenon', 'mortise', 'blip', 'azurevm')})
+        answers = [json.dumps(current), json.dumps(old), '', 'created', json.dumps(other)]
+        with patch.object(cli.fabric, 'kubectl', side_effect=answers) as run, patch.object(cli, 'upload_artifacts', upload):
+            with self.assertRaisesRegex(RuntimeError, 'control plane changed'):
+                cli.rollout([], Mock(vault='demo', dry_run=False))
+            self.assertNotIn('patch', [c.args[1] for c in run.call_args_list])
+
+    def test_release_rejects_wider_custom_role(self):
+        group = '/subscriptions/sub/resourceGroups/rg'
+        existing = dict(roleType='CustomRole', roleName='writer', assignableScopes=[group],
+                        permissions=[dict(actions=[], dataActions=['write', 'delete'])])
+        with patch.object(cli, 'az', return_value=[existing]):
+            with self.assertRaisesRegex(ValueError, 'unexpected permissions'):
+                cli.release_role('writer', group, ['write'])
+
     def test_deploy_uses_config_and_reconnects_without_building_or_writing(self):
         temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         tenant = 'fbfacfea-8ea1-466d-b438-0a8bc30fdac4'

@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 import admin
 import fleet
 from azurevm import certs, cloud, node
+from blip.deploy import fabric
 
 
 HERE = Path(__file__).resolve().parent
@@ -112,12 +113,19 @@ def artifacts(config, skip_build, assets=None):
         env.pop(key, None)
     az('storage', 'container', 'create', '-n', 'binaries', env=env)
 
+    return upload_artifacts(config, skip_build, assets, env)
+
+
+def upload_artifacts(config, skip_build, assets, env, *options, dry_run=False):
     def upload(name, binary):
         with binary.open('rb') as f:
             digest = hashlib.file_digest(f, 'sha256').hexdigest()
+        if dry_run:
+            log(f'Would upload {name} ({digest[:12]})')
+            return digest
         log(f'Uploading {name} ({digest[:12]})')
         az('storage', 'blob', 'upload', '-c', 'binaries', '-n', name + '-' + digest, '--file', str(binary),
-           '--overwrite', 'true', '--no-progress', env=env)
+           '--overwrite', 'true', '--no-progress', *options, env=env)
         return digest
 
     for name in ('tenon', 'mortise', 'blip'):
@@ -417,6 +425,146 @@ def publish(args):
                          stdin=release(config, args.release, **{'from': args.compatible_from})))
 
 
+def release_role(name, group, actions):
+    # Define at the deployment group; assignments below are per object. Never
+    # reuse an unrelated or expanded custom role just because the name matches.
+    roles = [r for r in az('role', 'definition', 'list', '--scope', group, '--custom-role-only')
+             if r['roleName'] == name]
+    if not roles:
+        definition = dict(Name=name, Description='Tenon release publisher: ' + name, IsCustom=True,
+                          Actions=[], NotActions=[], DataActions=actions, NotDataActions=[], AssignableScopes=[group])
+        log('Creating role ' + name)
+        roles = [az('role', 'definition', 'create', '--role-definition', json.dumps(definition))]
+    role, = roles
+    permissions, = role['permissions']
+    if (role['roleType'] != 'CustomRole' or role['roleName'] != name or permissions.get('actions')
+            or set(permissions['dataActions']) != set(actions) or permissions.get('notDataActions')
+            or [s.lower() for s in role['assignableScopes']] != [group.lower()]):
+        raise ValueError(f'unexpected permissions or scope for {name}')
+    return role['name']
+
+
+def grant_release(args):
+    principal = str(args.principal)
+    group = args.rg_id
+    vault = group + '/providers/Microsoft.KeyVault/vaults/' + args.vault
+    storage = group + '/providers/Microsoft.Storage/storageAccounts/' + args.vault.replace('-', '')
+    tags = {'tenon-deploy': args.vault}
+    cloud.get_resource(vault, KEYVAULT, tags)
+    cloud.get_resource(storage, cloud.STORAGE, tags)
+    with admin._operator(args.vault) as (k, _):
+        role = 'azure-release-publisher'
+        rules = [dict(apiGroups=['azure.tenon.io'], resources=['azurereleases'], verbs=['get', 'create']),
+                 dict(apiGroups=['azure.tenon.io'], resources=['azurecontrolplanes'], resourceNames=['default'],
+                      verbs=['get', 'patch'])]
+        fabric.ensure(k, [fabric.resource('TenonRole', role, rules=rules)])
+        fabric.ensure(k, [fabric.resource('TenonRoleBinding', role + '-' + principal,
+                                          roleRef={'name': role}, subjects=[{'kind': 'User', 'name': 'entra:' + principal}])])
+    log('Configured Tenon release access for ' + principal)
+    for suffix, scope, actions in [
+        ('blob writer', storage + '/blobServices/default/containers/binaries',
+         ['Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write']),
+        ('cluster reader', vault + '/secrets/tenon-cluster', ['Microsoft.KeyVault/vaults/secrets/getSecret/action']),
+        ('client signer', vault + '/keys/tenon-client',
+         ['Microsoft.KeyVault/vaults/keys/read', 'Microsoft.KeyVault/vaults/keys/sign/action']),
+    ]:
+        role_id = release_role(f'Tenon {args.vault} {suffix}', group, actions)
+        log(f'Granting {suffix} to {principal} on {scope}')
+        cloud.grant({'rg_id': group}, scope, principal, role_id)
+
+
+def timeout_seconds(value):
+    match = re.fullmatch(r'([1-9][0-9]*)([smh]?)', value)
+    if not match:
+        raise argparse.ArgumentTypeError('expected a timeout such as 45m')
+    return int(match[1]) * {'': 1, 's': 1, 'm': 60, 'h': 3600}[match[2]]
+
+
+def rollout(k, args):
+    # Point reads only: the release role doesn't need list/watch on platform resources.
+    def get(kind, name):
+        raw = fabric.kubectl(k, 'get', kind, name, '--ignore-not-found', '-o', 'json')
+        return json.loads(raw) if raw else None
+
+    def plane():
+        obj = get('azurecontrolplane', 'default')
+        if not obj or not obj.get('status', {}).get('currentRelease'):
+            raise RuntimeError('missing or uninitialized AzureControlPlane/default')
+        if obj['metadata'].get('deletionTimestamp') or obj['spec'].get('paused'):
+            raise RuntimeError('control plane is deleting or paused')
+        return obj
+
+    start = plane()
+    current = start['status']['currentRelease']
+    old = get('azurerelease', current)
+    if (not old or old['metadata'].get('deletionTimestamp')
+            or old['metadata']['uid'] != start['status']['currentUID']):
+        raise RuntimeError('missing or replaced current release')
+    log(f"{args.vault}: current release {current}")
+    config = {}
+    env = {key: value for key, value in os.environ.items() if not key.startswith('AZURE_STORAGE_')}
+    upload_artifacts(config, True, None, env, '--auth-mode', 'login', '--account-name',
+                     args.vault.replace('-', ''), dry_run=args.dry_run)
+    candidate = json.loads(release(config, '', **{'from': current}))
+    spec = candidate['spec']
+    # Include the compatibility edge: the same bits may be rolled back to from a different source.
+    name = 'r-' + hashlib.sha256(fabric.compact(spec).encode()).hexdigest()[:24]
+    candidate['metadata']['name'] = name
+    active = start['spec']['release']
+    if active != current and active != name:
+        raise RuntimeError(f'another release is already selected: {active}')
+    if start['status'].get('targetRelease') not in (None, name):
+        raise RuntimeError('another release is in progress')
+    dry = ['--dry-run=server'] if args.dry_run else []
+    matches = all(old['spec'].get(key) == spec[key] for key in ('tenon', 'mortise', 'blip', 'azurevm'))
+    if active == current and not args.dry_run and matches:
+        log('Artifact digests already match the current release')
+        name = current
+    else:
+        if active == current and start['status']['phase'] != 'Ready':
+            raise RuntimeError('control plane is not Ready; check its status before releasing')
+        existing_release = get('azurerelease', name)
+        if existing_release:
+            if existing_release['spec'] != spec or existing_release['metadata'].get('deletionTimestamp'):
+                raise RuntimeError(f'conflicting immutable release {name}')
+        elif active != current:
+            raise RuntimeError(f'missing selected release {name}')
+        else:
+            log(f'Publishing {name} compatible from {current}')
+            fabric.kubectl(k, 'create', *dry, objects=[candidate])
+    if active == current and name != current:
+        # Re-read after uploads, then fence the patch against a concurrent rollout or pause.
+        latest = plane()
+        if (latest['metadata']['uid'] != start['metadata']['uid'] or latest['spec']['release'] != current
+                or latest['status']['currentUID'] != start['status']['currentUID']
+                or latest['status'].get('targetRelease') or latest['status']['phase'] != 'Ready'):
+            raise RuntimeError('control plane changed during publication; release not selected')
+        patch = {'metadata': {'resourceVersion': latest['metadata']['resourceVersion']}, 'spec': {'release': name}}
+        log(f'Selecting {name}')
+        fabric.kubectl(k, 'patch', 'azurecontrolplane', 'default', '--type=merge', '-p', fabric.compact(patch), *dry)
+    if args.dry_run:
+        log('Dry run complete; no blobs uploaded or release activated')
+        return
+
+    deadline = time.monotonic() + args.timeout
+    previous = None
+    while True:
+        obj = plane()
+        if obj['metadata']['uid'] != start['metadata']['uid'] or obj['spec']['release'] != name:
+            raise RuntimeError(f'control plane replaced or {name} superseded')
+        status = obj['status']
+        progress = ' '.join(str(status.get(key) or '') for key in ('phase', 'node', 'component', 'message')).strip()
+        if progress != previous:
+            log(progress)
+            previous = progress
+        if status['currentRelease'] == name and status['phase'] == 'Ready' and not status.get('targetRelease'):
+            log(f'{name} is current and Ready')
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f'timed out waiting for {name}: {progress}; rollout continues on the platform')
+        time.sleep(5)
+
+
 def refresh(args):
     config, kube = existing(args)
     # Stage the next leaves before rollout's 30-day renewal window. Also
@@ -475,7 +623,7 @@ def down(args):
         args.pending.unlink()
 
 
-def deployment_args(path):
+def deployment_settings(path):
     # Read literal settings, never source the file as shell or Make code.
     if not path.is_file():
         raise ValueError(f'missing {path}; copy .deploy.env.example to .deploy.env and set the target')
@@ -491,6 +639,11 @@ def deployment_args(path):
         if not settings.get(key):
             raise ValueError(f'{path}: {key} is required')
         settings[key] = str(uuid.UUID(settings[key]))
+    return settings
+
+
+def deployment_args(path):
+    settings = deployment_settings(path)
     flags = []
     for key, value in settings.items():
         option = '--' + key.lower().replace('_', '-')
@@ -535,6 +688,13 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     automatic = commands.add_parser('deploy', help='prepare and bootstrap or reconnect using the repo-root .deploy.env')
     automatic.add_argument('--config', type=Path, default=REPO / '.deploy.env')
+    ship = commands.add_parser('release', help='build, publish and roll out a compatible release')
+    ship.add_argument('--timeout', type=timeout_seconds, default='45m')
+    ship.add_argument('--dry-run', action='store_true', help='build and validate Tenon writes without uploading or activating')
+    grant_release_cmd = commands.add_parser('grant-release', help='grant a trusted managed identity release and client CA signing access')
+    grant_release_cmd.add_argument('--principal', type=uuid.UUID, required=True, help='managed identity principal object ID')
+    for command in (ship, grant_release_cmd):
+        command.add_argument('--config', type=Path, default=REPO / '.deploy.env')
     create = commands.add_parser('up', fromfile_prefix_chars='@', allow_abbrev=False, help='bootstrap a new control plane',
                                  description='Read additional arguments from @FILE, one argument per line.')
     create.add_argument('--expected-tenant', type=uuid.UUID, help='require this Azure tenant ID before bootstrap')
@@ -582,6 +742,14 @@ def main():
     configured = args.command == 'deploy'
     if configured:
         args = parser.parse_args(['up', '--skip-build', *deployment_args(args.config)])
+    if args.command in ('release', 'grant-release'):
+        settings = deployment_settings(args.config)
+        args.expected_tenant = settings['EXPECTED_TENANT']
+        args.subscription = settings['SUBSCRIPTION']
+        args.resource_group = settings.get('RESOURCE_GROUP', '')
+        args.vault = settings.get('VAULT', '')
+        if not re.fullmatch(r'[\w.()-]{1,90}', args.resource_group):
+            parser.error('expected RESOURCE_GROUP in the deployment config')
     if args.command == 'down' and args.delete_empty_group and not args.subscription:
         parser.error('--delete-empty-group requires --subscription')
     if not re.fullmatch(r'[a-z][a-z0-9-]{1,22}[a-z0-9]', args.vault) or '--' in args.vault:
@@ -600,9 +768,18 @@ def main():
     if args.subscription:
         account += ['--subscription', args.subscription]
     account = json.loads(subprocess.check_output(account))
-    if args.command == 'up' and args.expected_tenant and account.get('tenantId', '').lower() != str(args.expected_tenant):
+    if getattr(args, 'expected_tenant', None) and account.get('tenantId', '').lower() != str(args.expected_tenant):
         raise ValueError('subscription is not in the expected Azure tenant')
     cloud.CLI = account['id']
+    if args.command in ('release', 'grant-release'):
+        if cloud.CLI.lower() != args.subscription:
+            raise ValueError('unexpected Azure subscription')
+        args.rg_id = f'/subscriptions/{cloud.CLI}/resourceGroups/{args.resource_group}'
+        if args.command == 'grant-release':
+            return grant_release(args)
+        subprocess.run(['make', '-C', HERE, 'build'], check=True)
+        with admin._operator(args.vault) as (k, _):
+            return rollout([*k, '--request-timeout=30s'], args)
     if args.command in ('up', 'down', 'publish', 'refresh'):
         os.umask(0o077)
         args.rg_id = f'/subscriptions/{cloud.CLI}/resourceGroups/{args.resource_group}'

@@ -188,11 +188,36 @@ kubectl get azureoperations -o yaml
 
 ## Roll out a release
 
+Run `make release` at the repo root on a Linux amd64 machine with Rust, a C
+toolchain, kubectl, Azure CLI, and Python 3.11+ with either `uv` or `venv` and
+pip. Use the same ignored `.deploy.env` as `make deploy`. A release-only host
+needs just `EXPECTED_TENANT`, `SUBSCRIPTION`, `RESOURCE_GROUP`, and `VAULT`.
+The CLI must be signed in to that subscription (for a VM's system-assigned
+identity, `az login --identity`). The existing vault and storage account are
+selected by vault name; the storage account name drops the hyphens.
+
+```sh
+make release DRY_RUN=1  # build and server-dry-run Tenon writes; skip Blob uploads
+make release            # publish and activate; WAIT=45m by default
+```
+
+Running the live command certifies that the working tree, including uncommitted
+changes, is compatible with the currently running release. It builds Tenon,
+Mortise and Blip with locked dependencies, packages the AzureVM executor,
+uploads the four artifacts with Azure CLI `--auth-mode login` to the existing
+`binaries` container and selects an immutable release named from the digests
+and source release. It does not apply controller YAML or update guest images.
+An identical current build needs no activation. A retry can reuse the exact
+published release or follow its in-progress rollout. The command checks for
+conflicting rollouts and waits until the requested release is both current
+and `Ready`. Timing out stops the local wait, not the rollout.
+
 Check that old and new versions can run together. Once Tenon writes a
 [compressed WAL entry](../../tenon/README.md#replica-placement), older binaries without LZ4
 WAL support can't reopen that disk. Use a recovery build that can read it.
 
-Publish the artifacts, then select the release:
+For separate manual steps, the original `publish` command uses storage account
+keys and requires additional ARM permissions. Publish, then select the release:
 
 ```sh
 current=$(kubectl get azurecontrolplane default -o jsonpath='{.status.currentRelease}')
@@ -209,6 +234,39 @@ on the operation holder. Set `spec.paused` to pause between operations.
 After fixing a blocked activation, change `spec.retry` to a new string.
 
 ## Grants
+
+### Release publisher
+
+On a trusted admin workstation, with the target `.deploy.env`, provision a
+managed identity by its **principal object ID** (not its application ID):
+
+```sh
+make -C deploy/azure venv
+deploy/azure/.local/venv/bin/python3 -B deploy/azure/tenon-azure grant-release --principal "$PRINCIPAL_ID"
+```
+
+This one-time operation needs platform administration, access to the tagged
+resources, and permission to define and assign Azure roles. The three custom
+roles are assignable within the deployment group and assigned separately:
+
+| Scope | Granted access |
+| --- | --- |
+| Storage container `binaries` | Write blobs (including overwrite), no list, read, delete or account keys |
+| Vault secret `tenon-cluster` | Get secret value |
+| Vault key `tenon-client` | Read public key and sign |
+| Platform `azurereleases` | Get by name and create |
+| Platform `azurecontrolplanes/default` | Get and patch the object, not just its release field |
+
+Tenon accepts Entra OIDC for tenant URLs, not these platform resources. The
+publisher uses the signed-in Azure identity to obtain a one-hour mTLS client
+certificate for `entra:<principal-id>` and a temporary kubeconfig removed on
+exit. It does not need a separate stored credential. **Signing with `tenon-client`
+confers full client CA authority**: a signer can issue other identities. The
+`azure-release-publisher` Tenon role limits the normal CLI flow, not the signer.
+Only grant this to machines trusted as platform admins. Removing the binding
+alone does not revoke signing authority; revoke the Azure grants as well.
+
+### Bootstrap and controller
 
 By default `up` creates an RBAC vault, assigns the caller Key Vault
 Administrator and grants the controller identity its roles. For external RBAC:
