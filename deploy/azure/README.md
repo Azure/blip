@@ -141,6 +141,28 @@ disk stays detached until its replacement passes recovery. The controller then
 checks the disk's ownership, attachment state and unique ID before deleting it.
 `make release` alone only updates software.
 
+### Recover a blocked local NVMe attach
+
+If an executor bug prevents an in-flight `Attach` from finishing, a normal
+release cannot pass preflight. As a fleet administrator, first confirm the
+operation is stuck, inspect the actual Azure VM and test the corrected executor.
+Use an otherwise clean checkout with only the intended executor fixes. For a
+local NVMe attach other than `tenon-0`, supply the **current operation UID**
+and the **current release's `spec.azurevm` SHA-256**:
+
+```sh
+deploy/azure/tenon-azure recover-attach --subscription "$SUBSCRIPTION" \
+  -g "$RG" --vault "$VAULT" --operation "$OPERATION_UID" --expected-executor "$OLD_SHA"
+```
+
+This publishes an executor-only release, selects it with a resource version
+precondition, and uses Azure Run Command to stage a temporary worker on `tenon-0`.
+The worker runs as `azurevm`, competes for normal operation leases, and leaves
+health reporting and activation acknowledgements to the installed executors.
+It exits when the release becomes current, is superseded or paused, and is
+limited to 45 minutes. Monitor the original operation and subsequent rollout
+with `make -C deploy/azure status KUBECONFIG="$KUBECONFIG"`.
+
 ## Get a fresh admin kubeconfig
 
 ```sh

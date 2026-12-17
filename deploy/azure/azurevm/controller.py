@@ -248,24 +248,32 @@ def execute(tls, config, op):
     status(tls, path, current(), **fields)
 
 
-def main():
+def main(recovery_release=None):
     with open('/etc/azurevm/config.json') as f:
         config = json.load(f)
     cloud.CLIENT_ID = config['client_id']
     tls = ssl.create_default_context(cafile='/etc/azurevm/ca.crt')
     tls.load_cert_chain('/etc/azurevm/client.crt', '/etc/azurevm/client.key')
-    metrics.serve(partial(items, tls), Path('/etc/blip-metrics/agent.yml').exists)
-    local = f"tenon-{config['ordinal']}"
+    if not recovery_release:
+        metrics.serve(partial(items, tls), Path('/etc/blip-metrics/agent.yml').exists)
+        local = f"tenon-{config['ordinal']}"
+        Thread(target=heartbeat, args=(tls, local, node.bundle()[0], Event()), daemon=True).start()
+        Thread(target=measurements, args=(tls, config['ordinal']), daemon=True).start()
     active = {}
-    Thread(target=heartbeat, args=(tls, local, node.bundle()[0], Event()), daemon=True).start()
-    Thread(target=measurements, args=(tls, config['ordinal']), daemon=True).start()
     with ThreadPoolExecutor(WORKERS) as pool:
         while True:
             try:
+                if recovery_release:
+                    # Compete for normal leases, but never advertise a temporary
+                    # worker as the active binary or acknowledge activation.
+                    plane, = items(tls, metrics.API + 'azurecontrolplanes')
+                    if (plane['spec']['release'] != recovery_release or plane['spec'].get('paused')
+                            or plane['status']['currentRelease'] == recovery_release):
+                        return
                 sync(tls, config, pool, active)
             except Exception:
                 logging.exception('AzureVM sync failed')
-            time.sleep(3)
+            time.sleep(1 if recovery_release else 3)
 
 
 if __name__ == '__main__':

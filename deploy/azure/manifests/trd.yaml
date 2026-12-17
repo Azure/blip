@@ -67,6 +67,7 @@ spec:
                   identityID:
                     type: string
                     description: Resource ID of the dedicated metrics publisher identity.
+                    # Tenon's regex build supports ASCII case folding, not Unicode case folding.
                     pattern: '(?i-u)^/subscriptions/[0-9a-f-]+/resourceGroups/[\w.-]+/providers/Microsoft\.ManagedIdentity/userAssignedIdentities/[\w-]+$'
                   clientID:
                     type: string

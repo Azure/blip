@@ -27,9 +27,11 @@ def connect(config):
     if not config['grafana'].startswith(('http://127.0.0.1:', 'http://localhost:')):
         if not re.fullmatch(r'https://[\w.-]+\.grafana\.azure\.com/?', config['grafana']):
             raise ValueError('Expected an Azure Managed Grafana endpoint')
-        token = subprocess.check_output(['az', 'account', 'get-access-token', '--resource',
-                                         'ce34e7e5-485f-4d76-964f-b3d2b16d1e4f', '--query', 'accessToken', '-o', 'tsv'],
-                                        text=True).strip()
+        command = ['az', 'account', 'get-access-token', '--resource', 'ce34e7e5-485f-4d76-964f-b3d2b16d1e4f',
+                   '--query', 'accessToken', '-o', 'tsv']
+        if config.get('subscription'):
+            command.extend(['--subscription', config['subscription']])
+        token = subprocess.check_output(command, text=True).strip()
         config['headers'] = {'Authorization': 'Bearer ' + token}
     sources = api(config, 'datasources')
     for key, kind in [('prom_uid', 'prometheus'), ('azure_uid', 'grafana-azure-monitor-datasource')]:
