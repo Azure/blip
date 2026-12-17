@@ -8,6 +8,7 @@ local cells, lanes, tickets = {}, {}, {}
 local idle, assigned, turns, inputs = {}, {}, {}, {}
 local active, deferred, sleepers, serial, cell_count = 0, 0, 0, 0, 0
 local dispatching
+local waiting, arrivals, departures = 0, 0, 0
 local save = persist or function() end
 
 local function cell(n)
@@ -274,10 +275,14 @@ function reconcile(k)
     capacity:expire()
     if scheduler_sample then
       local g = {active = active, deferred = deferred, sleepers = sleepers,
-        running = workers - #idle, workers = workers, shards = count}
+        running = workers - #idle, workers = workers, shards = count, waiting = waiting,
+        arrivals = arrivals, departures = departures, synced = cell_count > 0 and 1 or 0}
       if shard == 0 then capacity:inventory(g) end
       local phases = {}
-      for n, c in pairs(cells) do if c.live then phases[n] = c.phases end end
+      for n, c in pairs(cells) do
+        if c.live then phases[n] = c.phases end
+        if not c.live or not c.pool_live then g.synced = 0 end
+      end
       scheduler_sample(g, phases)
     end
     queue(k, 1)
@@ -341,7 +346,11 @@ local function claim_changed(c, dest, obj, deleted)
 end
 
 local known = {Pending=true, Offered=true, Ready=true, Failed=true, Closing=true, Unknown=true}
-local function phase(c, row, next)
+local function phase(c, row, next, blocked)
+  -- Count distinct UIDs, not attempts, watch retries, or requests awaiting a save.
+  if row.waiting then waiting = waiting - 1 end
+  row.waiting = blocked or nil
+  if row.waiting then waiting = waiting + 1 end
   if row.phase == next then return end
   if row.phase then c.phases[row.phase] = c.phases[row.phase] - 1 end
   if next then c.phases[next] = (c.phases[next] or 0) + 1 end
@@ -357,6 +366,7 @@ local function observe(c, row, obj, deleting)
     local at = monotonic()
     if not row.phase and not deleting and p == "Pending" then
       row.start, row.token = at, c.live
+      arrivals = arrivals + 1
       scheduler_event("requested")
     end
     if p == "Failed" and row.phase ~= p then
@@ -380,12 +390,13 @@ local function observe(c, row, obj, deleting)
       row.start, row.closing, row.token = nil, at, c.live
     end
   end
-  phase(c, row, p)
+  phase(c, row, p, not deleting and p == "Pending" and st.reason == "WaitingForCapacity")
 end
 
 local function removed(resource, old)
   if resource == BOX and scheduler_event then
     local c = cell(old.work.cell)
+    if c.live then departures = departures + 1 end
     phase(c, old, nil)
     if c.live and old.token == c.live then
       if old.closing then scheduler_event("shutdown", monotonic() - old.closing) end
@@ -449,10 +460,10 @@ local function origin_changed(c, n, resource, origin, obj, deleted)
   index[slot], row.seen, row.uid = row, replay, m.uid
   local deleting = (m.deletionTimestamp or "") ~= ""
   if resource == BOX then
-    local previous = row.phase
+    local previous, blocked = row.phase, row.waiting
     if scheduler_event then observe(c, row, obj, deleting) end
-    if not old or previous ~= row.phase then
-      save(resource .. ":" .. n .. "/" .. slot, row.phase and {uid = uid, phase = row.phase} or uid)
+    if not old or previous ~= row.phase or blocked ~= row.waiting then
+      save(resource .. ":" .. n .. "/" .. slot, row.phase and {uid = uid, phase = row.phase, waiting = row.waiting} or uid)
     end
   end
   if resource == PLACEMENT then
@@ -522,7 +533,8 @@ function restore(k, value)
   local w = work(c, n, origin, slot, ns, name, uid)
   if kind == BOX then
     c[BOX][slot] = {work = w, uid = uid}
-    if scheduler_event then phase(c, c[BOX][slot], type(value) == "table" and value.phase or "Unknown") end
+    if scheduler_event then phase(c, c[BOX][slot], type(value) == "table" and value.phase or "Unknown",
+      type(value) == "table" and value.waiting) end
   elseif kind == PLACEMENT then
     local row = {work = w, uid = value.uid, attempt = value.attempt, dest = value.dest}
     c[PLACEMENT][slot] = row
@@ -556,6 +568,7 @@ end
 function lifecycle(resource, n, phase)
   local c = cell(n)
   if resource == BOX then c.live = phase == "ready" and {} or nil end
+  if resource == POOL then c.pool_live = phase == "ready" end
   if phase ~= "ready" then
     -- A new token invalidates even a partial replay that disconnected before
     -- the closing bookmark. Retain the previous UID index until then.

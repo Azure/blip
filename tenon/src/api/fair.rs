@@ -52,6 +52,11 @@ pub(super) struct Permit<'a> {
 }
 
 impl Class {
+    pub(super) fn sample(&self) -> (usize, usize) {
+        let s = self.state.lock().unwrap();
+        (s.running, if self.limit == usize::MAX { 0 } else { self.limit })
+    }
+
     pub(super) fn new(limit: usize) -> Self {
         Self { limit: if limit == 0 { usize::MAX } else { limit }, state: Default::default() }
     }

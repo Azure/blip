@@ -82,6 +82,9 @@ local function run(action, name, component, restored)
   serial = serial + 1
   assert(r.sequence == serial and step() == op)
   local result = {ok = true, expires = clock + 90 * 86400}
+  if action == "Enroll" or action == "Attach" then
+    result.osDisk, result.monitoring = r.osDisk, r.monitoring
+  end
   if action == "Enroll" then
     result.machine, result.vmID = name, name
     local role = db.slots[name].spec.role
@@ -97,7 +100,9 @@ local function run(action, name, component, restored)
   elseif action == "Attach" then result.machine, result.vmID = name .. "-new", "new"
   elseif action == "Drain" then
     result.drained, result.resources = r.vmID, {disk = name .. "-disk", nic = name .. "-nic"}
+    if db.slots[name].status.osDisk then result.resources.disk = nil end
   elseif action == "Retire" then result.retired = r.vmID
+  elseif action == "Cleanup" then result.cleaned = r.cleanup.disk
   elseif action == "Release" then
     assert(r.remove and r.resources.disk == name .. "-disk")
     result.released = r.vmID
@@ -331,6 +336,33 @@ for _, p in ipairs({{compute, "blip-0"}, {managers, "mortise-3"}}) do
   end
 end
 
+-- Change the desired destination after Drain, then pause: finish only the
+-- pinned replacement and its recovery before disposing of the old disk.
+local first = {clientID = "first", identityID = "identity", writeURL = "url"}
+cp.spec.monitoring = first
+storage.spec.size, storage.spec.osDisk = "Standard_D4ds_v6", "LocalNVMe"
+local migrated = {"tenon-3", "tenon-1", "tenon-2", "tenon-0"}
+for _, name in ipairs(migrated) do
+  local r = run("Drain", name)
+  assert(r.osDisk == "LocalNVMe" and r.monitoring.clientID == "first")
+  cp.spec.paused, cp.spec.monitoring = true, {clientID = "second"}
+  run("Retire", name)
+  local attach = run("Attach", name)
+  assert(attach.monitoring.clientID == "first" and attach.osDisk == "LocalNVMe")
+  assert(run("Check", name).cleanup.disk == name .. "-disk")
+  assert(run("Cleanup", name).cleanup.machine == r.machine)
+  assert(not step() and cp.status.phase == "Paused")
+  cp.spec.paused, cp.spec.monitoring = false, first
+end
+assert(not step() and cp.status.phase == "Ready" and storage.status.updatedReplicas == 4)
+cp.spec.monitoring = {clientID = "second", identityID = "identity", writeURL = "url"}
+for _, name in ipairs(migrated) do
+  assert(run("Drain", name).monitoring.clientID == "second")
+  run("Retire", name)
+  run("Attach", name)
+  assert(not run("Check", name).cleanup)
+end
+assert(not step() and cp.status.phase == "Ready")
 cp.spec.strategy = {maxParallel = 2, minReadySeconds = 17}
 storage.spec.replicas = 8
 step()
@@ -340,7 +372,9 @@ local function complete(n)
   local req = op.spec.request
   assert(req.node == name and req.sequence == cp.status.parallel.active[name].sequence)
   assert(req.action == "Enroll" and req.release.tenon == "x")
+  assert(req.osDisk == "LocalNVMe" and req.monitoring.clientID == "second")
   op.status = {result = {vmID = name, machine = name, running = {node = "x"}, provisioned = true,
+                         osDisk = req.osDisk, monitoring = req.monitoring,
                          expires = clock + 90 * 86400}}
 end
 assert(not step() and db.actions["tenon-4"] and db.actions["tenon-5"] and not db.actions["tenon-6"])

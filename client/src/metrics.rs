@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, Write as _};
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 type Key = (&'static str, &'static str);
@@ -13,11 +13,13 @@ static COUNTERS: Mutex<BTreeMap<Key, u64>> = Mutex::new(BTreeMap::new());
 static TIMES: Mutex<BTreeMap<Key, Histogram>> = Mutex::new(BTreeMap::new());
 
 // Each controller group publishes its own latest sample. Drop it on lease loss or cancellation.
-static WORK: Mutex<BTreeMap<u64, Work>> = Mutex::new(BTreeMap::new());
+static WORK: Mutex<BTreeMap<u64, (Instant, Work)>> = Mutex::new(BTreeMap::new());
 
 #[derive(Default)]
 pub struct Work {
     pub queued: usize,
+    pub ready: usize,
+    pub busy: u64,
     pub running: usize,
     pub oldest: f64,
     pub failures: usize,
@@ -33,7 +35,9 @@ pub fn worker() -> Option<Worker> {
 
 impl Worker {
     pub fn update(&self, sample: Work) {
-        WORK.lock().unwrap().insert(self.0, sample);
+        WORK.lock()
+            .unwrap()
+            .insert(self.0, (Instant::now(), sample));
     }
 }
 
@@ -43,18 +47,30 @@ impl Drop for Worker {
     }
 }
 
-pub fn controllers(out: &mut String) {
+/// A member heartbeat and a scrape must agree on what constitutes runnable work.
+pub fn workload() -> (Work, usize, f64) {
     let mut total = Work::default();
     let work = WORK.lock().unwrap();
-    for w in work.values() {
+    let mut age = 0f64;
+    for (at, w) in work.values() {
+        age = age.max(at.elapsed().as_secs_f64());
         total.queued += w.queued;
+        total.ready += w.ready;
+        total.busy |= w.busy;
         total.running += w.running;
         total.oldest = total.oldest.max(w.oldest);
         total.failures += w.failures;
         total.shards += w.shards;
     }
-    gauge(out, "mortise_controller_groups", work.len());
-    drop(work);
+    (total, work.len(), age)
+}
+
+pub fn controllers(out: &mut String) {
+    let (total, groups, age) = workload();
+    gauge(out, "mortise_controller_groups", groups);
+    gauge(out, "mortise_worker_sample_age_seconds", age);
+    gauge(out, "mortise_ready_keys", total.ready);
+    gauge(out, "mortise_busy_shards", total.busy.count_ones());
     gauge(out, "mortise_queue_depth", total.queued);
     gauge(out, "mortise_active_reconciles", total.running);
     gauge(out, "mortise_queue_oldest_age_seconds", total.oldest);
@@ -64,6 +80,11 @@ pub fn controllers(out: &mut String) {
 
 pub fn enabled() -> bool {
     ENABLED.load(Relaxed)
+}
+
+/// Native reporters can collect measurements independently of the HTTP listener.
+pub fn enable() {
+    ENABLED.store(true, Relaxed);
 }
 
 pub fn add(name: &'static str, labels: &'static str, n: u64) {
@@ -178,7 +199,7 @@ pub fn serve(collect: impl Fn(&mut String) + Send + 'static) -> io::Result<()> {
             return Ok(());
         }
     };
-    ENABLED.store(true, Relaxed);
+    enable();
     std::thread::Builder::new().name("metrics".into()).spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let timeout = Some(Duration::from_secs(2));

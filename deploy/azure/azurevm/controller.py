@@ -13,7 +13,7 @@ import time
 from uuid import uuid4
 from urllib.parse import urlencode
 
-from . import cloud, drain, guest, metrics, monitoring, node, operations
+from . import cloud, drain, guest, metrics, node, operations
 
 
 VMS = '/apis/azure.tenon.io/v1alpha1/azurevms'
@@ -108,6 +108,41 @@ def heartbeat(tls, local, sha, stop):
         except Exception:
             logging.exception('AzureVM heartbeat failed')
         stop.wait(10)
+
+
+def sample_node(tls, vm):
+    # Never fail over a node-local sample, nor target an address supplied by status.
+    name = vm['metadata']['name']
+    st = vm.get('status') or {}
+    if not st.get('vmID') or st.get('privateIP') != node.private_ip(name):
+        return
+    at = int(time.time())
+    sample = exchange(tls, node.private_ip(name), '/tenon/admin/capacity', None, 'GET')
+    if sample:
+        status(tls, VMS + '/' + name, vm, tenon=dict(at=at, vmID=st['vmID'], values=sample))
+
+
+def measurements(tls, ordinal):
+    # Stripe the read-only probes over the permanent seeds. A gap is observable;
+    # never turn probe failures into zero load or consume an operation worker.
+    with ThreadPoolExecutor(8) as workers:
+        while True:
+            try:
+                if any(p['spec']['role'] == 'tenon' and p['spec'].get('autoscaling')
+                       for p in items(tls, metrics.API + 'azurevmpools')):
+                    probes = [workers.submit(sample_node, tls, vm) for vm in items(tls, VMS)
+                              if vm['spec']['role'] == 'tenon' and node.slot_id(vm['metadata']['name'])[1]
+                              % len(node.SEEDS) == ordinal]
+                    for probe in probes:
+                        try:
+                            probe.result()
+                        except Conflict:
+                            pass  # slot changed, discard this measurement
+                        except Exception:
+                            logging.exception('Tenon capacity probe failed')
+            except Exception:
+                logging.exception('Capacity inventory failed')
+            time.sleep(10)
 
 
 def sync(tls, config, pool, active):
@@ -207,19 +242,13 @@ def main():
     cloud.CLIENT_ID = config['client_id']
     tls = ssl.create_default_context(cafile='/etc/azurevm/ca.crt')
     tls.load_cert_chain('/etc/azurevm/client.crt', '/etc/azurevm/client.key')
-    path = Path('/etc/blip-metrics/monitoring.json')
-    metrics.serve(partial(items, tls), path.exists)
+    metrics.serve(partial(items, tls), Path('/etc/blip-metrics/agent.yml').exists)
     local = f"tenon-{config['ordinal']}"
     active = {}
     Thread(target=heartbeat, args=(tls, local, node.bundle()[0], Event()), daemon=True).start()
+    Thread(target=measurements, args=(tls, config['ordinal']), daemon=True).start()
     with ThreadPoolExecutor(WORKERS) as pool:
         while True:
-            try:
-                # Existing fleets can enroll after the release without restarting the executor.
-                if path.exists():
-                    config = dict(config, monitoring=monitoring.settings(path))
-            except (OSError, KeyError, ValueError, TypeError):
-                logging.exception('Cannot reload monitoring configuration')
             try:
                 sync(tls, config, pool, active)
             except Exception:

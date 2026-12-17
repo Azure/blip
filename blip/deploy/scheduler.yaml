@@ -373,6 +373,8 @@ spec:
         end
         s.claimed = claimed
         if eligible then
+          local resources = spec.resources or {}
+          s.cpus, s.memory = resources.cpus, resources.memoryMiB
           s.parked, s.backlog, s.cached, s.local_disks = st.parked, st.backlog, cached, local_disks
           if local_disks then
             for name in pairs(local_disks) do copies[copy_slot(name)] = s end
@@ -384,13 +386,20 @@ spec:
       function capacity:inventory(g)
         local at = monotonic()
         g.parked, g.claimed, g.backlog, g.healthy = 0, 0, 0, 0
+        g.claimed_cpus, g.claimed_memory_mib, g.hosts, g.pools = 0, 0, 0, 0
         for _, d in pairs(destinations) do
+          local active, pools = false, 0
           for _, s in pairs(d.pools) do
+            pools = pools + 1
             if s.parked and s.deadline > at then
+              active = true
+              g.claimed_cpus = g.claimed_cpus + s.claimed * (s.cpus or 0)
+              g.claimed_memory_mib = g.claimed_memory_mib + s.claimed * (s.memory or 0)
               g.parked, g.claimed = g.parked + s.parked, g.claimed + s.claimed
               g.backlog, g.healthy = g.backlog + s.backlog, g.healthy + 1
             end
           end
+          if active then g.hosts, g.pools = g.hosts + 1, g.pools + pools end
         end
       end
 
@@ -414,7 +423,7 @@ spec:
         if not s.parked then s.local_disks, s.reader = nil, nil end
         if persist then
           persist("pool:" .. uid .. "/" .. m.name, {uid = s.uid, rv = s.rv, deleted = deleted,
-            parked = s.parked, claimed = s.claimed, backlog = s.backlog, cached = s.cached,
+            parked = s.parked, claimed = s.claimed, backlog = s.backlog, cached = s.cached, cpus = s.cpus, memory = s.memory,
             heartbeat = s.heartbeat, future = s.future, expires = s.deadline and now() + s.deadline - at})
         end
         index(expiry, s, s.parked and s.deadline > at and s.deadline or nil)
@@ -432,6 +441,7 @@ spec:
         local s = destinations[uid].pools[name]
         s.uid, s.rv, s.deleted = row.uid, row.rv, row.deleted
         s.saved, s.claimed, s.backlog, s.cached = row.parked, row.claimed, row.backlog, row.cached
+        s.cpus, s.memory = row.cpus, row.memory
         s.heartbeat, s.future = row.heartbeat, row.future
         s.deadline = row.expires and monotonic() + math.min(TTL, row.expires - now())
       end
@@ -1470,6 +1480,7 @@ spec:
     local idle, assigned, turns, inputs = {}, {}, {}, {}
     local active, deferred, sleepers, serial, cell_count = 0, 0, 0, 0, 0
     local dispatching
+    local waiting, arrivals, departures = 0, 0, 0
     local save = persist or function() end
 
     local function cell(n)
@@ -1736,10 +1747,14 @@ spec:
         capacity:expire()
         if scheduler_sample then
           local g = {active = active, deferred = deferred, sleepers = sleepers,
-            running = workers - #idle, workers = workers, shards = count}
+            running = workers - #idle, workers = workers, shards = count, waiting = waiting,
+            arrivals = arrivals, departures = departures, synced = cell_count > 0 and 1 or 0}
           if shard == 0 then capacity:inventory(g) end
           local phases = {}
-          for n, c in pairs(cells) do if c.live then phases[n] = c.phases end end
+          for n, c in pairs(cells) do
+            if c.live then phases[n] = c.phases end
+            if not c.live or not c.pool_live then g.synced = 0 end
+          end
           scheduler_sample(g, phases)
         end
         queue(k, 1)
@@ -1803,7 +1818,11 @@ spec:
     end
 
     local known = {Pending=true, Offered=true, Ready=true, Failed=true, Closing=true, Unknown=true}
-    local function phase(c, row, next)
+    local function phase(c, row, next, blocked)
+      -- Count distinct UIDs, not attempts, watch retries, or requests awaiting a save.
+      if row.waiting then waiting = waiting - 1 end
+      row.waiting = blocked or nil
+      if row.waiting then waiting = waiting + 1 end
       if row.phase == next then return end
       if row.phase then c.phases[row.phase] = c.phases[row.phase] - 1 end
       if next then c.phases[next] = (c.phases[next] or 0) + 1 end
@@ -1819,6 +1838,7 @@ spec:
         local at = monotonic()
         if not row.phase and not deleting and p == "Pending" then
           row.start, row.token = at, c.live
+          arrivals = arrivals + 1
           scheduler_event("requested")
         end
         if p == "Failed" and row.phase ~= p then
@@ -1842,12 +1862,13 @@ spec:
           row.start, row.closing, row.token = nil, at, c.live
         end
       end
-      phase(c, row, p)
+      phase(c, row, p, not deleting and p == "Pending" and st.reason == "WaitingForCapacity")
     end
 
     local function removed(resource, old)
       if resource == BOX and scheduler_event then
         local c = cell(old.work.cell)
+        if c.live then departures = departures + 1 end
         phase(c, old, nil)
         if c.live and old.token == c.live then
           if old.closing then scheduler_event("shutdown", monotonic() - old.closing) end
@@ -1911,10 +1932,10 @@ spec:
       index[slot], row.seen, row.uid = row, replay, m.uid
       local deleting = (m.deletionTimestamp or "") ~= ""
       if resource == BOX then
-        local previous = row.phase
+        local previous, blocked = row.phase, row.waiting
         if scheduler_event then observe(c, row, obj, deleting) end
-        if not old or previous ~= row.phase then
-          save(resource .. ":" .. n .. "/" .. slot, row.phase and {uid = uid, phase = row.phase} or uid)
+        if not old or previous ~= row.phase or blocked ~= row.waiting then
+          save(resource .. ":" .. n .. "/" .. slot, row.phase and {uid = uid, phase = row.phase, waiting = row.waiting} or uid)
         end
       end
       if resource == PLACEMENT then
@@ -1984,7 +2005,8 @@ spec:
       local w = work(c, n, origin, slot, ns, name, uid)
       if kind == BOX then
         c[BOX][slot] = {work = w, uid = uid}
-        if scheduler_event then phase(c, c[BOX][slot], type(value) == "table" and value.phase or "Unknown") end
+        if scheduler_event then phase(c, c[BOX][slot], type(value) == "table" and value.phase or "Unknown",
+          type(value) == "table" and value.waiting) end
       elseif kind == PLACEMENT then
         local row = {work = w, uid = value.uid, attempt = value.attempt, dest = value.dest}
         c[PLACEMENT][slot] = row
@@ -2018,6 +2040,7 @@ spec:
     function lifecycle(resource, n, phase)
       local c = cell(n)
       if resource == BOX then c.live = phase == "ready" and {} or nil end
+      if resource == POOL then c.pool_live = phase == "ready" end
       if phase ~= "ready" then
         -- A new token invalidates even a partial replay that disconnected before
         -- the closing bookmark. Retain the previous UID index until then.

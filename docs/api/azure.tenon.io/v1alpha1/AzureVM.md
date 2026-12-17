@@ -28,12 +28,13 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `replace` | string | Change this token to cycle just this VM, retaining its disk and network identity. Maximum length: 64. |
+| `replace` | string | Change this token to cycle just this VM, retaining its network identity. Maximum length: 64. |
 | `role` | string | **Required.** Workload role inherited from the pool. Allowed: `tenon`, `mortise`, `blip`. |
 | `pool` | string | **Required.** Name of the owning AzureVMPool. Minimum length: 1. |
 | `poolUID` | string | **Required.** Immutable identity of the owning pool. Minimum length: 1. |
-| `zone` | string | **Required.** Availability zone of the managed disk. Allowed: `1`, `2`, `3`. |
-| `size` | string | **Required.** Azure VM size available in the node's zone, such as Standard_D4ds_v5. Maximum length: 64. Pattern: `^Standard_[A-Z][A-Za-z]*[0-9][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*$`. |
+| `zone` | string | **Required.** Availability zone of the VM. Allowed: `1`, `2`, `3`. |
+| `osDisk` | string | Storage placement inherited from the pool. Allowed: `LocalNVMe`. |
+| `size` | string | **Required.** Azure VM size available in the node's zone, such as Standard_D4ds_v6. Maximum length: 64. Pattern: `^Standard_[A-Z][A-Za-z]*[0-9][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*$`. |
 
 ### `status`
 
@@ -41,6 +42,8 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 | --- | --- | --- |
 | `phase` | string | Current provisioning, activation or recovery step. |
 | `machine` | string | Current physical Azure VM name. |
+| `osDisk` | string | Verified local NVMe placement on the running VM. Allowed: `LocalNVMe`. |
+| `monitoring` | free-form object | Managed Prometheus settings applied to this VM instance. |
 | `running` | free-form object | Verified running SHA-256 by service. |
 | `executor` | free-form object | Local AzureVM process heartbeat and bundle digest. |
 | `blip` | free-form object | Ready Blip lease and host and DiskPool identities projected from the infrastructure tenant for this VM instance. |

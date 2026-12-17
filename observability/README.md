@@ -50,27 +50,50 @@ and data source settings. No credentials are required in the file.
 
 ## Connect the fleet
 
-Set `SUBSCRIPTION`, `RG` and `VAULT` below to the `SUBSCRIPTION`, `RESOURCE_GROUP`
-and `VAULT` values from `.deploy.env`. For an **existing deployment**, first roll out the instrumented binaries and
-Azure executor with `make release`. Once the rollout is Ready, run:
+Set `SUBSCRIPTION`, `RG`, `VAULT`, `MON_RG` and `MON_NAME` below to the
+`SUBSCRIPTION`, `RESOURCE_GROUP`, `VAULT`, `MON_RG` and `MON_NAME` values from
+`.deploy.env`. For an **existing deployment**, first roll out the instrumented
+binaries and Azure executor with `make release`. Once the rollout is Ready, run:
 
 ```sh
+make -C deploy/azure venv
 export PATH="$PWD/deploy/azure/.local/venv/bin:$PATH"
 deploy/azure/tenon-azure monitor --subscription "$SUBSCRIPTION" -g "$RG" --vault "$VAULT" \
-  --monitoring "$cfg" --update-controllers
+  --workspace "$MON_RG" "$MON_NAME" --update-controllers --local-nvme
+export KUBECONFIG="$(deploy/azure/tenon-azure kubeconfig --subscription "$SUBSCRIPTION" --vault "$VAULT")"
+kubectl get azurecontrolplane,azurevmpools,azureoperations
 ```
 
-The command updates the executor's inventory access, grants the fleet identity
-Managed Identity Operator on the publisher and attaches the publisher alongside
-each VM's existing identities. `--update-controllers` also updates the installed
-scheduler and replica controller scripts, preserving shard and runtime settings.
-For externally managed role assignments, use `--defer-grants` and assign the
-operator role separately. Rerun enrollment to refresh collector configuration.
+Run as a fleet administrator. This starts a **rolling VM replacement**.
+The command reads the live AzureControlPlane, release and pools from Tenon.
+The vault name identifies the deployment and provides a platform connection;
+pass `--kubeconfig PATH` to use an existing connection. There is no dependency
+on `.deploy.env`, bootstrap pool counts or physical VM names.
+
+`--workspace` reads the workspace, its default ingestion rule and endpoint,
+and the `<name>-metrics` identity in the specified subscription. The rule
+and endpoint live in Azure's managed resource group. If the operator cannot
+read that group, use `--monitoring "$cfg"` instead for the destination.
+
+The command updates the executor's inventory access and grants the fleet identity
+Managed Identity Operator on the publisher. For externally managed assignments,
+use `--defer-grants` and grant the role separately. `--update-controllers` updates
+the VM schemas and rollout, scheduler and replica scripts, preserving live shard
+and runtime settings. It waits for the new rollout controller to report Ready.
+
+One Tenon transaction sets `AzureControlPlane.spec.monitoring` and, with
+`--local-nvme`, migrates the existing pool templates to [local NVMe](../deploy/azure/README.md#storage).
+It maps D4ds_v5 to D4ds_v6 and D8s_v5 to D8ds_v6, preserving replica counts
+and zones. The controller attaches the publisher identity and installs the
+collectors when provisioning each VM. Wait for the control plane to report
+Ready and every pool's updated and ready counts to match its desired count.
+Inspect `kubectl get azureoperations -o yaml` for any blocked handoff.
+Reapplying identical settings leaves running VMs in place.
 
 For a **new deployment**, add `MONITORING=/absolute/path/to/config.json` to
 `.deploy.env` before `make deploy`, or pass `--monitoring "$cfg"` to `up`.
 Omit `CREATE_GROUP=true` for a pre-created fleet group. Subsequent VM creation
-uses the settings on the seeds. Pass `--monitoring "$cfg"` to `down` to
+uses the template in Tenon. Pass `--monitoring "$cfg"` to `down` to
 remove the fleet identity's publisher grant during teardown. The monitoring
 group has its own lifecycle.
 
@@ -89,7 +112,7 @@ the services for each slot. The only exported telemetry is metrics.
 
 ## Publish and check
 
-Sign in as the Grafana provisioning user. Allow time for role assignments and
+Sign in with Grafana Editor or Admin access. Allow time for role assignments and
 the workspace integration to propagate. Run:
 
 ```sh
@@ -105,8 +128,10 @@ upserts dashboards by UID in the Blip folder. If ambiguous, set `prom_uid` or
 Use `render "$cfg" --directory PATH` instead of `apply "$cfg"` for offline JSON
 with the configured UIDs or placeholder UIDs.
 
-`verify` reads the stored targets and sends each query through Grafana. It also
-checks fresh reporting, missing services, native Azure metrics and, with
+`verify` reads the stored targets and sends each query through Grafana. The
+infrastructure dashboard uses Azure Resource Graph to discover the deployment,
+VM and storage account from live tags, independently of agent availability.
+Verification also checks fresh reporting, missing services, native Azure metrics and, with
 `--kubeconfig`, VM slots and replica counts against Tenon. Choose a stable
 fleet for the comparison. It lists empty series separately: optional operations,
 faults and SNAT metrics may have no observations. To check VM boots, interfaces,

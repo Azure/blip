@@ -739,7 +739,18 @@ impl<P: Program> Ctl<P> {
             }
             if ticked {
                 if let Some(worker) = &worker {
+                    let now = Instant::now();
+                    let mut busy = self.runs.values().fold(0u64, |m, run| m | 1 << run.shard);
+                    let mut ready = 0;
+                    for item in self.queue.keys.values() {
+                        if item.deadline().is_some_and(|at| at <= now) {
+                            ready += 1;
+                            busy |= 1 << item.shard;
+                        }
+                    }
                     worker.update(crate::metrics::Work {
+                        busy,
+                        ready,
                         queued: self.queue.keys.len().saturating_sub(self.runs.len()),
                         running: self.runs.len(),
                         oldest: self

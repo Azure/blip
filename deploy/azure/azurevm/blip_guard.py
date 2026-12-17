@@ -38,7 +38,7 @@ def check(phase, mode, *pool):
             with lock.open('rb') as f:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if mode == 'handoff':
-        return  # the successor inherits the entire disk
+        return  # the executor checks snapshot mirrors before discarding a disk
 
     # Reject *all* device records (including unpublished clones, stripe
     # shards, caches, imports and retired state), even without an API owner.

@@ -70,20 +70,55 @@ class MonitoringTest(unittest.TestCase):
                         self.assertIn('BLIP_METRICS_PORT=' + target['targets'][0].split(':')[1], script)
                 self.assertEqual(agent['remote_write'][0]['azuread']['managed_identity']['client_id'], self.monitor['client_id'])
 
-    def test_existing_fleet_stages_once_per_slot_and_rejects_replacement(self):
-        instance = str(uuid4())
-        vm = dict(identity={'type': 'SystemAssigned'}, zones=['3'], properties={'vmId': instance})
-        slots = [dict(metadata=dict(name='blip-0', uid='uid'), status=dict(machine='blip-0', vmID=instance))]
+    def test_ephemeral_vm_has_no_managed_attachments(self):
+        for slot, size in [('tenon-1', 'Standard_D4ds_v6'), ('mortise-3', 'Standard_D4ds_v6'), ('blip-0', 'Standard_D8ds_v6')]:
+            config = dict(self.config, osDisk=node.LOCAL)
+            vm = node.vm_body(config, slot + '-new', slot, size, {}, 'nic')
+            node.check_detach(vm)
+            node.check_attachments(vm, None, 'nic')
+            storage = vm['properties']['storageProfile']
+            self.assertEqual(storage['osDisk']['diffDiskSettings'], {'option': 'Local', 'placement': 'NvmeDisk'})
+            self.assertEqual(vm['properties']['osProfile']['computerName'], slot)
+            self.assertEqual(storage['diskControllerType'], 'NVMe')
+            with self.assertRaisesRegex(RuntimeError, 'unexpected disk'):
+                node.check_attachments(vm, 'old', 'nic')
+        with self.assertRaisesRegex(ValueError, 'room for'):
+            node.local_size('Standard_D4ds_v6', 200)
+
+    def test_live_templates_commit_together_without_touching_machines(self):
+        plane = dict(metadata=dict(name='default', uid='cp', resourceVersion='10'), spec=dict(release='current'),
+                     status=dict(currentRelease='current', currentUID='release', vmTemplateVersion=1, phase='Ready'))
+        release = dict(metadata=dict(uid='release'), spec=dict(azurevm=node.bundle()[0]))
+        pools = [dict(metadata=dict(name='storage', uid='uid', resourceVersion='17'),
+                      spec=dict(role='tenon', size='Standard_D4ds_v5', replicas=7, zones=['3', '1']))]
+        role = dict(metadata=dict(resourceVersion='7'), rules=[dict(apiGroups=['other.io'], resources=['other'], verbs=['get'])])
         controllers = [dict(metadata=dict(name=n, resourceVersion='12'), spec={'script': 'old'})
-                       for n in ('blip-scheduler-1', 'mortise-replicas', 'other')]
-        changes = []
+                       for n in ('blip-scheduler-1', 'mortise-replicas', 'other', 'azure-rollout')]
+        changes, schemas, transactions = [], [], []
 
         def kubectl(k, verb, resource, *args, stdin=None):
+            self.assertEqual(k, 'kube')
             if verb == 'apply':
-                self.assertIn('azurevmpools', stdin)
-                self.assertIn('azurecontrolplanes', stdin)
+                schemas.append(stdin)
+            elif verb == 'create':
+                self.assertEqual(args[0], '/apis/tenon.io/v1/transactions')
+                writes = json.loads(stdin)['writes']
+                transactions.append(writes)
+                for w, obj in zip(writes, [*pools, plane], strict=True):
+                    self.assertEqual(w['name'], obj['metadata']['name'])
+                    self.assertEqual(w['patch']['metadata']['resourceVersion'], obj['metadata']['resourceVersion'])
+                    obj['spec'].update(w['patch']['spec'])
+            elif resource == 'tenonroles':
+                if verb == 'get':
+                    return json.dumps(role)
+                change = json.loads(stdin)
+                self.assertEqual(change['metadata']['resourceVersion'], '7')
+                self.assertEqual(change['rules'][0], role['rules'][0])
+                self.assertEqual(change['rules'][1]['resources'], ['azurevmpools', 'azurecontrolplanes'])
+                role.update(change)
             elif verb == 'get':
-                return json.dumps({'items': slots if resource == 'azurevms' else controllers})
+                return json.dumps({'azurecontrolplane': plane, 'azurerelease': release, 'azurevmpools': {'items': pools},
+                                   'controllers.mortise.tenon.io': {'items': controllers}}[resource])
             elif verb == 'patch':
                 change = json.loads(stdin)
                 self.assertEqual(change['metadata']['resourceVersion'], '12')
@@ -92,27 +127,37 @@ class MonitoringTest(unittest.TestCase):
 
         def arm(verb, resource, version, body=None):
             if verb == 'GET':
+                if resource.endswith('accounts/mon'):
+                    return {'properties': {'defaultIngestionSettings': dict(dataCollectionRuleResourceId='rule',
+                                                                            dataCollectionEndpointResourceId='endpoint')}}
+                if resource.endswith('/mon-metrics'):
+                    return {'id': self.publisher, 'properties': {'clientId': self.monitor['client_id']}}
+                if resource == 'rule':
+                    return {'properties': {'immutableId': 'dcr-01234567'}}
+                if resource == 'endpoint':
+                    return {'properties': {'metricsIngestion': {'endpoint': 'https://test.metrics.ingest.monitor.azure.com'}}}
                 return {'tags': {'tenon-deploy': 'demo-kv'}, 'properties': {'principalId': 'controller'}}
-            self.assertEqual(verb, 'PATCH')
-            vm.update(body)
+            self.fail('unexpected ARM write')
 
-        with tempfile.TemporaryDirectory() as d, patch.object(cli, 'existing', return_value=(self.config, 'kube')), \
+        with tempfile.TemporaryDirectory() as d, patch.object(cli, 'existing', side_effect=AssertionError), \
                 patch.object(cli.admin, '_kubectl', kubectl), patch.object(cloud, 'grant'), \
-                patch.object(cloud, 'get_resource', return_value=vm), patch.object(cloud, 'arm', side_effect=arm) as azure, \
+                patch.object(cloud, 'arm', side_effect=arm), \
                 patch.object(cloud, 'run_command') as run:
             path = Path(d) / 'test.json'
             path.write_text(json.dumps(self.monitor))
-            args = Mock(vault='demo-kv', rg_id=self.group, monitoring=path, defer_grants=False, update_controllers=True)
+            args = Mock(vault='demo-kv', rg_id=self.group, kubeconfig='kube', workspace=['demo', 'mon'], monitoring=None,
+                        defer_grants=False, update_controllers=True, local_nvme=True)
             cli.monitor(args)
-            self.assertEqual(changes, ['blip-scheduler-1', 'mortise-replicas'])
-            self.assertIn(instance, run.call_args.args[1])
-            self.assertIn('"zone": "3"', run.call_args.args[1])
-            self.assertEqual(vm['identity']['type'], 'SystemAssigned, UserAssigned')
-            self.assertIn(self.publisher, vm['identity']['userAssignedIdentities'])
+            self.assertEqual(changes, ['blip-scheduler-1', 'mortise-replicas', 'azure-rollout'])
+            self.assertEqual(len(schemas), 3)
+            self.assertEqual(transactions[0][0]['patch']['spec'], dict(size='Standard_D4ds_v6', osDisk=node.LOCAL))
+            self.assertEqual(plane['spec']['monitoring'], monitoring.desired(self.config))
             args.update_controllers = False
+            args.workspace, args.monitoring = None, path
             cli.monitor(args)
-            self.assertEqual([c.args[0] for c in azure.call_args_list], ['GET', 'PATCH', 'GET'])
-            vm['properties']['vmId'] = str(uuid4())
-            with self.assertRaisesRegex(ValueError, 'replaced'):
+            self.assertEqual(len(transactions), 1)
+            self.assertEqual(len(role['rules']), 2)
+            release['spec']['azurevm'] = 'old'
+            with self.assertRaisesRegex(ValueError, 'make release'):
                 cli.monitor(args)
-            self.assertEqual(run.call_count, 2)
+            run.assert_not_called()

@@ -502,6 +502,40 @@ class OperationTest(unittest.TestCase):
             deletes = [c.args[1] for c in arm.call_args_list if c.args[0] == 'DELETE']
             self.assertEqual(deletes, [node.resources(CONFIG, 'tenon-1', 'seed-1')[1]])
 
+    def test_replace_seed_from_pinned_release_then_delete_only_the_old_disk(self):
+        vm = self.slots[1]
+        name, size = 'tenon-1', 'Standard_D4ds_v6'
+        tags, rid, disk, nic = operations.ownership(self.config, name, vm['metadata']['uid'])
+        running = dict(node='a' * 64, coordinator='a' * 64, mortise='b' * 64, azurevm='c' * 64)
+        op = operation(vm, 'Attach', osDisk=node.LOCAL, newSize=size, expected=running, resources=dict(disk='old', nic='stable'))
+        suffix = op['metadata']['uid'].replace('-', '')
+        instance = str(uuid4())
+        actual = node.vm_body(dict(self.config, osDisk=node.LOCAL), name + '-' + suffix, name, size,
+                              dict(tags, **{'tenon-installed': instance}), nic)
+        actual['properties']['vmId'] = instance
+        output = 'expires 1234\n' + '\n'.join(f'{c} {sha}' for c, sha in running.items())
+        with patch.object(cloud, 'arm', return_value=None) as arm, patch.object(node, 'ensure_node', return_value=instance) as ensure, \
+                patch.object(cloud, 'get_resource', return_value=actual), patch.object(cloud, 'run_command', return_value=output):
+            result = self.execute(op)
+            arm.assert_called_once_with('GET', rid, cloud.COMPUTE)
+            self.assertEqual(result['machine'], name + '-' + suffix)
+            self.assertEqual(result['osDisk'], node.LOCAL)
+            self.assertEqual(result['running'], running)
+            self.assertEqual(ensure.call_args.args[0]['azurevm_sha'], running['azurevm'])
+            self.assertEqual(ensure.call_args.kwargs['operation'], suffix)
+            vm['status'].update(result)
+            vm['spec']['size'] = size
+            cleanup = operation(vm, 'Cleanup', cleanup=dict(disk='old', machine=name))
+            drive = dict(tags=tags, properties=dict(provisioningState='Succeeded', uniqueId='other'))
+            arm.side_effect = [None, drive]
+            with self.assertRaisesRegex(RuntimeError, 'replaced'):
+                self.execute(cleanup)
+            drive['properties']['uniqueId'] = 'old'
+            arm.side_effect = [None, drive, drive, {}, None, None, None]
+            self.assertEqual(self.execute(cleanup), {'cleaned': 'old'})
+            self.assertEqual(self.execute(cleanup), {'cleaned': 'old'})
+            self.assertEqual([c.args[1] for c in arm.call_args_list if c.args[0] == 'DELETE'], [disk])
+
     def test_attach_uses_specialized_disk_and_stable_operation_name(self):
         config = dict(CONFIG, zone='2')
         tags, rid, disk, nic = operations.ownership(config, 'tenon-1', 'uid')

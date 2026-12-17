@@ -49,7 +49,7 @@ requests is a flow ratio and can exceed one as a backlog clears.
 `blip_azure_expected_target` enumerates every service expected on a slot,
 including the agent and host exporter. Monitoring Health compares this fleet
 view with successful `up` samples newer than 90 seconds. Scrape duration,
-post-filter sample count, active series by job, agent CPU and memory, remote
+post-filter sample count by job, active series per agent, agent CPU and memory, remote
 write backlog and failed, retried or dropped sample rates help isolate gaps.
 The native Azure panels use the selected VM, deployment load balancer and
 storage account in the configured resource group.

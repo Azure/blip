@@ -16,13 +16,30 @@ const STAGES: [&str; 3] = [
 const PHASES: [&str; 6] = [
     "Pending", "Offered", "Ready", "Failed", "Closing", "Unknown",
 ];
-const GAUGES: [&str; 10] = [
-    "active", "deferred", "sleepers", "running", "workers", "shards", "parked", "claimed",
-    "backlog", "healthy",
+const GAUGES: [&str; 18] = [
+    "active",
+    "deferred",
+    "sleepers",
+    "running",
+    "workers",
+    "shards",
+    "waiting",
+    "synced",
+    "arrivals",
+    "departures",
+    "parked",
+    "claimed",
+    "backlog",
+    "healthy",
+    "claimed_cpus",
+    "claimed_memory_mib",
+    "hosts",
+    "pools",
 ];
 
 #[derive(Default)]
 struct Sample {
+    home: u32,
     gauges: [u64; GAUGES.len()],
     cells: BTreeMap<u32, [u64; PHASES.len()]>,
     timestamp: f64,
@@ -59,6 +76,28 @@ impl Drop for Shard {
     }
 }
 
+pub fn member_state(limit: u64, retries: tenon_client::RetryStats) -> Value {
+    let (w, groups, age) = metrics::workload();
+    // An array replaces the whole set on renewal, including after a shard handoff.
+    let schedulers: Vec<_> = SAMPLES
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(shard, s)| {
+            let mut v = serde_json::json!({"shard": shard, "home": s.home, "at": s.timestamp});
+            for (name, n) in GAUGES.iter().zip(s.gauges) {
+                v[*name] = n.into();
+            }
+            v
+        })
+        .collect();
+    serde_json::json!({"work": {
+        "running": w.running, "limit": limit, "ready": w.ready, "oldest": w.oldest,
+        "busy": [w.busy as u32, (w.busy >> 32) as u32], "groups": groups, "age": age,
+        "failures": w.failures, "waitMs": retries.wait_ms
+    }, "schedulers": schedulers})
+}
+
 pub fn metrics(out: &mut String) {
     metrics::controllers(out);
     if let Some([desired, ready, throttled, queued]) = *REPLICAS.lock().unwrap() {
@@ -72,7 +111,7 @@ pub fn metrics(out: &mut String) {
         let name = format!("blip_scheduler_{field}");
         metrics::header(out, &name, "gauge");
         for (shard, s) in samples.iter() {
-            if i < 6 || *shard == 0 {
+            if i < 10 || *shard == 0 {
                 writeln!(out, "{name}{{shard=\"{shard}\"}} {}", s.gauges[i]).unwrap();
             }
         }
@@ -98,6 +137,7 @@ pub(super) fn install(
     lua: &Lua,
     name: &str,
     settings: &Map<String, Value>,
+    home: u32,
 ) -> Result<Option<Shard>> {
     let shard = settings.get("shard").and_then(Value::as_u64).unwrap_or(0);
     if !metrics::enabled()
@@ -169,6 +209,7 @@ pub(super) fn install(
         "scheduler_sample",
         lua.create_function(move |_, (gauges, cells): (Table, Table)| {
             let mut sample = Sample {
+                home,
                 timestamp: crate::lua::unix(),
                 ..Sample::default()
             };
