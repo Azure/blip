@@ -580,6 +580,11 @@ impl Cache {
         for &i in chunks {
             self.have[i] = 1;
         }
+        tenon_client::metrics::add(
+            "blip_stripe_published_bytes_total",
+            "",
+            chunks.len() as u64 * CHUNK,
+        );
         Ok(())
     }
 }
@@ -627,6 +632,15 @@ impl Copy {
             Ok(data) => {
                 let (reused, received) = (data.reused, data.bits & !data.reused);
                 data.put(&dst.raw, i)?;
+                for (source, blocks) in
+                    [("source=\"local\"", reused), ("source=\"peer\"", received)]
+                {
+                    tenon_client::metrics::add(
+                        "blip_stripe_copied_bytes_total",
+                        source,
+                        u64::from(blocks.count_ones()) * snapshot::BLOCK,
+                    );
+                }
                 if let Some(t) = &dst.transfer {
                     t.record(i, reused, received)?;
                 }

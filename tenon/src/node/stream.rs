@@ -1395,6 +1395,8 @@ mod router {
                     if let Some(old) = old
                         && old.groups.iter().zip(&st.groups).any(|(a, b)| a.leader != b.leader)
                     {
+                        crate::stats::LEADER_UPDATES
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         self.store.0.pending.redirect(Some(&st));
                     }
                 }

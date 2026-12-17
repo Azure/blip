@@ -13,7 +13,7 @@ local save = persist or function() end
 local function cell(n)
   if not cells[n] then
     cells[n] = {active = 0, running = 0, parked = {}, intake = {}, claims = {},
-      sandboxes = {}, sandboxplacements = {}, replay = {}, routes = {}}
+      sandboxes = {}, sandboxplacements = {}, replay = {}, routes = {}, phases = {}}
     cell_count = cell_count + 1
   end
   return cells[n]
@@ -272,15 +272,24 @@ function reconcile(k)
   if k == "dispatch" then return dispatch() end
   if k == "expire" then
     capacity:expire()
+    if scheduler_sample then
+      local g = {active = active, deferred = deferred, sleepers = sleepers,
+        running = workers - #idle, workers = workers, shards = count}
+      if shard == 0 then capacity:inventory(g) end
+      local phases = {}
+      for n, c in pairs(cells) do if c.live then phases[n] = c.phases end end
+      scheduler_sample(g, phases)
+    end
     queue(k, 1)
     return
   end
   local t = assigned[k]
   if t then
     -- An ambiguous commit must retry the same origin, retaining its credit.
-    local deadline, initial = monotonic() + 8, t.work.initial ~= nil
+    local started, initial = monotonic(), t.work.initial ~= nil
     local ok, step = pcall(place, t.work, fabric, capacity)
-    if monotonic() >= deadline then
+    local elapsed = monotonic() - started
+    if elapsed >= 8 then
       -- A suspended scoped RPC cannot be cancelled by another Lua callback.
       -- Keep the ticket serialized until it returns, then reread the origin.
       step = "wait"
@@ -292,6 +301,7 @@ function reconcile(k)
         step = initial and "now" or "conflict"
       else log(t.work.uid .. ": " .. message); step = "wait" end
     end
+    if scheduler_event then scheduler_event("attempt", elapsed, step) end
     finish(k, t, step)
   else
     -- A change can preempt a timer and start another retry before the old
@@ -330,7 +340,58 @@ local function claim_changed(c, dest, obj, deleted)
       or (m.deletionTimestamp or "") ~= "" then push(r.work) end
 end
 
+local known = {Pending=true, Offered=true, Ready=true, Failed=true, Closing=true, Unknown=true}
+local function phase(c, row, next)
+  if row.phase == next then return end
+  if row.phase then c.phases[row.phase] = c.phases[row.phase] - 1 end
+  if next then c.phases[next] = (c.phases[next] or 0) + 1 end
+  row.phase = next
+end
+
+-- The live token is unique to a continuous stream. A gap invalidates every clock in O(1).
+local function observe(c, row, obj, deleting)
+  local st = type(obj.status) == "table" and obj.status or {}
+  local p = st.phase or "Pending"
+  if not known[p] then p = "Unknown" end
+  if c.live then
+    local at = monotonic()
+    if not row.phase and not deleting and p == "Pending" then
+      row.start, row.token = at, c.live
+      scheduler_event("requested")
+    end
+    if p == "Failed" and row.phase ~= p then
+      scheduler_event("failed", 0, type(st.reason) == "string" and st.reason or nil)
+    end
+    if row.start and row.token == c.live then
+      local elapsed = at - row.start
+      if not row.allocated and (p == "Offered" or p == "Ready") then
+        scheduler_event("allocation", elapsed); row.allocated = true
+      end
+      if not row.userspace and st.userspace == true then
+        scheduler_event("userspace", elapsed); row.userspace = true
+      end
+      if type(st.control) == "table" and st.control.ready == true then
+        scheduler_event("acp", elapsed); row.start = nil
+      elseif p == "Failed" or deleting or p == "Closing" then
+        scheduler_event("incomplete"); row.start = nil
+      end
+    end
+    if (deleting or p == "Closing") and not row.closing then
+      row.start, row.closing, row.token = nil, at, c.live
+    end
+  end
+  phase(c, row, p)
+end
+
 local function removed(resource, old)
+  if resource == BOX and scheduler_event then
+    local c = cell(old.work.cell)
+    phase(c, old, nil)
+    if c.live and old.token == c.live then
+      if old.closing then scheduler_event("shutdown", monotonic() - old.closing) end
+      if old.start then scheduler_event("incomplete") end
+    end
+  end
   old.work.initial = nil
   save(resource .. ":" .. old.work.cell .. "/" .. old.work.origin .. "/" .. old.work.key, nil)
   if resource == PLACEMENT then capacity:release(old.work, false) end
@@ -387,7 +448,13 @@ local function origin_changed(c, n, resource, origin, obj, deleted)
   local row = old or {work = w}
   index[slot], row.seen, row.uid = row, replay, m.uid
   local deleting = (m.deletionTimestamp or "") ~= ""
-  if resource == BOX and not old then save(resource .. ":" .. n .. "/" .. slot, uid) end
+  if resource == BOX then
+    local previous = row.phase
+    if scheduler_event then observe(c, row, obj, deleting) end
+    if not old or previous ~= row.phase then
+      save(resource .. ":" .. n .. "/" .. slot, row.phase and {uid = uid, phase = row.phase} or uid)
+    end
+  end
   if resource == PLACEMENT then
     if c.missing then c.missing[w.id] = nil end
     if spec.phase == "Offered" then
@@ -447,7 +514,7 @@ function restore(k, value)
   local origin, key = split(rest)
   local ns, name = split(key)
   local uid
-  if kind == BOX then uid = value
+  if kind == BOX then uid = type(value) == "table" and value.uid or value
   elseif kind == PLACEMENT then uid = value.sandbox
   else name, uid = split(name) end
   n = tonumber(n)
@@ -455,6 +522,7 @@ function restore(k, value)
   local w = work(c, n, origin, slot, ns, name, uid)
   if kind == BOX then
     c[BOX][slot] = {work = w, uid = uid}
+    if scheduler_event then phase(c, c[BOX][slot], type(value) == "table" and value.phase or "Unknown") end
   elseif kind == PLACEMENT then
     local row = {work = w, uid = value.uid, attempt = value.attempt, dest = value.dest}
     c[PLACEMENT][slot] = row
@@ -487,6 +555,7 @@ end
 
 function lifecycle(resource, n, phase)
   local c = cell(n)
+  if resource == BOX then c.live = phase == "ready" and {} or nil end
   if phase ~= "ready" then
     -- A new token invalidates even a partial replay that disconnected before
     -- the closing bookmark. Retain the previous UID index until then.

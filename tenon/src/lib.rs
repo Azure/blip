@@ -122,6 +122,21 @@ pub mod stats {
     }
 
     impl Hist {
+        pub(crate) fn export(&self, out: &mut String, name: &str) {
+            // Prometheus bounds are inclusive; the stored microsecond bounds are exclusive.
+            let bounds: [f64; 31] = std::array::from_fn(|i| ((1u64 << i) - 1) as f64 / 1e6);
+            let bins = self.buckets.each_ref().map(|b| b.load(Relaxed));
+            tenon_client::metrics::header(out, name, "histogram");
+            tenon_client::metrics::histogram(
+                out,
+                name,
+                "",
+                &bounds,
+                &bins,
+                self.sum_us.load(Relaxed) as f64 / 1e6,
+            );
+        }
+
         const fn new() -> Self {
             Hist { sum_us: AtomicU64::new(0), buckets: [const { AtomicU64::new(0) }; 32] }
         }
@@ -205,6 +220,15 @@ pub mod stats {
     pub static COMPACT: Hist = Hist::new();
     /// An API request, until its response head (a watch: until it starts streaming).
     pub static API: Hist = Hist::new();
+    pub static RESPONSES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    pub static INFLIGHT: AtomicU64 = AtomicU64::new(0);
+
+    pub struct Request;
+    impl Drop for Request {
+        fn drop(&mut self) {
+            INFLIGHT.fetch_sub(1, Relaxed);
+        }
+    }
     // Count only refusals, with no per-request counter or per-UID metric labels.
     pub(crate) static API_RATE_FULL: AtomicU64 = AtomicU64::new(0);
     pub(crate) static API_WATCH_FULL: AtomicU64 = AtomicU64::new(0);
@@ -214,6 +238,7 @@ pub mod stats {
     /// Peer frames dispatched by the reading connection, and those queued for the router.
     pub static DIRECT_FRAMES: AtomicU64 = AtomicU64::new(0);
     pub static ROUTER_FRAMES: AtomicU64 = AtomicU64::new(0);
+    pub static LEADER_UPDATES: AtomicU64 = AtomicU64::new(0);
     /// Mesh pressure before peer admission. Count failed dials (including retries), refused
     /// inbound handshakes, rejected send calls (one per batch), and dropped cell frames.
     pub(crate) static DIAL_FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -1013,6 +1038,17 @@ pub mod coordinator {
         eprintln!("tenon coordinator {id} listening on {listen}, {n} peers, {cells} cells");
         let start = Instant::now();
         let ready: Vec<_> = (0..cells).map(|_| Arc::new(AtomicU64::new(0))).collect();
+        let leases = ready.clone();
+        tenon_client::metrics::serve(move |out| {
+            use std::fmt::Write;
+            tenon_client::metrics::header(out, "tenon_coordinator_ready", "gauge");
+            let now = start.elapsed().as_millis() as u64;
+            for (cell, until) in leases.iter().enumerate() {
+                let ready = now < until.load(Ordering::Relaxed);
+                writeln!(out, "tenon_coordinator_ready{{cell=\"{cell}\"}} {}", u8::from(ready))
+                    .unwrap();
+            }
+        })?;
         if let Some(a) = probes {
             let r = ready.clone();
             health(a, move || {

@@ -352,6 +352,7 @@ async fn guest_read_waiting_for_a_batch_is_recoverable_and_flushes_under_pressur
     ctl.runs.insert(
         key,
         Run {
+            started: Instant::now(),
             id: 1,
             shard,
             alone,
@@ -476,6 +477,7 @@ fn reset_retries_suspended_keys_but_serializes_with_commits() {
         runs.insert(
             key,
             Run {
+                started: Instant::now(),
                 id: 1,
                 shard,
                 job,

@@ -6,6 +6,7 @@ mod controller;
 mod election;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod identity;
+pub mod metrics;
 pub mod proxy;
 mod queue;
 #[doc(hidden)]

@@ -258,6 +258,7 @@ pub(crate) fn reconcile_metadata(pool: &str) -> Result<u64, String> {
 
 impl Reconciler for Pools {
     type Obj = DiskPool;
+    const LABEL: &'static str = "operation=\"diskpool\"";
 
     async fn reconcile(&self, p: &DiskPool) -> Result<Value, String> {
         let pool = p.clone();

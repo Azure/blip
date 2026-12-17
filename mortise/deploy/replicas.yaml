@@ -464,6 +464,14 @@ spec:
       local previous, decision = g.scale.want
       g.scale, decision = scale(g.scale, at, count, limit, reports, c.minimum)
       local want = g.scale.want
+      if replica_sample then
+        local throttled, queued = 0, 0
+        for _, r in ipairs(reports) do
+          if r.throttled then throttled = throttled + 1 end
+          queued = queued + r.ready
+        end
+        g.sample = {want, ready, throttled, queued}
+      end
       -- Keep the deciding round across a status conflict. Only a committed change
       -- gets one best-effort append, independent of readiness and Sandbox churn.
       if previous ~= want then
@@ -509,12 +517,17 @@ spec:
       if k == "tick" then
         queue(k, 10)
         local at = monotonic()
+        local total = {0, 0, 0, 0}
         for _, t in pairs(tenants) do
           for _, g in pairs(t.groups) do
+            if g.sample and g.controller and synced(t) then
+              for i, n in ipairs(g.sample) do total[i] = total[i] + n end
+            end
             if g.retry and at >= g.retry then g.retry = nil end
             push(g)
           end
         end
+        if replica_sample then replica_sample(total, loading == 0) end
         return
       end
       local t = assigned[k]

@@ -17,6 +17,7 @@ pub const FINALIZER: &str = "compute.tenon.io/blip";
 
 pub trait Reconciler: Send + Sync + 'static {
     type Obj: Resource;
+    const LABEL: &'static str;
     /// Converges the host to a live object. Ok is its new status; Err becomes phase Failed.
     fn reconcile(&self, obj: &Self::Obj) -> impl Future<Output = Result<Value, String>> + Send;
     /// Removes what reconcile made on the host. The finalizer is dropped once this succeeds.
@@ -111,7 +112,15 @@ async fn handle<R: Reconciler>(
         }
         Finalizer::Live => {}
     }
-    let status = match (r.reconcile(obj).await, host) {
+    let start = std::time::Instant::now();
+    let result = r.reconcile(obj).await;
+    tenon_client::metrics::observe("blip_reconcile_duration_seconds", R::LABEL, start.elapsed());
+    tenon_client::metrics::add(
+        "blip_reconcile_errors_total",
+        R::LABEL,
+        result.is_err().into(),
+    );
+    let status = match (result, host) {
         (Ok(s), _) => s,
         (Err(e), None) => json!({"phase": "Failed", "message": e}),
         (Err(e), Some(h)) => json!({"hosts": {h: {"phase": "Failed", "message": e}}}),

@@ -151,6 +151,7 @@ pub struct Vms {
 
 impl Reconciler for Vms {
     type Obj = Vm;
+    const LABEL: &'static str = "operation=\"vm\"";
 
     async fn reconcile(&self, vm: &Vm) -> Result<Value, String> {
         let dir = self.dir.join(&vm.metadata.uid);
@@ -365,6 +366,11 @@ impl Vm {
         self.metadata.namespace == key.0 && self.spec.disks.iter().any(|d| d.volume == key.1)
     }
 
+    pub fn running(&self) -> Option<(u64, u64)> {
+        let r = &self.spec.resources;
+        (self.status["phase"] == "Running").then_some((r.cpus.into(), r.memory_mib << 20))
+    }
+
     pub fn uses_interface(&self, key: &Key) -> bool {
         self.metadata.namespace == key.0 && self.spec.networks.iter().any(|n| n.interface == key.1)
     }
@@ -506,6 +512,7 @@ async fn converge(
         return Ok(Some("VMM to report its state"));
     }
     let fresh = plan == Action::Start;
+    let started = Instant::now();
     if fresh {
         for i in &nets {
             if !cx.ifaces.prepared(i).await {
@@ -582,7 +589,10 @@ async fn converge(
             drop(attach);
         }
         if fresh {
-            ch(&sock, Method::PUT, "vm.boot", None).await?;
+            let boot = ch(&sock, Method::PUT, "vm.boot", None).await;
+            tenon_client::metrics::add("blip_vm_boot_errors_total", "", boot.is_err().into());
+            boot?;
+            tenon_client::metrics::observe("blip_vm_boot_duration_seconds", "", started.elapsed());
         }
     }
     Ok(None)
@@ -810,6 +820,7 @@ async fn stop_vmm(dir: &Path, grace: Duration, limit: Duration) -> io::Result<()
         let mut killed = false;
         while !exited(&fd)? {
             if start.elapsed() >= limit {
+                tenon_client::metrics::add("blip_vm_stop_timeouts_total", "", 1);
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "VMM did not exit"));
             }
             if !killed && (grace.is_zero() || start.elapsed() >= Duration::from_secs(5)) {
@@ -820,6 +831,15 @@ async fn stop_vmm(dir: &Path, grace: Duration, limit: Duration) -> io::Result<()
             }
             sleep(Duration::from_millis(20)).await;
         }
+        tenon_client::metrics::add(
+            "blip_vm_stops_total",
+            if killed {
+                "result=\"killed\""
+            } else {
+                "result=\"exited\""
+            },
+            1,
+        );
     }
     use io::ErrorKind::{ConnectionRefused, NotFound};
     match timeout(Duration::from_secs(1), UnixStream::connect(&sock)).await? {

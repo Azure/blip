@@ -226,6 +226,8 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let mut on_host = None;
     let mut net_task = None;
     let mut wake_vm = None;
+    let mut compute = None;
+    let inventory = hosts.clone();
     if let Some(bin) = bin {
         let selector = format!("{PROVIDER}=cloud-hypervisor,{on_node}");
         let vms = Controller::new(
@@ -269,6 +271,7 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         };
         initial_sync(&startup, "virtualmachines", vms.cache.inf.synced()).await;
         initial_sync(&startup, "networkinterfaces", ifaces.cache.inf.synced()).await;
+        compute = Some((vms.cache.inf.clone(), ifaces.cache.inf.clone()));
         let identity = guest::Proxy::new(client.clone(), relay, config.servers);
         let vm_loop = vm::Vms {
             local: local.clone(),
@@ -312,6 +315,92 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         wake_vm = Some(vms.cache.kick_matching(vm::Vm::uses_volume));
         tokio::spawn(vms.run(vm_loop, workers, resync, vec![]));
     }
+    let disks = pools.cache.inf.clone();
+    let vols = volumes.cache.inf.clone();
+    let snaps = snapshots.cache.inf.clone();
+    let local = (String::new(), node.clone());
+    if compute.is_some() {
+        tenon_client::metrics::register_time("blip_vm_boot_duration_seconds", "");
+    }
+    tenon_client::metrics::serve(move |out| {
+        use tenon_client::metrics::gauge;
+        let ready = !host::displaced()
+            && inventory
+                .get(&local)
+                .is_some_and(|h| h.status["ready"] == true);
+        gauge(out, "blip_host_ready", u8::from(ready));
+        let (mut capacity, mut free, mut healthy) = (0, 0, 0);
+        let keys = disks.keys();
+        for p in keys.iter().filter_map(|k| disks.get(k)) {
+            capacity += p.status["sizeGiB"].as_u64().unwrap_or(0) << 30;
+            if p.status["phase"] == "Ready" {
+                healthy += 1;
+                free += p.status["freeMiB"].as_u64().unwrap_or(0) << 20;
+            }
+        }
+        gauge(out, "blip_diskpools", keys.len());
+        gauge(out, "blip_diskpools_ready", healthy);
+        gauge(out, "blip_diskpool_capacity_bytes", capacity);
+        gauge(out, "blip_diskpool_available_bytes", free);
+        let keys = vols.keys();
+        gauge(out, "blip_volumes", keys.len());
+        gauge(
+            out,
+            "blip_volumes_ready",
+            keys.iter()
+                .filter_map(|k| vols.get(k))
+                .filter(|v| v.status["phase"] == "Ready")
+                .count(),
+        );
+        let (mut ready, mut failed, mut hydrating) = (0, 0, 0);
+        let (mut degraded, mut unavailable, mut copying) = (0, 0, 0);
+        for s in snaps.keys().iter().filter_map(|k| snaps.get(k)) {
+            match s.status["striping"]["phase"].as_str() {
+                Some("Degraded") => degraded += 1,
+                Some("Unavailable") => unavailable += 1,
+                _ => (),
+            }
+            match s.status["hosts"][&local.1]["phase"].as_str() {
+                Some("Ready" | "Stored") => ready += 1,
+                Some("Copying") => copying += 1,
+                Some("Failed") => failed += 1,
+                Some("Hydrating") => hydrating += 1,
+                _ => (),
+            }
+        }
+        gauge(out, "blip_snapshot_replicas_ready", ready);
+        gauge(out, "blip_snapshot_replicas_failed", failed);
+        gauge(out, "blip_snapshot_replicas_hydrating", hydrating);
+        gauge(out, "blip_snapshot_replicas_copying", copying);
+        gauge(out, "blip_stripes_degraded", degraded);
+        gauge(out, "blip_stripes_unavailable", unavailable);
+        if let Some((vms, ifaces)) = &compute {
+            gauge(
+                out,
+                "blip_network_routes",
+                net::ROUTES.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            let (mut running, mut cpu, mut ram) = (0, 0u64, 0u64);
+            for (c, m) in vms.keys().iter().filter_map(|k| vms.get(k)?.running()) {
+                running += 1;
+                cpu += c;
+                ram += m;
+            }
+            gauge(out, "blip_vm_running", running);
+            gauge(out, "blip_vm_allocated_cpus", cpu);
+            gauge(out, "blip_vm_allocated_memory_bytes", ram);
+            let keys = ifaces.keys();
+            gauge(out, "blip_interfaces", keys.len());
+            gauge(
+                out,
+                "blip_interfaces_ready",
+                keys.iter()
+                    .filter_map(|k| ifaces.get(k))
+                    .filter(|i| i.status["phase"] == "Ready")
+                    .count(),
+            );
+        }
+    })?;
     // Host changes in this tenant affect replica placement. Only a local
     // session change invalidates VM reports.
     let replicas = snapshots.cache.kick.clone();

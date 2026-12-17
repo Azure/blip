@@ -432,6 +432,8 @@ async fn run_node(args: &[String]) -> Result<(), Box<dyn Error>> {
     api.shutting_down = shutting_down;
     api.peer_advertise = advertise;
     let api = Arc::new(api);
+    let metrics = api.clone();
+    tenon_client::metrics::serve(move |out| metrics.metrics(out))?;
     let _ = stats_api.set(api.clone());
     api_ready.store(true, Ordering::Release);
     eprintln!("tenon node listening on https://{listen}");
@@ -520,7 +522,11 @@ async fn run_node(args: &[String]) -> Result<(), Box<dyn Error>> {
                 let slot = Box::new_uninit();
                 let route = async move {
                     let t = std::time::Instant::now();
+                    tenon::stats::INFLIGHT.fetch_add(1, Ordering::Relaxed);
+                    let _inflight = tenon::stats::Request;
                     let resp = api::route_authenticated(&api, ident, proxy, req).await;
+                    let class = usize::from(resp.status().as_u16() / 100).min(5);
+                    tenon::stats::RESPONSES[class].fetch_add(1, Ordering::Relaxed);
                     tenon::stats::API.since(t);
                     // The Arc lives until the body is dropped: a watch's body outlives `route`.
                     let body = resp.map(|b| {

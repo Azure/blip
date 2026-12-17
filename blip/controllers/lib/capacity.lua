@@ -173,6 +173,20 @@ function new_capacity(fabric, shard, count, wake, available)
     end
   end
 
+  -- Every scheduler sees the same pools. Only shard zero reports their inventory.
+  function capacity:inventory(g)
+    local at = monotonic()
+    g.parked, g.claimed, g.backlog, g.healthy = 0, 0, 0, 0
+    for _, d in pairs(destinations) do
+      for _, s in pairs(d.pools) do
+        if s.parked and s.deadline > at then
+          g.parked, g.claimed = g.parked + s.parked, g.claimed + s.claimed
+          g.backlog, g.healthy = g.backlog + s.backlog, g.healthy + 1
+        end
+      end
+    end
+  end
+
   function capacity:pool(uid, obj, deleted)
     local d, m = destinations[uid], obj.metadata or obj
     local s = d and m.namespace == "default" and d.pools[m.name]

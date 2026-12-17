@@ -502,7 +502,13 @@ fn connect_locked(
     let ready = |addr: &str| {
         let devices = discover(&nqn, stripe, true, scan)?.ok_or("controller disappeared")?;
         let message = format!("{} connected via {} ({addr})", devices.0, devices.2);
+        let label = if devices.2 == "rdma" {
+            "transport=\"rdma\""
+        } else {
+            "transport=\"tcp\""
+        };
         let files = open(devices)?;
+        tenon_client::metrics::add("blip_nvme_connections_total", label, 1);
         eprintln!("blip: {nqn}: {message}");
         Ok(files)
     };
@@ -533,6 +539,11 @@ fn try_paths<T>(
         }
         match ready(&addr) {
             Ok(files) => {
+                tenon_client::metrics::add(
+                    "blip_nvme_fallbacks_total",
+                    "",
+                    u64::from(!errors.is_empty()),
+                );
                 for e in errors {
                     eprintln!("blip: {e}");
                 }
@@ -544,6 +555,7 @@ fn try_paths<T>(
             }
         }
     }
+    tenon_client::metrics::add("blip_nvme_failures_total", "", 1);
     Err(errors.join("; "))
 }
 

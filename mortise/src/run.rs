@@ -640,20 +640,26 @@ impl Program for Lua {
         q: &mut Effects,
     ) -> Result<Step, Failure> {
         let script = self.script.as_ref().unwrap();
-        let Some(t) = &mut self.timings else {
+        if self.timings.is_none() && !tenon_client::metrics::enabled() {
             return Self::step(script, job, reply, q);
-        };
+        }
         let start = Instant::now();
         if let Some(at) = job.yielded.take() {
-            t.wait = t.wait.max(start - at);
-            t.reads += 1;
-            if matches!(&reply, Some(Err(e)) if e.code == 409) {
-                t.conflicts += 1;
+            tenon_client::metrics::observe("mortise_read_wait_duration_seconds", "", start - at);
+            if let Some(t) = &mut self.timings {
+                t.wait = t.wait.max(start - at);
+                t.reads += 1;
+                if matches!(&reply, Some(Err(e)) if e.code == 409) {
+                    t.conflicts += 1;
+                }
             }
         }
         let result = Self::step(script, job, reply, q);
         let end = Instant::now();
-        t.callback(end - start);
+        tenon_client::metrics::observe("mortise_lua_execution_duration_seconds", "", end - start);
+        if let Some(t) = &mut self.timings {
+            t.callback(end - start);
+        }
         if matches!(result, Ok(Step::Read(_) | Step::Pending)) {
             job.yielded = Some(end);
         }

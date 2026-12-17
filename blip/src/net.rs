@@ -12,6 +12,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -140,6 +141,7 @@ struct Plan {
 // which even a VMM closing a persistent tap needs. Keep link deletions out of
 // Blip's nft transactions and queue them here rather than behind RTNL.
 pub static TEARDOWN: Mutex<()> = Mutex::const_new(());
+pub static ROUTES: AtomicUsize = AtomicUsize::new(0);
 
 pub enum Mode {
     Fabric(crate::fabric::Grants),
@@ -188,7 +190,19 @@ impl Net {
             if crate::host::displaced() {
                 return;
             }
-            if let Err(e) = self.apply(&key, force, changed, &mut last).await {
+            let start = std::time::Instant::now();
+            let result = self.apply(&key, force, changed, &mut last).await;
+            tenon_client::metrics::observe(
+                "blip_network_apply_duration_seconds",
+                "",
+                start.elapsed(),
+            );
+            tenon_client::metrics::add(
+                "blip_network_apply_errors_total",
+                "",
+                result.is_err().into(),
+            );
+            if let Err(e) = result {
                 eprintln!("blip: network: {e}");
             }
         }
@@ -255,6 +269,7 @@ impl Net {
             // A failed apply may have changed some routes. Retry from live state.
             let previous = last.take().filter(|_| !force);
             tokio::task::block_in_place(|| apply(&next, previous.as_ref(), private))?;
+            ROUTES.store(next.plan.routes.len(), Ordering::Relaxed);
             *last = Some(next);
         }
         drop(guard);

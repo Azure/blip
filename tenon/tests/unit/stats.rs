@@ -1,4 +1,18 @@
 mod tests {
+    #[test]
+    fn prometheus_bounds_are_inclusive_and_cumulative() {
+        let hist = super::Hist::new();
+        for us in [0, 1, 2, 3, 4, 1 << 32] {
+            hist.record(std::time::Duration::from_micros(us));
+        }
+        let mut out = String::new();
+        hist.export(&mut out, "test_seconds");
+        assert!(out.contains("test_seconds_bucket{le=\"0\"} 1\n"));
+        assert!(out.contains("test_seconds_bucket{le=\"0.000003\"} 4\n"));
+        assert!(out.contains("test_seconds_bucket{le=\"+Inf\"} 6\n"));
+        assert!(out.contains("test_seconds_count{} 6\n"));
+    }
+
     use super::*;
 
     #[test]

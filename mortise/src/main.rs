@@ -55,6 +55,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         };
         return run::guest::run(Config::load(path)?).await;
     }
+    tenon_client::metrics::serve(fleet::metrics)?;
     let mut name = String::new();
     let mut extensions = None;
     let (mut heartbeat, mut writes, mut reconciles) = (10, 32, 1024);

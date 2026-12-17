@@ -334,6 +334,7 @@ pub trait Program {
 }
 
 struct Run<J> {
+    started: Instant,
     id: u64,
     shard: u32,
     job: Option<J>,
@@ -677,6 +678,7 @@ impl<P: Program> Drop for Ctl<P> {
 
 impl<P: Program> Ctl<P> {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Msg>, home_epoch: Option<u64>) {
+        let worker = crate::metrics::worker();
         let mut tick = interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut mask = self.reshard(home_epoch);
@@ -736,6 +738,18 @@ impl<P: Program> Ctl<P> {
                 self.unblock();
             }
             if ticked {
+                if let Some(worker) = &worker {
+                    worker.update(crate::metrics::Work {
+                        queued: self.queue.keys.len().saturating_sub(self.runs.len()),
+                        running: self.runs.len(),
+                        oldest: self
+                            .queue
+                            .next()
+                            .map_or(0., |at| at.elapsed().as_secs_f64()),
+                        failures: self.failing.len(),
+                        shards: self.shards.len(),
+                    });
+                }
                 self.tick();
             }
             self.work();
@@ -775,6 +789,7 @@ impl<P: Program> Ctl<P> {
                 if self.shards.get(&s).is_some_and(|sh| sh.epoch == epoch) {
                     let id = format!("watch {} in shard {s}", self.watches[w].name);
                     if let Some(error) = error {
+                        crate::metrics::add("mortise_watch_errors_total", "mode=\"keyed\"", 1);
                         self.record(id, s, error);
                     } else {
                         self.failing.remove(&id);
@@ -1213,6 +1228,7 @@ impl<P: Program> Ctl<P> {
                 }
             };
             let run = Run {
+                started: Instant::now(),
                 id: self.ids,
                 shard,
                 job: Some(job),
@@ -1432,7 +1448,21 @@ impl<P: Program> Ctl<P> {
     }
 
     fn finish(&mut self, key: &str, d: Done) {
-        self.runs.remove(key);
+        if let Some(run) = self.runs.remove(key) {
+            crate::metrics::observe(
+                "mortise_reconcile_duration_seconds",
+                "mode=\"keyed\"",
+                run.started.elapsed(),
+            );
+        }
+        let result = match &d {
+            Done::Ok => "mode=\"keyed\",result=\"ok\"",
+            Done::Failed(_) => "mode=\"keyed\",result=\"failed\"",
+            Done::Unknown(_) => "mode=\"keyed\",result=\"unknown\"",
+            Done::Conflict(_) => "mode=\"keyed\",result=\"conflict\"",
+            Done::Transient(_) => "mode=\"keyed\",result=\"transient\"",
+        };
+        crate::metrics::add("mortise_reconciles_total", result, 1);
         let Some(s) = self.queue.finish(key, &d) else {
             return;
         };

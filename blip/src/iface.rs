@@ -312,6 +312,7 @@ impl Ifaces {
 
 impl Reconciler for Ifaces {
     type Obj = Iface;
+    const LABEL: &'static str = "operation=\"interface\"";
 
     async fn reconcile(&self, i: &Iface) -> Result<Value, String> {
         let (tap, mac) = (&tap(&i.metadata.uid), &i.spec.mac);

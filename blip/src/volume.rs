@@ -102,6 +102,7 @@ fn stripe_backing(
 
 impl Reconciler for Volumes {
     type Obj = Volume;
+    const LABEL: &'static str = "operation=\"volume\"";
 
     async fn reconcile(&self, v: &Volume) -> Result<Value, String> {
         let (s, uid) = (&v.spec, v.metadata.uid.clone());
@@ -378,7 +379,13 @@ impl Reconciler for Volumes {
                     }
                 };
                 let src = if stripe.is_some() { from } else { path(&from) };
+                let start = std::time::Instant::now();
                 let (copied, d) = hydrate(thin, &name, &uid, &src, demand)?;
+                tenon_client::metrics::observe(
+                    "blip_volume_hydrate_duration_seconds",
+                    "",
+                    start.elapsed(),
+                );
                 if copied < 100 {
                     if !writable_ready(thin, &d.pool, source_pool.as_deref()) {
                         return pending("waiting for the disk pool".into());

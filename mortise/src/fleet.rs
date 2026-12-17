@@ -2,6 +2,7 @@
 //! cut of all feeds, the script's projection and the keyed work, including
 //! suspended coroutines. Request handlers instead run on every listener.
 mod checkpoint;
+mod scheduler;
 use crate::aggregate::{self, Event};
 use crate::lua::{OPTS, Script, json, unix};
 use crate::{http, run as controller, scoped};
@@ -9,11 +10,13 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use checkpoint::{Journal, Rows};
 use mlua::{Error, Function, Lua, LuaSerdeExt, Result, Table, Value};
 use ring::digest::{SHA256, digest};
+pub use scheduler::metrics;
 use serde_json::{Map, Value as Json};
 use std::collections::{HashMap, HashSet};
 use std::future::pending;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tenon_client::metrics;
 use tenon_client::{
     Client, Meta, Object, WatchPartition,
     runtime::{KeyQueue, Lease, Runtime},
@@ -527,6 +530,8 @@ async fn instance(
             Ok(())
         })?,
     )?;
+    let _monitor = scheduler::install(&lua, &runtime.name, &plan.settings)?;
+    let _replicas = scheduler::replicas(&lua, &runtime.name)?;
     globals.set("settings", lua.to_value_with(&plan.settings, OPTS)?)?;
     budget.reset();
     lua.load(script).set_name(&runtime.name).exec()?;
@@ -668,6 +673,7 @@ async fn instance(
         );
     }
     let mut jobs = JoinSet::new();
+    let worker = metrics::worker();
     let mut tick = time::interval(Duration::from_secs(1));
     let mut failures = HashMap::new();
     loop {
@@ -680,6 +686,14 @@ async fn instance(
             Some(done) = saving.join_next() => journal = Some(done.map_err(Error::external)??),
             _ = tick.tick() => {
                 reporter.status(u64::MAX, &failures);
+                if let Some(worker) = &worker {
+                    let keys = queue.keys.lock().unwrap();
+                    worker.update(metrics::Work {
+                        queued: keys.waiting.len(), running: keys.running.len(),
+                        oldest: keys.waiting.values().copied().reduce(f64::min).map_or(0., |at| (unix() - at).max(0.)),
+                        failures: failures.len(), shards: 0,
+                    });
+                }
                 if let Some(j) = journal.take() {
                     // This task and all Lua coroutines share one current-thread
                     // worker. No callback can interleave this synchronous cut.
@@ -695,6 +709,9 @@ async fn instance(
             Some(message @ (index, cursor, _)) = rx.recv() => {
                 let input = &mut streams[index];
                 let (name, cell) = (input.name, input.cell);
+                if matches!(&message.2, Event::Disconnected) {
+                    metrics::add("mortise_watch_errors_total", "mode=\"fleet\"", 1);
+                }
                 let deliver = |tenant: &str, obj: &Object, deleted| -> Result<()> {
                     if let Some(f) = &changed {
                         budget.reset();
@@ -716,7 +733,10 @@ async fn instance(
                     let Some(key) = keys.pop() else { break };
                     let (budget, f) = (budget.clone(), reconcile.clone());
                     jobs.spawn(async move {
+                        let start = Instant::now();
                         let result = budget.drive(f.call_async::<()>(key.clone())).await;
+                        metrics::observe("mortise_reconcile_duration_seconds", "mode=\"fleet\"", start.elapsed());
+                        metrics::add("mortise_reconciles_total", if result.is_ok() {"mode=\"fleet\",result=\"ok\""} else {"mode=\"fleet\",result=\"failed\""}, 1);
                         (key, result.map_err(|e| e.to_string()))
                     });
                 }

@@ -514,6 +514,7 @@ impl Snapshots {
 
 impl Reconciler for Snapshots {
     type Obj = Snapshot;
+    const LABEL: &'static str = "operation=\"snapshot\"";
 
     async fn reconcile(&self, s: &Snapshot) -> Result<Value, String> {
         let (m, node) = (&s.metadata, self.node.clone());
@@ -603,8 +604,14 @@ impl Reconciler for Snapshots {
                         ));
                     };
                     let new = format!("{st}.new");
+                    let start = std::time::Instant::now();
                     thin.create(&new, &d, Some(&vst))?;
                     thin.rename(&new, &st)?;
+                    tenon_client::metrics::observe(
+                        "blip_snapshot_capture_duration_seconds",
+                        "",
+                        start.elapsed(),
+                    );
                     Ok(entry(&node, "Pending", ""))
                 })
                 .await;

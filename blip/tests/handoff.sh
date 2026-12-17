@@ -29,7 +29,8 @@ tenon_wait "$tmp" "$addr" "$pid"
 PYTHONPATH=deploy:../tenon/scripts python3 -B - "$tmp" "$port" "$MORTISE_BIN" <<'PY'
 from contextlib import contextmanager
 from pathlib import Path
-import json, subprocess, sys, time
+import json, os, subprocess, sys, time
+from urllib.request import urlopen
 from sandboxes import CUSTOMER_TYPES, HOST_TYPES, manifests
 from tenants import connection, events, namespaces, registration, request, scope, tenants, transactions, trds
 
@@ -128,9 +129,12 @@ for dest in (east, west):
     streams[dest] = c.getresponse()
     assert streams[dest].status == 200 and not list(events(streams[dest]))
 
+metrics = os.environ.get('HANDOFF_METRICS_PORT')
+
 @contextmanager
-def racing():
-    worker = subprocess.Popen([binary, '--name', 'm1', '--heartbeat', '2s', '--config', tmp + '/m1.toml'])
+def racing(instrument=False):
+    env = dict(os.environ, BLIP_METRICS_PORT=metrics) if instrument and metrics else None
+    worker = subprocess.Popen([binary, '--name', 'm1', '--heartbeat', '2s', '--config', tmp + '/m1.toml'], env=env)
     try:
         yield
         assert worker.poll() is None, 'Mortise exited'
@@ -226,12 +230,26 @@ with racing():
 # A recovered destination and new capacity cannot replace a once-Ready Sandbox.
 call(east, path, {'status': {'phase': 'Ready'}}, 'PATCH')
 prefer(east)
-with racing():
+with racing(instrument=True):
     assert wait('Failed', east)['uid'] == third['uid']
     assert call(origin, 'sandboxes/one')['status'] == loss
     call(origin, 'sandboxes/one', method='DELETE')
     wait('Gone')
     assert not call(east, 'sandboxattempts')['items']
+
+    if metrics:
+        def observed(sample):
+            deadline = time.monotonic() + 10
+            while True:
+                with urlopen('http://127.0.0.1:' + metrics + '/metrics') as r:
+                    text = r.read().decode()
+                if sample in text.splitlines():
+                    return
+                assert time.monotonic() < deadline, (sample, text)
+                time.sleep(.1)
+        observed('blip_scheduler_parked{shard="0"} 10')
+        observed('blip_sandbox_requests_total{} 0')  # no starts from cold replay
+        time.sleep(2)  # scrape the baseline
 
     # A pre-Ready failure can release attached disks. Simulate the pool
     # saving both before removing the claim. Neither backing may be reused.
@@ -264,6 +282,16 @@ with racing():
     restored = wait('Offered', west)
     assert call(west, 'virtualmachineclaims/' + restored['name'])['spec']['disks'] == [
         dict(name=d['name'], snapshot=d['save']) for d in (root_disk, work_disk)]
+    if metrics:
+        call(west, 'virtualmachineclaims/' + restored['name'], {'status': dict(
+            phase='Ready', address='10.60.2.10', node='west', virtualMachine='vm', userspace=True)}, 'PATCH')
+        wait('Ready', west)
+        call(origin, 'sandboxes/one', {'status': {'control': {'ready': True}}}, 'PATCH')
+        observed('blip_sandbox_startup_duration_seconds_count{stage="acp"} 1')
+        observed('blip_sandbox_startup_duration_seconds_count{stage="userspace"} 1')
+        observed('blip_sandbox_startup_duration_seconds_count{stage="allocation"} 2')
+        time.sleep(2)
+        call(origin, 'sandboxes/one', {'status': {'control': None}}, 'PATCH')
     call(origin, 'sandboxes/one', method='DELETE')
     wait('Gone')
     for name, disk in [('saved', root_disk), ('repo-v1', work_disk)]:

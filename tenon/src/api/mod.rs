@@ -271,6 +271,126 @@ impl Api {
         })
     }
 
+    pub fn metrics(&self, out: &mut String) {
+        use crate::stats::*;
+        use std::fmt::Write;
+        use std::sync::atomic::Ordering::Relaxed;
+        use tenon_client::metrics::header;
+
+        for (name, hist) in [
+            ("tenon_api_request_duration_seconds", &API),
+            ("tenon_fsync_duration_seconds", &FSYNC),
+            ("tenon_wal_sync_duration_seconds", &WAL_SYNC),
+            ("tenon_sst_sync_duration_seconds", &SST_SYNC),
+            ("tenon_manifest_sync_duration_seconds", &MANIFEST_SYNC),
+            ("tenon_dir_sync_duration_seconds", &DIR_SYNC),
+            ("tenon_core_loop_duration_seconds", &CORE_LOOP),
+            ("tenon_core_flush_duration_seconds", &CORE_FLUSH),
+            ("tenon_next_grant_duration_seconds", &NEXT_GRANT),
+            ("tenon_maintenance_duration_seconds", &MAINTAIN),
+            ("tenon_compaction_duration_seconds", &COMPACT),
+        ] {
+            hist.export(out, name);
+        }
+        for (name, counter) in [
+            ("tenon_api_inflight_requests", &INFLIGHT),
+            ("tenon_disk_available_bytes", &DISK_AVAILABLE_BYTES),
+            ("tenon_disk_reserve_bytes", &DISK_RESERVE_BYTES),
+            ("tenon_disk_sample_errors_total", &DISK_SAMPLE_ERRORS),
+            ("tenon_disk_refused_total", &DISK_REFUSED),
+            ("tenon_router_frames_total", &ROUTER_FRAMES),
+            ("tenon_direct_frames_total", &DIRECT_FRAMES),
+            ("tenon_leader_updates_total", &LEADER_UPDATES),
+            ("tenon_peer_dial_failures_total", &DIAL_FAILURES),
+        ] {
+            header(out, name, if name.ends_with("_total") { "counter" } else { "gauge" });
+            writeln!(out, "{name} {}", counter.load(Relaxed)).unwrap();
+        }
+        header(out, "tenon_api_requests_total", "counter");
+        for (class, n) in RESPONSES.iter().enumerate().skip(1) {
+            writeln!(out, "tenon_api_requests_total{{class=\"{class}xx\"}} {}", n.load(Relaxed))
+                .unwrap();
+        }
+        header(out, "tenon_api_admission_refused_total", "counter");
+        for (reason, n) in [
+            ("rate", &API_RATE_FULL),
+            ("watches", &API_WATCH_FULL),
+            ("tenant_queue", &API_LANE_FULL),
+            ("shared_queue", &API_QUEUE_FULL),
+            ("expired", &API_QUEUE_EXPIRED),
+        ] {
+            writeln!(
+                out,
+                "tenon_api_admission_refused_total{{reason=\"{reason}\"}} {}",
+                n.load(Relaxed)
+            )
+            .unwrap();
+        }
+        header(out, "tenon_peer_refused_total", "counter");
+        for (reason, n) in [
+            ("read", &PEER_REFUSED[0]),
+            ("scan", &PEER_REFUSED[1]),
+            ("write", &PEER_REFUSED[2]),
+            ("handshake", &HANDSHAKE_FULL),
+            ("oversize", &SEND_OVERSIZE),
+            ("bytes", &SEND_BYTES_FULL),
+            ("queue", &SEND_QUEUE_FULL),
+            ("cell", &CELL_FULL),
+        ] {
+            writeln!(out, "tenon_peer_refused_total{{reason=\"{reason}\"}} {}", n.load(Relaxed))
+                .unwrap();
+        }
+        header(out, "tenon_storage_written_bytes_total", "counter");
+        for (operation, n) in
+            ["wal", "flush", "l0", "tier", "rewrite"].into_iter().zip(&STORE_BYTES)
+        {
+            writeln!(
+                out,
+                "tenon_storage_written_bytes_total{{operation=\"{operation}\"}} {}",
+                n.load(Relaxed)
+            )
+            .unwrap();
+        }
+        for (cell, c) in self.cells.iter().enumerate() {
+            let mut emit = |name: &str, value: u64| {
+                if cell == 0 {
+                    header(out, name, if name.ends_with("_total") { "counter" } else { "gauge" });
+                }
+                writeln!(out, "{name}{{cell=\"{cell}\"}} {value}").unwrap();
+            };
+            emit("tenon_cell_ready", c.ready().into());
+            emit("tenon_cell_stalled", c.store.stalled().into());
+            emit("tenon_cell_requests_total", c.requests.0.load(Relaxed));
+            emit("tenon_api_watches", c.watches.open() as u64);
+            let latest = c.store.latest();
+            emit("tenon_cell_watermark", latest);
+            if let Some(lag) = c.watches.lag(latest) {
+                emit("tenon_api_watch_lag_revisions", lag);
+            }
+            if let Some(u) = c.store.cell_usage() {
+                emit("tenon_cell_objects", u.objects.max(0) as u64);
+                emit("tenon_cell_storage_bytes", u.bytes.max(0) as u64);
+            }
+            if let Some(state) = c.store.state() {
+                let groups = &state.groups;
+                emit("tenon_replication_groups", groups.len() as u64);
+                emit(
+                    "tenon_replication_leaders",
+                    groups.iter().filter(|g| g.leader == c.store.id()).count() as u64,
+                );
+                emit(
+                    "tenon_replication_skipped_groups",
+                    groups.iter().filter(|g| g.skip.0 > 0).count() as u64,
+                );
+                emit(
+                    "tenon_replication_recovering_groups",
+                    groups.iter().filter(|g| !g.new.is_empty() || !g.prev.is_empty()).count()
+                        as u64,
+                );
+            }
+        }
+    }
+
     pub fn stats(&self) -> Value {
         let mut tenants = vec![0usize; self.cells.len()];
         for t in self.registry().borrow().tenants.values() {

@@ -118,6 +118,39 @@ end
 assert(not pcall(start, {workers = 0}))
 assert(not pcall(start, {shard = 2, count = 2}))
 do
+  local e, events = start({workers=4}, true), {}
+  function e.scheduler_event(event, seconds)
+    if event == "attempt" then return end
+    assert(events[event] == nil, "duplicate " .. event)
+    events[event] = seconds or true
+  end
+  local phases
+  function e.scheduler_sample(_, cells) phases = cells[1] end
+  e.lifecycle(BOX, 1, "reset")
+  e.box("existing")
+  e.lifecycle(BOX, 1, "ready")
+  assert(not events.requested)
+  e.box("new")
+  local o = object("new", "new")
+  e.run(0.025)
+  o.status = {phase="Offered"}
+  e.changed(BOX, 1, "a", o, false)
+  e.run(0.25)
+  o.status = {phase="Ready", userspace=true, control={ready=true}}
+  e.changed(BOX, 1, "a", o, false)
+  e.changed(BOX, 1, "a", o, false)
+  e.run(1)
+  assert(events.requested and events.allocation == 0.025 and events.acp == 0.275 and events.userspace == events.acp)
+  assert(phases.Ready == 1 and phases.Offered == 0 and phases.Pending == 1)
+  events = {}
+  e.box("gap")
+  e.lifecycle(BOX, 1, "disconnected")
+  e.lifecycle(BOX, 1, "ready")
+  o.metadata = object("gap", "gap").metadata
+  e.changed(BOX, 1, "a", o, false)
+  assert(events.requested and not events.allocation and not events.acp)
+end
+do
   -- Transfer idle routes, exact deleted UIDs, pending work and pool expiry.
   -- A resume has no replacement set: unchanged Sandboxes must not run again.
   local rows = {}

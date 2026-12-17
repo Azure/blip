@@ -95,8 +95,10 @@ async fn fetch_in(
     let flight = flight(&cached);
     let mut active = flight.lock().await;
     if link.exists() || active.link(&cached, &link, &sha)? {
+        tenon_client::metrics::add("blip_boot_cache_requests_total", "result=\"hit\"", 1);
         return Ok(link.to_string_lossy().into());
     }
+    tenon_client::metrics::add("blip_boot_cache_requests_total", "result=\"miss\"", 1);
     if let Some((url, error)) = &active.failed
         && url == &f.url
     {
