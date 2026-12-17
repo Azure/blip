@@ -20,6 +20,16 @@ def grant(scope, role, principal, kind='ServicePrincipal'):
        '--assignee-object-id', principal, '--assignee-principal-type', kind)
 
 
+def destination(workspace, identity, read=get):
+    ingestion = workspace['properties']['defaultIngestionSettings']
+    dcr = read(ingestion['dataCollectionRuleResourceId'], '2023-03-11')
+    dce = read(ingestion['dataCollectionEndpointResourceId'], '2023-03-11')
+    endpoint = dce['properties']['metricsIngestion']['endpoint'].rstrip('/')
+    stream = f"{endpoint}/dataCollectionRules/{dcr['properties']['immutableId']}/streams/Microsoft-PrometheusMetrics"
+    return dict(identity_id=identity['id'], client_id=identity['properties']['clientId'],
+                write_url=stream + '/api/v1/write?api-version=2023-04-24')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--group', required=True, help='existing monitoring resource group')
@@ -43,21 +53,16 @@ def main():
     amw = get(base + 'Microsoft.Monitor/accounts/' + args.name, '2023-04-03')
     grafana = get(base + 'Microsoft.Dashboard/grafana/' + (args.grafana or args.name), '2025-08-01')
     identity = get(base + 'Microsoft.ManagedIdentity/userAssignedIdentities/' + args.name + '-metrics', '2023-01-31')
-    ingestion = amw['properties']['defaultIngestionSettings']
-    dcr = get(ingestion['dataCollectionRuleResourceId'], '2023-03-11')
-    dce = get(ingestion['dataCollectionEndpointResourceId'], '2023-03-11')
-    endpoint = dce['properties']['metricsIngestion']['endpoint'].rstrip('/')
-    stream = f"{endpoint}/dataCollectionRules/{dcr['properties']['immutableId']}/streams/Microsoft-PrometheusMetrics"
+    config = destination(amw, identity)
     principal = grafana['identity']['principalId']
-    grant(dcr['id'], 'Monitoring Metrics Publisher', identity['properties']['principalId'])
+    grant(amw['properties']['defaultIngestionSettings']['dataCollectionRuleResourceId'],
+          'Monitoring Metrics Publisher', identity['properties']['principalId'])
     grant(amw['id'], 'Monitoring Data Reader', principal)
     grant(fleet, 'Monitoring Reader', principal)
     grant(grafana['id'], 'Grafana Admin', args.admin, 'User')
     if args.viewers:
         grant(grafana['id'], 'Grafana Viewer', args.viewers, 'Group')
-    config = dict(identity_id=identity['id'], client_id=identity['properties']['clientId'],
-                  write_url=stream + '/api/v1/write?api-version=2023-04-24',
-                  grafana=grafana['properties']['endpoint'], prometheus=amw['properties']['metrics']['prometheusQueryEndpoint'],
+    config.update(grafana=grafana['properties']['endpoint'], prometheus=amw['properties']['metrics']['prometheusQueryEndpoint'],
                   subscription=fleet.split('/')[2], group=args.fleet_group, region=args.location)
     args.output.write_text(json.dumps(config, indent=2) + '\n')
     print(config['grafana'])

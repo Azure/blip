@@ -51,8 +51,20 @@ Azure executor with `make release`. Once the rollout is Ready, run:
 ```sh
 export PATH="$PWD/deploy/azure/.local/venv/bin:$PATH"
 deploy/azure/tenon-azure monitor -g "$RG" --vault "$VAULT" \
-  --monitoring "$cfg" --update-controllers
+  --workspace "$MON_RG" "$MON_NAME" --update-controllers
 ```
+
+Run as a current fleet operator. Enrollment reads Tenon's `AzureVM` objects,
+resolves the physical machine from `status.machine`, and checks ownership
+and `status.vmID` against Azure. It uses the VM's current region and zone.
+The vault name identifies the deployment and lets the command obtain a
+platform connection. Pass `--kubeconfig PATH` to use an existing connection.
+Neither `.deploy.env` nor the original pool counts or VM names are needed.
+
+`--workspace` reads the workspace, its default ingestion rule and endpoint,
+and the `<name>-metrics` identity in the Azure CLI subscription. The rule
+and endpoint live in Azure's managed resource group. If the operator cannot
+read that group, use `--monitoring "$cfg"` instead for the destination.
 
 The command updates the executor's inventory access, grants the fleet identity
 Managed Identity Operator on the publisher and attaches the publisher alongside
@@ -83,7 +95,7 @@ the services for each slot. The only exported telemetry is metrics.
 
 ## Publish and check
 
-Sign in as the Grafana provisioning user. Allow time for role assignments and
+Sign in with Grafana Editor or Admin access. Allow time for role assignments and
 the workspace integration to propagate. Run:
 
 ```sh
@@ -99,8 +111,10 @@ upserts dashboards by UID in the Blip folder. If ambiguous, set `prom_uid` or
 Use `render "$cfg" --directory PATH` instead of `apply "$cfg"` for offline JSON
 with the configured UIDs or placeholder UIDs.
 
-`verify` reads the stored targets and sends each query through Grafana. It also
-checks fresh reporting, missing services, native Azure metrics and, with
+`verify` reads the stored targets and sends each query through Grafana. The
+infrastructure dashboard uses Azure Resource Graph to discover the deployment,
+VM and storage account from live tags, independently of agent availability.
+Verification also checks fresh reporting, missing services, native Azure metrics and, with
 `--kubeconfig`, VM slots and replica counts against Tenon. Choose a stable
 fleet for the comparison. It lists empty series separately: optional operations,
 faults and SNAT metrics may have no observations. To check VM boots, interfaces,

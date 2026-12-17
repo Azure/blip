@@ -50,16 +50,24 @@ class MonitoringTest(unittest.TestCase):
 
     def test_existing_fleet_stages_once_per_slot_and_rejects_replacement(self):
         instance = str(uuid4())
-        vm = dict(identity={'type': 'SystemAssigned'}, zones=['3'], properties={'vmId': instance})
-        slots = [dict(metadata=dict(name='blip-0', uid='uid'), status=dict(machine='blip-0', vmID=instance))]
+        machine = 'blip-0-' + uuid4().hex
+        vm = dict(identity={'type': 'SystemAssigned'}, location='canadacentral', zones=['3'], properties={'vmId': instance})
+        slots = [dict(metadata=dict(name='blip-0', uid='uid'), status=dict(machine=machine, vmID=instance))]
+        role = dict(metadata=dict(resourceVersion='7'), rules=[dict(apiGroups=['other.io'], resources=['other'], verbs=['get'])])
         controllers = [dict(metadata=dict(name=n, resourceVersion='12'), spec={'script': 'old'})
                        for n in ('blip-scheduler-1', 'mortise-replicas', 'other')]
         changes = []
 
         def kubectl(k, verb, resource, *args, stdin=None):
-            if verb == 'apply':
-                self.assertIn('azurevmpools', stdin)
-                self.assertIn('azurecontrolplanes', stdin)
+            self.assertEqual(k, 'kube')
+            if resource == 'tenonroles':
+                if verb == 'get':
+                    return json.dumps(role)
+                change = json.loads(stdin)
+                self.assertEqual(change['metadata']['resourceVersion'], '7')
+                self.assertEqual(change['rules'][0], role['rules'][0])
+                self.assertEqual(change['rules'][1]['resources'], ['azurevmpools', 'azurecontrolplanes'])
+                role.update(change)
             elif verb == 'get':
                 return json.dumps({'items': slots if resource == 'azurevms' else controllers})
             elif verb == 'patch':
@@ -70,26 +78,42 @@ class MonitoringTest(unittest.TestCase):
 
         def arm(verb, resource, version, body=None):
             if verb == 'GET':
+                if resource.endswith('accounts/mon'):
+                    return {'properties': {'defaultIngestionSettings': dict(dataCollectionRuleResourceId='rule',
+                                                                            dataCollectionEndpointResourceId='endpoint')}}
+                if resource.endswith('/mon-metrics'):
+                    return {'id': self.publisher, 'properties': {'clientId': self.monitor['client_id']}}
+                if resource == 'rule':
+                    return {'properties': {'immutableId': 'dcr-01234567'}}
+                if resource == 'endpoint':
+                    return {'properties': {'metricsIngestion': {'endpoint': 'https://test.metrics.ingest.monitor.azure.com'}}}
                 return {'tags': {'tenon-deploy': 'demo-kv'}, 'properties': {'principalId': 'controller'}}
             self.assertEqual(verb, 'PATCH')
+            self.assertTrue(resource.endswith('/' + machine))
             vm.update(body)
 
-        with tempfile.TemporaryDirectory() as d, patch.object(cli, 'existing', return_value=(self.config, 'kube')), \
+        with tempfile.TemporaryDirectory() as d, patch.object(cli, 'existing', side_effect=AssertionError), \
                 patch.object(cli.admin, '_kubectl', kubectl), patch.object(cloud, 'grant'), \
                 patch.object(cloud, 'get_resource', return_value=vm), patch.object(cloud, 'arm', side_effect=arm) as azure, \
                 patch.object(cloud, 'run_command') as run:
             path = Path(d) / 'test.json'
             path.write_text(json.dumps(self.monitor))
-            args = Mock(vault='demo-kv', rg_id=self.group, monitoring=path, defer_grants=False, update_controllers=True)
+            args = Mock(vault='demo-kv', rg_id=self.group, kubeconfig='kube', workspace=['demo', 'mon'], monitoring=None,
+                        defer_grants=False, update_controllers=True)
             cli.monitor(args)
             self.assertEqual(changes, ['blip-scheduler-1', 'mortise-replicas'])
+            self.assertTrue(run.call_args.args[0].endswith('/' + machine))
+            self.assertIn(self.monitor['write_url'], run.call_args.args[1])
             self.assertIn(instance, run.call_args.args[1])
+            self.assertIn('"region": "canadacentral"', run.call_args.args[1])
             self.assertIn('"zone": "3"', run.call_args.args[1])
             self.assertEqual(vm['identity']['type'], 'SystemAssigned, UserAssigned')
             self.assertIn(self.publisher, vm['identity']['userAssignedIdentities'])
             args.update_controllers = False
+            args.workspace, args.monitoring = None, path
             cli.monitor(args)
-            self.assertEqual([c.args[0] for c in azure.call_args_list], ['GET', 'PATCH', 'GET'])
+            self.assertEqual(sum(c.args[0] == 'PATCH' for c in azure.call_args_list), 1)
+            self.assertEqual(len(role['rules']), 2)
             vm['properties']['vmId'] = str(uuid4())
             with self.assertRaisesRegex(ValueError, 'replaced'):
                 cli.monitor(args)

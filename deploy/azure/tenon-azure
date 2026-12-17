@@ -568,8 +568,29 @@ def rollout(k, args):
 
 
 def monitor(args):
-    config, kube = existing(args)
-    config['monitoring'] = monitoring.settings(args.monitoring)
+    # The cluster connection is for authentication only. Slots and physical
+    # machines can both have changed since bootstrap.
+    kube = args.kubeconfig or admin.kubeconfig(args.vault)
+    slots = json.loads(admin._kubectl(kube, 'get', 'azurevms', '-o', 'json'))['items']
+    if not slots:
+        raise ValueError('no AzureVM slots to enroll')
+    config = dict(vault=args.vault, rg_id=args.rg_id)
+    if args.workspace:
+        from monitoring.setup import destination
+
+        def read(rid, version):
+            obj = cloud.arm('GET', rid, version)
+            if not obj:
+                raise ValueError(f'missing {rid}')
+            return obj
+
+        group, name = args.workspace
+        base = f'/subscriptions/{cloud.CLI}/resourceGroups/{group}/providers/'
+        workspace = read(base + 'Microsoft.Monitor/accounts/' + name, '2023-04-03')
+        publisher = read(base + 'Microsoft.ManagedIdentity/userAssignedIdentities/' + name + '-metrics', cloud.IDENTITY)
+        config['monitoring'] = destination(workspace, publisher, read)
+    else:
+        config['monitoring'] = monitoring.settings(args.monitoring)
     identity = config['monitoring']['identity_id']
     controller = args.rg_id + '/providers/Microsoft.ManagedIdentity/userAssignedIdentities/' + args.vault
     obj = cloud.arm('GET', controller, cloud.IDENTITY)
@@ -580,9 +601,12 @@ def monitor(args):
         cloud.grant(config, identity, principal, 'f1a07417-d97a-45cb-824c-7a7467783830')
     else:
         log(f'Assign Managed Identity Operator to {principal} on {identity} externally')
-    role = next(doc for doc in (HERE / 'manifests/platform.yaml').read_text().split('\n---\n')
-                if 'kind: TenonRole\nmetadata: {name: azurevm-controller}' in doc)
-    admin._kubectl(kube, 'apply', '--validate=false', '-f', '-', stdin=role)
+    role = json.loads(admin._kubectl(kube, 'get', 'tenonroles', 'azurevm-controller', '-o', 'json'))
+    rule = dict(apiGroups=['azure.tenon.io'], resources=['azurevmpools', 'azurecontrolplanes'], verbs=['list'])
+    if rule not in role['rules']:
+        patch = dict(metadata=dict(resourceVersion=role['metadata']['resourceVersion']), rules=[*role['rules'], rule])
+        admin._kubectl(kube, 'patch', 'tenonroles', 'azurevm-controller', '--type=merge',
+                       '--patch-file=/dev/stdin', stdin=json.dumps(patch))
     if args.update_controllers:
         import yaml
         scheduler = yaml.safe_load((REPO / 'blip/deploy/scheduler.yaml').read_text())
@@ -598,17 +622,16 @@ def monitor(args):
                 log(f'Updating {name} script')
                 patch = dict(metadata=dict(resourceVersion=meta['resourceVersion']), spec=dict(script=script))
                 admin._kubectl(kube, 'patch', resource, name, '--type=merge', '--patch-file=/dev/stdin', stdin=json.dumps(patch))
-    slots = json.loads(admin._kubectl(kube, 'get', 'azurevms', '-o', 'json'))['items']
     for slot in slots:
         meta, status = slot['metadata'], slot.get('status') or {}
         name = meta['name']
-        if not status.get('machine') or meta.get('deletionTimestamp'):
+        if not status.get('machine') or not status.get('vmID') or meta.get('deletionTimestamp'):
             raise ValueError(f'{name} is in transition; retry after the rollout')
         tags, vm_id, _, _ = operations.ownership(config, name, meta['uid'])
         vm_id = operations.physical_id(vm_id, status['machine'])
-        vm = cloud.get_resource(vm_id, cloud.COMPUTE, tags)
+        vm = cloud.get_resource(vm_id, cloud.COMPUTE, tags, optional=True)
         instance = str(uuid.UUID(status['vmID']))
-        if vm['properties']['vmId'] != instance:
+        if not vm or vm['properties']['vmId'] != instance:
             raise ValueError(f'{name} is being replaced')
         log(f'Staging monitoring on {name}')
         assigned = vm['identity'].get('userAssignedIdentities') or {}
@@ -616,11 +639,14 @@ def monitor(args):
             kind = 'SystemAssigned, UserAssigned' if 'SystemAssigned' in vm['identity']['type'] else 'UserAssigned'
             identities = {key: {} for key in [*assigned, identity]}
             cloud.arm('PATCH', vm_id, cloud.COMPUTE, {'identity': {'type': kind, 'userAssignedIdentities': identities}})
-            cloud.get_resource(vm_id, cloud.COMPUTE, tags, ready=lambda v: identity.lower() in {
+            vm = cloud.get_resource(vm_id, cloud.COMPUTE, tags, optional=True, ready=lambda v: identity.lower() in {
                 k.lower() for k in v['identity'].get('userAssignedIdentities') or {}})
+            if not vm or vm['properties']['vmId'] != instance:
+                raise ValueError(f'{name} is being replaced')
         guard = f'''test "$(curl -fsS -H Metadata:true --noproxy '*' 'http://169.254.169.254/metadata/instance/compute/vmId?api-version=2021-02-01&format=text')" = {instance}
 '''
-        cloud.run_command(vm_id, guard + monitoring.install(dict(config, zone=vm['zones'][0]), name))
+        current = dict(config, location=vm['location'], zone=vm['zones'][0])
+        cloud.run_command(vm_id, guard + monitoring.install(current, name))
     log('Collectors installed. Metrics require a release with the loopback exporters.')
 
 
@@ -779,8 +805,11 @@ def main():
     enroll = commands.add_parser('monitor', help='stage collectors and metrics drop-ins on an existing fleet')
     enroll.add_argument('--defer-grants', action='store_true', help='assign the publisher identity role externally')
     enroll.add_argument('--update-controllers', action='store_true', help='update the installed platform scheduler and replica scripts')
-    for command in (create, enroll):
-        command.add_argument('--monitoring', type=Path, required=command is enroll, help='monitoring settings JSON')
+    enroll.add_argument('--kubeconfig', type=Path, help='use this platform kubeconfig instead of connecting via the vault')
+    target = enroll.add_mutually_exclusive_group(required=True)
+    target.add_argument('--workspace', nargs=2, metavar=('GROUP', 'NAME'), help='discover the live Azure Monitor workspace and publisher')
+    for command in (create, target):
+        command.add_argument('--monitoring', type=Path, help='monitoring settings JSON')
     tenant = commands.add_parser('tenant', help='manage tenant access').add_subparsers(dest='action', required=True)
     add = tenant.add_parser('add', help='enroll an Entra directory or Kubernetes front proxy')
     add.add_argument('--kubeconfig', type=Path, help='target Kubernetes cluster admin kubeconfig')

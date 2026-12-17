@@ -48,7 +48,22 @@ def make(key, config):
             v.update(allValue='.*', current=dict(text='All', value='$__all'))
         variables.append(v)
 
-    variable('deployment', 'label_values(up{job="agent"},deployment)', True)
+    def resource(name, kind, where):
+        query = (f"Resources | where resourceGroup =~ '{config['group']}' and type =~ '{kind}' "
+                 "| extend deployment = tostring(tags['tenon-deploy']) "
+                 f"| where {where} | project name | order by name asc")
+        target = dict(refId='var-' + name, queryType='Azure Resource Graph', subscriptions=[config['subscription']],
+                      datasource=azure, azureResourceGraph=dict(query=query, resultFormat='table'))
+        variables.append(dict(name=name, label=name.title(), type='query', datasource=azure, refresh=1,
+                              query=target, definition=query, multi=False, includeAll=False, options=[]))
+
+    if key == 'infrastructure' and azure['uid']:
+        # Keep the native panels available even when no agent is reporting.
+        resource('deployment', 'microsoft.network/loadbalancers', 'name == deployment')
+        resource('account', 'microsoft.storage/storageaccounts', "deployment == '$deployment'")
+        resource('machine', 'microsoft.compute/virtualmachines', "deployment == '$deployment'")
+    else:
+        variable('deployment', 'label_values(up{job="agent"},deployment)', True)
     if host:
         variable('role', f'label_values(up{{{DEPLOY}}},role)')
         variable('zone', f'label_values(up{{{DEPLOY}}},zone)')
@@ -264,8 +279,6 @@ def make(key, config):
             panel(op.title() + ' throughput', rate(f'node_disk_{past}_bytes_total', 'instance'), 'Bps', '{{instance}}')
             panel(op.title() + ' mean latency', rate(f'node_disk_{op}_time_seconds_total', 'instance') + ' / ' + ops, 's', '{{instance}}')
         if azure['uid']:
-            variable('account', f'label_values(up{{{DEPLOY},job="agent"}},account)', True)
-            variable('machine', f'label_values(blip_azure_machine_info{{{DEPLOY},slot=~"$instance"}},machine)', True)
             for name in ('OS Disk IOPS Consumed Percentage', 'OS Disk Bandwidth Consumed Percentage'):
                 cloud(name, 'Microsoft.Compute/virtualMachines', '$machine', name, 'Average', 'percent')
             for name, metric, agg, unit in [('LB probe status', 'DipAvailability', 'Average', 'percent'),

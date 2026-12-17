@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 import dashboards
 
 
-def api(config, path, body=None, optional=False):
+def api(config, path, body=None):
     req = Request(config['grafana'].rstrip('/') + '/api/' + path,
                   None if body is None else json.dumps(body).encode(),
                   {'Content-Type': 'application/json', **config.get('headers', {})})
@@ -20,8 +20,6 @@ def api(config, path, body=None, optional=False):
         with urlopen(req, timeout=60) as response:
             return json.load(response)
     except HTTPError as e:
-        if optional and e.code == 404:
-            return None
         raise RuntimeError(f'{path}: {e.code} {e.read().decode()[:500]}') from e
 
 
@@ -48,7 +46,8 @@ def connect(config):
 
 
 def publish(config):
-    if not api(config, 'folders/blip', optional=True):
+    # Grafana 12 returns 403 to editors for a folder UID that doesn't exist yet.
+    if not any(f['uid'] == 'blip' for f in api(config, 'search?type=dash-folder&query=Blip')):
         api(config, 'folders', dict(uid='blip', title='Blip'))
     for key in dashboards.TITLES:
         board = dashboards.make(key, config)
@@ -56,12 +55,16 @@ def publish(config):
         print(board['title'], result['url'])
 
 
-def query(config, target, start, end):
+def frames(config, target, start, end):
     body = {'from': str(start), 'to': str(end), 'queries': [dict(target, intervalMs=15000, maxDataPoints=1200)]}
     result = api(config, 'ds/query', body)['results'][target['refId']]
     if result.get('error'):
         raise ValueError(result['error'])
-    for frame in result.get('frames', []):
+    return result.get('frames', [])
+
+
+def query(config, target, start, end):
+    for frame in frames(config, target, start, end):
         for field, values in zip(frame['schema']['fields'], frame['data']['values']):
             if field['type'] == 'number':
                 yield field.get('labels', {}), [v for v in values if v is not None]
@@ -73,19 +76,13 @@ def verify(config, deployment, minutes, workload=False, local=False, kubeconfig=
     end = int(time.time()) * 1000
     start = end - minutes * 60000
     values = dict(deployment=deployment, role='.*', zone='.*', instance='.*', cell='.*', pool='.*',
-                  __rate_interval='1m', account=deployment.replace('-', ''))
+                  __rate_interval='1m')
     failures = []
 
     def instant(expr):
         t = dict(refId='A', datasource=dict(type='prometheus', uid=config['prom_uid']),
                  expr=expr.replace('$deployment', deployment), instant=True, range=False, format='time_series')
         return [(labels, data[-1]) for labels, data in query(config, t, start, end) if data]
-
-    if config.get('azure_uid'):
-        machines = instant('max by (machine) (blip_azure_machine_info{deployment="$deployment"})')
-        if not machines:
-            raise ValueError('No AzureVM inventory for this deployment')
-        values['machine'] = machines[0][0]['machine']
 
     checks = {'reporting targets': 'count(up{deployment="$deployment"} == 1)',
               'API traffic': 'sum(increase(tenon_api_requests_total{deployment="$deployment"}[%dm]))' % minutes,
@@ -134,8 +131,21 @@ def verify(config, deployment, minutes, workload=False, local=False, kubeconfig=
     for key in dashboards.TITLES:
         board = api(config, 'dashboards/uid/blip-' + key)['dashboard']
         expected = dashboards.make(key, config)
-        if [p['targets'] for p in board['panels']] != [p['targets'] for p in expected['panels']]:
+        if ([p['targets'] for p in board['panels']] != [p['targets'] for p in expected['panels']]
+                or board['templating'] != expected['templating']):
             failures.append(key + ': stale dashboard, reapply')
+        for variable in board['templating']['list']:
+            target = variable['query']
+            if 'azureResourceGraph' not in target:
+                continue
+            name = variable['name']
+            graph = target['azureResourceGraph']
+            graph['query'] = graph['query'].replace('$deployment', deployment)
+            options = [v for f in frames(config, target, start, end) for v in f['data']['values'][0]]
+            if not options or name == 'deployment' and deployment not in options:
+                raise ValueError(f'No matching Azure {name} for {deployment}')
+            values.setdefault(name, options[0])
+            print(f'Azure {name}: {len(options)} choices, checking {values[name]}')
         count = 0
         empty = []
         for panel in board['panels']:
