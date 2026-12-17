@@ -70,8 +70,9 @@ class MonitoringTest(unittest.TestCase):
         pools = [dict(metadata=dict(name='storage', uid='uid', resourceVersion='17'),
                       spec=dict(role='tenon', size='Standard_D4ds_v5', replicas=7, zones=['3', '1']))]
         role = dict(metadata=dict(resourceVersion='7'), rules=[dict(apiGroups=['other.io'], resources=['other'], verbs=['get'])])
+        roles = {name: dict(role) for name in ('azurevm-controller', 'azure-rollout')}
         controllers = [dict(metadata=dict(name=n, resourceVersion='12'), spec={'script': 'old'})
-                       for n in ('blip-scheduler-1', 'mortise-replicas', 'other', 'azure-rollout')]
+                       for n in ('blip-scheduler-1', 'mortise-replicas', 'other', 'azure-rollout', 'azure-blip-health')]
         changes, schemas, transactions = [], [], []
 
         def kubectl(k, verb, resource, *args, stdin=None):
@@ -88,12 +89,11 @@ class MonitoringTest(unittest.TestCase):
                     obj['spec'].update(w['patch']['spec'])
             elif resource == 'tenonroles':
                 if verb == 'get':
-                    return json.dumps(role)
+                    return json.dumps(roles[args[0]])
                 change = json.loads(stdin)
                 self.assertEqual(change['metadata']['resourceVersion'], '7')
                 self.assertEqual(change['rules'][0], role['rules'][0])
-                self.assertEqual(change['rules'][1]['resources'], ['azurevmpools', 'azurecontrolplanes'])
-                role.update(change)
+                roles[args[0]].update(change)
             elif verb == 'get':
                 return json.dumps({'azurecontrolplane': plane, 'azurerelease': release, 'azurevmpools': {'items': pools},
                                    'controllers.mortise.tenon.io': {'items': controllers}}[resource])
@@ -126,15 +126,19 @@ class MonitoringTest(unittest.TestCase):
             args = Mock(vault='demo-kv', rg_id=self.group, kubeconfig='kube', workspace=['demo', 'mon'], monitoring=None,
                         defer_grants=False, update_controllers=True, local_nvme=True)
             cli.monitor(args)
-            self.assertEqual(changes, ['blip-scheduler-1', 'mortise-replicas', 'azure-rollout'])
-            self.assertEqual(len(schemas), 3)
+            self.assertEqual(changes, ['blip-scheduler-1', 'mortise-replicas', 'azure-rollout', 'azure-blip-health'])
+            self.assertEqual(len(schemas), 5)
+            self.assertIn('kind: TenonStream', schemas[3])
+            self.assertIn('name: azure-capacity', schemas[4])
+            self.assertIn('tenonstreams/records', roles['azure-rollout']['rules'][2]['resources'])
             self.assertEqual(transactions[0][0]['patch']['spec'], dict(size='Standard_D4ds_v6', osDisk=node.LOCAL))
             self.assertEqual(plane['spec']['monitoring'], monitoring.desired(self.config))
             args.update_controllers = False
             args.workspace, args.monitoring = None, path
             cli.monitor(args)
             self.assertEqual(len(transactions), 1)
-            self.assertEqual(len(role['rules']), 2)
+            self.assertEqual(len(roles['azurevm-controller']['rules']), 3)
+            self.assertIn('nodecapacity', roles['azurevm-controller']['rules'][2]['resources'])
             release['spec']['azurevm'] = 'old'
             with self.assertRaisesRegex(ValueError, 'make release'):
                 cli.monitor(args)

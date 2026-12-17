@@ -67,7 +67,7 @@ spec:
                   identityID:
                     type: string
                     description: Resource ID of the dedicated metrics publisher identity.
-                    pattern: '(?i)^/subscriptions/[0-9a-f-]+/resourceGroups/[\w.-]+/providers/Microsoft\.ManagedIdentity/userAssignedIdentities/[\w-]+$'
+                    pattern: '(?i-u)^/subscriptions/[0-9a-f-]+/resourceGroups/[\w.-]+/providers/Microsoft\.ManagedIdentity/userAssignedIdentities/[\w-]+$'
                   clientID:
                     type: string
                     description: Client ID of the metrics publisher identity.
@@ -75,7 +75,7 @@ spec:
                   writeURL:
                     type: string
                     description: Prometheus remote-write URL for the workspace default ingestion rule.
-                    pattern: '(?i)^https://[a-z0-9.-]+\.metrics\.ingest\.monitor\.azure\.com/dataCollectionRules/dcr-[0-9a-f]+/streams/Microsoft-PrometheusMetrics/api/v1/write\?api-version=[0-9-]+$'
+                    pattern: '(?i-u)^https://[a-z0-9.-]+\.metrics\.ingest\.monitor\.azure\.com/dataCollectionRules/dcr-[0-9a-f]+/streams/Microsoft-PrometheusMetrics/api/v1/write\?api-version=[0-9-]+$'
               strategy:
                 type: object
                 properties:

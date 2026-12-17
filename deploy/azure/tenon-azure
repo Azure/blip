@@ -297,7 +297,7 @@ def identity(config, *, refresh=False):
     config['slot_secrets'] = []
     with ThreadPoolExecutor(4) as pool:
         futures = []
-        controllers = config['pools'].get('mortise', {}).get('replicas', 0)
+        controllers = mortise_capacity(config)
         counts = {'mortise': len(node.SEEDS) + controllers if controllers else 0, 'blip': config.get('capacity', 0)}
         for role, count in counts.items():
             for start in range(0, count, node.SLOTS_PER_SECRET):
@@ -322,15 +322,22 @@ def release(config, name, **extra):
                     blip=config['blip_sha'], azurevm=config['azurevm_sha'], **extra)
 
 
+def mortise_capacity(config):
+    pool = config['pools'].get('mortise', {})
+    return max(pool.get('replicas', 0), pool.get('autoscaling', {}).get('maxReplicas', 0))
+
+
 def rollout_api(config, apply):
     apply((HERE / 'manifests/trd.yaml').read_text())
+    apply((HERE / 'manifests/history.yaml').read_text())
+    apply((HERE / 'manifests/capacity.yaml').read_text())
     apply((HERE / 'manifests/rollout.yaml').read_text())
     apply(release(config, 'bootstrap'))
     for role, spec in config['pools'].items():
         apply(resource('AzureVMPool', role, role=role, **spec))
     settings = dict(monitoring=monitoring.desired(config)) if 'monitoring' in config else {}
     apply(resource('AzureControlPlane', 'default', bootstrap='bootstrap', release='bootstrap',
-                   blipCapacity=config.get('capacity', 0), **settings))
+                   blipCapacity=config.get('capacity', 0), mortiseCapacity=mortise_capacity(config), **settings))
 
 
 def install_api(config, boot, admins):
@@ -580,8 +587,26 @@ def upgrade_templates(kube):
             if yaml.safe_load(doc)['spec']['names']['plural'] in ('azurevmpools', 'azurevms', 'azurecontrolplanes'):
                 admin._kubectl(kube, 'apply', '--validate=false', '-f', '-', stdin=doc)
 
+    # Merge only the instrumentation grants, preserving per-host access.
+    for doc in (HERE / 'manifests/platform.yaml').read_text().split('\n---\n'):
+        if 'kind: TenonRole\n' not in doc:
+            continue
+        role = yaml.safe_load(doc)
+        name = role['metadata']['name']
+        if name not in ('azure-rollout', 'azurevm-controller'):
+            continue
+        current = json.loads(admin._kubectl(kube, 'get', 'tenonroles', name, '-o', 'json'))
+        rules = [r for r in role['rules'] if r not in current['rules'] and
+                 {'nodecapacity', 'azurevmpools', 'tenonstreams', 'tenonstreams/records'}.intersection(r['resources'])]
+        if rules:
+            patch = dict(metadata=dict(resourceVersion=current['metadata']['resourceVersion']), rules=current['rules'] + rules)
+            admin._kubectl(kube, 'patch', 'tenonroles', name, '--type=merge', '--patch-file=/dev/stdin', stdin=json.dumps(patch))
+    for name in ('history', 'capacity'):
+        admin._kubectl(kube, 'apply', '--validate=false', '-f', '-', stdin=(HERE / f'manifests/{name}.yaml').read_text())
+
     # Preserve the live watches, shards and service settings.
     scripts = {'azure-rollout': HERE / 'manifests/rollout.yaml', 'mortise-replicas': REPO / 'mortise/deploy/replicas.yaml',
+               'azure-blip-health': HERE / 'controllers/blip-health.lua',
                'blip-scheduler': REPO / 'blip/deploy/scheduler.yaml'}
     resource = 'controllers.mortise.tenon.io'
     for obj in json.loads(admin._kubectl(kube, 'get', resource, '-o', 'json'))['items']:
@@ -589,7 +614,7 @@ def upgrade_templates(kube):
         name = meta['name']
         path = scripts.get(re.sub(r'^blip-scheduler-[0-9]+$', 'blip-scheduler', name))
         if path:
-            script = yaml.safe_load(path.read_text())['spec']['script']
+            script = path.read_text() if path.suffix == '.lua' else yaml.safe_load(path.read_text())['spec']['script']
             if script != obj['spec']['script']:
                 log(f'Updating {name} script')
                 patch = dict(metadata=dict(resourceVersion=meta['resourceVersion']), spec=dict(script=script))
@@ -691,14 +716,20 @@ def monitor(args):
 
 def refresh(args):
     config, kube = existing(args)
+    if args.update_controllers:
+        upgrade_templates(kube)
     # Stage the next leaves before rollout's 30-day renewal window. Also
     # provision credentials for newly requested global controller replicas.
     pools = json.loads(admin._kubectl(kube, 'get', 'azurevmpools', '-o', 'json'))['items']
+    config['pools'].pop('mortise', None)
     for pool in pools:
         spec = pool['spec']
         if spec['role'] == 'mortise':
             config['pools']['mortise'] = spec
     identity(config, refresh=True)
+    if args.update_controllers or 'autoscaling' in config['pools'].get('mortise', {}):
+        patch = dict(spec=dict(mortiseCapacity=mortise_capacity(config)))
+        admin._kubectl(kube, 'patch', 'azurecontrolplane', 'default', '--type=merge', '-p', json.dumps(patch))
 
 
 def delete_empty_group(args):
@@ -773,7 +804,7 @@ def deployment_args(path):
     flags = []
     for key, value in settings.items():
         option = '--' + key.lower().replace('_', '-')
-        if key in ('CREATE_GROUP', 'DEFER_GRANTS'):
+        if key in ('CREATE_GROUP', 'DEFER_GRANTS', 'TENON_OBSERVE_ONLY', 'MORTISE_OBSERVE_ONLY', 'BLIP_OBSERVE_ONLY'):
             if value not in ('true', 'false'):
                 raise ValueError(f'{path}: {key} must be true or false')
             if value == 'true':
@@ -841,6 +872,7 @@ def main():
     upload.add_argument('--compatible-from', required=True, help='certified compatible source release')
     upload.add_argument('--skip-build', action='store_true')
     renew = commands.add_parser('refresh', help='stage new 90-day service clients in Key Vault for automated pickup')
+    renew.add_argument('--update-controllers', action='store_true', help='upgrade pool schemas, controllers and capacity reporting')
     enroll = commands.add_parser('monitor', help='set the managed Prometheus destination on the live control plane')
     enroll.add_argument('--local-nvme', action='store_true', help='also migrate legacy pools to local NVMe on Ddsv6 VMs')
     enroll.add_argument('--defer-grants', action='store_true', help='assign the publisher identity role externally')

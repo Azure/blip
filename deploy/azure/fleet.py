@@ -30,6 +30,11 @@ def arguments(create):
     hosts.add_argument('--blip-capacity', type=int, help='pre-enroll this many hosts for future scale-out')
     hosts.add_argument('--blip-size', default='Standard_D8ds_v6', help='size supporting nested KVM and local NVMe')
     hosts.add_argument('--blip-storage', type=int, default=40, metavar='GiB', help='file-backed DiskPool per host')
+    for role in ('tenon', 'mortise', 'blip'):
+        hosts.add_argument(f'--{role}-min-replicas', type=int, help='set both bounds to enable autoscaling')
+        hosts.add_argument(f'--{role}-max-replicas', type=int)
+        hosts.add_argument(f'--{role}-target-utilization', type=float, help='fraction of usable capacity (default 0.70)')
+        hosts.add_argument(f'--{role}-observe-only', action='store_true', help='record recommendations without resizing')
     guest = create.add_argument_group('sandbox installation (--blip-replicas > 0)')
     guest.add_argument('--guest-kernel', type=Path, help='local x86_64 guest kernel')
     guest.add_argument('--guest-initramfs', type=Path, help='local initramfs (default: build the Blip shim)')
@@ -55,8 +60,25 @@ def configure(args):
             raise ValueError(f'--{role}-replicas must be in {minimum}..{SLOT_LIMIT}')
         if not operations.valid_size(size):
             raise ValueError(f'invalid {role} VM size')
-        if replicas:
-            pools[role] = dict(replicas=replicas, size=size, osDisk=node.LOCAL, zones=['1', '2', '3'])
+        spec = dict(replicas=replicas, size=size, osDisk=node.LOCAL, zones=['1', '2', '3'])
+        low, high, target, observe = (getattr(args, f'{role}_{k}') for k in
+                                      ('min_replicas', 'max_replicas', 'target_utilization', 'observe_only'))
+        if low is not None or high is not None or target is not None or observe:
+            maximum = SLOT_LIMIT
+            if role == 'mortise':
+                maximum = 64 - len(node.SEEDS)
+            elif role == 'blip':
+                maximum = args.blip_capacity if args.blip_capacity is not None else replicas
+                minimum = 3 if maximum >= 3 else 1
+            if low is None or high is None or not minimum <= low <= replicas <= high <= maximum or high < 1:
+                raise ValueError(f'expected {minimum} <= --{role}-min-replicas <= initial replicas '
+                                 f'<= --{role}-max-replicas <= {maximum} with a positive maximum')
+            if target is not None and not 0.1 <= target <= 0.95:
+                raise ValueError(f'--{role}-target-utilization must be in 0.1..0.95')
+            spec['autoscaling'] = dict(minReplicas=low, maxReplicas=high, observeOnly=observe,
+                                       targetUtilization=0.70 if target is None else target)
+        if replicas or 'autoscaling' in spec:
+            pools[role] = spec
     if not args.blip_replicas:
         if any([args.guest_kernel, args.guest_initramfs, args.mortise_image, args.base_image, args.cloud_hypervisor, args.crane,
                 args.blip_capacity]):

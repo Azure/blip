@@ -192,13 +192,35 @@ class FleetTest(unittest.TestCase):
             config = dict(args.fleet, **{k + '_sha': k * 4 for k in ('tenon', 'mortise', 'azurevm', 'blip')})
             written = []
             cli.rollout_api(config, written.append)
-            release, *pools, plane = map(json.loads, written[2:])
+            self.assertIn('kind: TenonStream', written[1])
+            self.assertIn('name: azure-capacity', written[2])
+            release, *pools, plane = map(json.loads, written[4:])
             self.assertEqual(release['spec']['blip'], config['blip_sha'])
             self.assertEqual({obj['spec']['role']: obj['spec']['replicas'] for obj in pools}, replicas)
             self.assertEqual({obj['kind'] for obj in pools}, {'AzureVMPool'})
             self.assertTrue(all(obj['spec']['zones'] == ['1', '2', '3'] for obj in pools))
             self.assertEqual(plane['spec']['bootstrap'], release['metadata']['name'])
             self.assertEqual(plane['spec']['blipCapacity'], capacity)
+            self.assertEqual(plane['spec']['mortiseCapacity'], replicas.get('mortise', 0))
+
+    def test_autoscaling_bootstrap_and_bounds(self):
+        args = self.parse('--tenon-min-replicas', '3', '--tenon-max-replicas', '6',
+                          '--mortise-min-replicas', '0', '--mortise-max-replicas', '7', '--mortise-observe-only',
+                          '--blip-replicas', '3', '--blip-capacity', '5', '--guest-kernel', 'k',
+                          '--blip-min-replicas', '3', '--blip-max-replicas', '5', '--blip-target-utilization', '.55')
+        pools = args.fleet['pools']
+        self.assertEqual(pools['mortise']['replicas'], 0)
+        self.assertTrue(pools['mortise']['autoscaling']['observeOnly'])
+        self.assertEqual(cli.mortise_capacity(args.fleet), 7)
+        self.assertEqual(pools['blip']['autoscaling']['targetUtilization'], 0.55)
+        self.assertEqual(pools['tenon']['autoscaling']['targetUtilization'], 0.70)
+        for flags in ['--tenon-min-replicas 2 --tenon-max-replicas 5', '--tenon-observe-only',
+                      '--mortise-min-replicas 0 --mortise-max-replicas 62', '--mortise-max-replicas 3',
+                      '--tenon-min-replicas 3 --tenon-max-replicas 4 --tenon-target-utilization nan',
+                      '--blip-replicas 3 --guest-kernel k --blip-min-replicas 3 --blip-max-replicas 4',
+                      '--blip-replicas 3 --guest-kernel k --blip-min-replicas 1 --blip-max-replicas 3']:
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                self.parse(*flags.split())
 
     def test_invalid_inputs(self):
         for flags in [['--tenon-replicas', '2'], ['--blip-replicas', '1'], ['--mortise-replicas', '1001'],
@@ -365,10 +387,12 @@ class FleetTest(unittest.TestCase):
         # Refresh uses the persisted connection, not bootstrap's LB settings.
         del config['extension_pool']
         grant.reset_mock()
-        desired = [{'spec': {'role': 'mortise', 'replicas': 6}}, {'spec': {'role': 'blip', 'replicas': 2}}]
+        desired = [{'spec': {'role': 'mortise', 'replicas': 0, 'autoscaling': {'minReplicas': 0, 'maxReplicas': 6}}},
+                   {'spec': {'role': 'blip', 'replicas': 2}}]
         with patch.object(cli, 'existing', return_value=(config, 'kube')), patch.object(
-                admin, '_kubectl', return_value=json.dumps({'items': desired})):
-            cli.refresh(None)
+                admin, '_kubectl', return_value=json.dumps({'items': desired})) as kube:
+            cli.refresh(Mock(update_controllers=False))
+        self.assertEqual(json.loads(kube.call_args.args[-1]), {'spec': {'mortiseCapacity': 6}})
         self.assertIn('mortise-8', json.loads(stored['secrets/tenon-mortise-1']['value']))
         self.assertEqual({call.args[1] for call in grant.call_args_list}, {
             config['rg_id'], config['identity_id'], *('vault/keys/tenon-' + d for d in ('server', 'peer', 'edge', 'worker')),

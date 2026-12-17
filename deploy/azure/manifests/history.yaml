@@ -1,4 +1,8 @@
 apiVersion: tenon.io/v1
+kind: TenonNamespace
+metadata: {name: default}
+---
+apiVersion: tenon.io/v1
 kind: TenonStream
 metadata: {namespace: default, name: azure-capacity}
 spec:
