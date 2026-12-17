@@ -15,7 +15,15 @@ BINARIES = {
 
 
 def settings(path):
-    data = json.loads(path.read_text())
+    return validate(json.loads(path.read_text()))
+
+
+def desired(config):
+    data = config['monitoring']
+    return dict(identityID=data['identity_id'], clientID=data['client_id'], writeURL=data['write_url'])
+
+
+def validate(data):
     if not re.fullmatch(r'/subscriptions/[0-9a-f-]+/resourceGroups/[\w.-]+/providers/'
                         r'Microsoft.ManagedIdentity/userAssignedIdentities/[\w-]+', data['identity_id'], re.I):
         raise ValueError('expected monitoring identity resource ID')
@@ -51,7 +59,7 @@ def agent(config, slot):
 
 
 def install(config, slot):
-    # Keep the same ports across release activations and existing-fleet enrollment.
+    # Keep the same ports across release activations.
     if 'monitoring' not in config:
         return ''
     script = '''set +x
@@ -81,11 +89,7 @@ EOF
     script += f'''cat > /etc/blip-metrics/agent.yml <<'EOF'
 {agent(config, slot)}
 EOF
-cat > /etc/blip-metrics/monitoring.json.new <<'EOF'
-{json.dumps(config['monitoring'])}
-EOF
-chmod 644 /etc/blip-metrics/agent.yml /etc/blip-metrics/monitoring.json.new
-mv /etc/blip-metrics/monitoring.json.new /etc/blip-metrics/monitoring.json
+chmod 644 /etc/blip-metrics/agent.yml
 '''
     for name, command in {
         'host': ('node_exporter --web.listen-address=127.0.0.1:9100 --collector.disable-defaults '

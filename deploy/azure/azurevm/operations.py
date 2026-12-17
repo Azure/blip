@@ -5,7 +5,7 @@ import re
 import time
 from uuid import UUID
 
-from . import cloud, guest, node
+from . import cloud, guest, monitoring, node
 
 
 SIZE = r'Standard_[A-Z][A-Za-z]*[0-9][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*'
@@ -69,6 +69,8 @@ def check(config, slots, ready, maintenance, seconds, count=None, *, leaving=Non
         if meta.get('deletionTimestamp') or slot['spec']['role'] != name.partition('-')[0]:
             raise RuntimeError('invalid or deleting slot')
         tags, vm_id, disk, nic = ownership(config, name, meta['uid'])
+        if st.get('osDisk') == node.LOCAL:
+            disk = None
         rid = physical_id(vm_id, st['machine'])
         vm = actual.pop(st['machine'], None)
         if vm is None:
@@ -80,6 +82,8 @@ def check(config, slots, ready, maintenance, seconds, count=None, *, leaving=Non
         else:
             check_instance(vm, tags, disk, nic, st['vmID'])
             check_shape(config, name, vm, slot['spec']['size'], slot['spec']['zone'])
+            if st.get('monitoring') and not node.has_identity({'identity_id': st['monitoring']['identityID']}, vm):
+                raise RuntimeError('missing monitoring identity on ' + name)
         if st['privateIP'] != node.private_ip(name):
             raise RuntimeError('unexpected AzureVM address')
         nodes[name] = st['privateIP']
@@ -124,11 +128,14 @@ def check(config, slots, ready, maintenance, seconds, count=None, *, leaving=Non
 
 
 def check_handoff(tags, disk, nic, vm_id, *, resize=None):
-    drive = cloud.get_resource(disk, node.DISK_API, tags)
+    drive = cloud.get_resource(disk, node.DISK_API, tags) if disk else None
     interface = cloud.get_resource(nic, cloud.NETWORK, tags)
-    if ((drive.get('managedBy') or '').lower() != vm_id.lower()
-            or interface['properties']['virtualMachine']['id'].lower() != vm_id.lower()):
-        raise RuntimeError('disk or NIC belongs to a different VM')
+    if interface['properties']['virtualMachine']['id'].lower() != vm_id.lower():
+        raise RuntimeError('NIC belongs to a different VM')
+    if not disk:
+        return {'nic': interface['properties']['resourceGuid']}
+    if (drive.get('managedBy') or '').lower() != vm_id.lower():
+        raise RuntimeError('disk belongs to a different VM')
     if resize and not node.premium_size(resize) and drive['sku']['name'] == 'Premium_LRS':
         raise RuntimeError(f'{resize} does not advertise Premium SSD support for the retained OS disk')
     return {'disk': drive['properties']['uniqueId'], 'nic': interface['properties']['resourceGuid']}
@@ -172,7 +179,11 @@ def release(vm_id, tags, disk, nic, resources):
             raise RuntimeError(f'refusing to release replaced or attached {key}')
         return props['provisioningState']
 
-    targets = [('nic', nic, cloud.NETWORK, 'resourceGuid'), ('disk', disk, node.DISK_API, 'uniqueId')]
+    targets = []
+    if nic:
+        targets.append(('nic', nic, cloud.NETWORK, 'resourceGuid'))
+    if disk:
+        targets.append(('disk', disk, node.DISK_API, 'uniqueId'))
     pending = [target for target in targets if state(*target)]
     for target in pending:
         # The other delete may have taken minutes. Refresh ownership immediately
@@ -266,14 +277,41 @@ def execute(config, operation, slots, ready, maintenance, authorize, remove, bli
             or req.get('vmID') != status.get('vmID') or req.get('machine') != status.get('machine')):
         raise ValueError('stale or invalid slot identity')
     config = dict(config, zone=req['zone'])
+    local = req.get('osDisk') == node.LOCAL
+    if req.get('osDisk') and not local:
+        raise ValueError('unknown OS disk placement')
+    if local:
+        config['osDisk'] = node.LOCAL
+        node.local_size(req.get('newSize', size), config['storage_gib'] if role == 'blip' else 0)
+    if req.get('monitoring'):
+        m = req['monitoring']
+        config['monitoring'] = monitoring.validate(dict(identity_id=m['identityID'], client_id=m['clientID'],
+                                                       write_url=m['writeURL']))
     tags, vm_id, disk, nic = ownership(config, name, uid)
+    base = vm_id
+    if status.get('osDisk') == node.LOCAL or (action == 'Enroll' and local):
+        disk = None
     instance = status.get('vmID')
     if action != 'Enroll':
         if not instance or status['privateIP'] != node.private_ip(name):
             raise ValueError('missing instance or unexpected address')
         vm_id = physical_id(vm_id, req['machine'])
+    if action == 'Cleanup':
+        old = req['cleanup']
+        previous = physical_id(base, old['machine'])
+        if disk or previous == vm_id or not old.get('disk'):
+            raise ValueError('invalid old disk cleanup')
+        # Only the operation following a successful recovery barrier may
+        # dispose of the pinned managed disk. The NIC is already in use.
+        current = cloud.get_resource(vm_id, cloud.COMPUTE, tags)
+        check_instance(current, tags, None, nic, instance)
+        release(previous, tags, ownership(config, name, uid)[2], None, old)
+        return {'cleaned': old['disk']}
     if action == 'Retire':
-        return retire(vm_id, tags, disk, nic, instance, req['resources'])
+        resources = req['resources']
+        if local and role == 'blip':
+            blip.retiring(req)
+        return retire(vm_id, tags, disk, nic, instance, {k: resources[k] for k in ('disk', 'nic') if k in resources})
     if action == 'Release':
         release(vm_id, tags, disk, nic, req['resources'])
         return {'released': instance}
@@ -282,7 +320,23 @@ def execute(config, operation, slots, ready, maintenance, authorize, remove, bli
     if action in ('Stage', 'Enroll'):
         pinned = {c: node.digest(req['release'][guest.artifact(c)]) for c in guest.components(name)}
         config.update({guest.artifact(c) + '_sha': sha for c, sha in pinned.items()})
-    if action == 'Attach':
+    if action == 'Attach' and local:
+        if role == 'blip' and not (req.get('resources') or {}).get('blip'):
+            raise RuntimeError('cannot replace Blip without a verified snapshot handoff')
+        if cloud.arm('GET', vm_id, cloud.COMPUTE) is not None:
+            raise RuntimeError('previous VM still exists')
+        for component in guest.components(name):
+            config[guest.artifact(component) + '_sha'] = node.digest(req['expected'][component])
+        instance = node.ensure_node(config, name, req.get('newSize', size), tags['tenon-uid'],
+                                    operation=op, handoff=req.get('resources'),
+                                    fence=lambda vm: guest.fence(str(UUID(vm)), sequence, op))
+        vm_id = base + '-' + op
+        vm = cloud.get_resource(vm_id, cloud.COMPUTE, tags)
+        check_instance(vm, tags, None, nic, instance)
+        check_shape(config, name, vm, req.get('newSize', size), req['zone'])
+    elif action == 'Attach':
+        if not disk:
+            raise ValueError('cannot reattach local NVMe')
         vm_id, instance = attach(config, name, req.get('newSize', size), tags, vm_id, disk, nic, op,
                                  req.get('resources'))
         script = guest.resume(name)
@@ -312,6 +366,13 @@ def execute(config, operation, slots, ready, maintenance, authorize, remove, bli
 
     if action in ('Enroll', 'Attach'):
         result.update(vmID=instance, machine=vm_id.split('/')[-1], privateIP=node.private_ip(name))
+        if local:
+            result['osDisk'] = node.LOCAL
+        if req.get('monitoring'):
+            if not node.has_identity(config['monitoring'], vm):
+                raise RuntimeError('missing monitoring identity')
+            script += 'systemctl is-active --quiet blip-host\nsystemctl is-active --quiet blip-agent\n'
+            result['monitoring'] = req['monitoring']
     elif action == 'Stage':
         script = guest.stage(config, name)
     elif action in ('Activate', 'Drain', 'Renew'):
@@ -320,7 +381,11 @@ def execute(config, operation, slots, ready, maintenance, authorize, remove, bli
         report = operation['status']
         if action == 'Drain':
             target = req.get('newSize', size)
-            resources = check_handoff(tags, disk, nic, vm_id, resize=target if target != size else None)
+            if not disk and not local and not req.get('remove'):
+                raise ValueError('cannot reattach local NVMe')
+            if local and seed and req['expected']['node'] != req['expected']['coordinator']:
+                raise RuntimeError('finish the Tenon release before replacement')
+            resources = check_handoff(tags, disk, nic, vm_id, resize=target if not local and target != size else None)
         if action == 'Drain' and req.get('remove') and role == 'tenon':
             missing = retire_member(config, slots, ready, maintenance, authorize, remove, report, slot, run)
             if missing:
@@ -338,7 +403,9 @@ def execute(config, operation, slots, ready, maintenance, authorize, remove, bli
                 authorize()
         if action == 'Drain':
             if role == 'blip':
-                blip.drain(req, report, authorize, run, op, status.get('blip'))
+                pin = blip.drain(req, report, authorize, run, op, status.get('blip'))
+                if local:
+                    resources['blip'] = pin
             else:
                 if role == 'mortise' and req.get('remove'):
                     # Stop routing ACP requests here before stopping the worker.
@@ -363,7 +430,7 @@ def execute(config, operation, slots, ready, maintenance, authorize, remove, bli
                 f'restored {op}' not in output.splitlines()):
             raise RuntimeError('unexpected running component digest')
         result['restored'] = True
-    if (action in ('Renew', 'Stage') or (action == 'Attach' and not req.get('repair'))) and running != req['expected']:
+    if (action in ('Renew', 'Stage') or (action == 'Attach' and (local or not req.get('repair')))) and running != req['expected']:
         raise RuntimeError('unexpected running component after maintenance')
     if role == 'blip' and action in ('Attach', 'Enroll'):
         blip.resume(req)

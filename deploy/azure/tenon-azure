@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 import admin
 import fleet
-from azurevm import certs, cloud, monitoring, node, operations
+from azurevm import certs, cloud, monitoring, node
 from blip.deploy import fabric
 
 
@@ -328,8 +328,9 @@ def rollout_api(config, apply):
     apply(release(config, 'bootstrap'))
     for role, spec in config['pools'].items():
         apply(resource('AzureVMPool', role, role=role, **spec))
+    settings = dict(monitoring=monitoring.desired(config)) if 'monitoring' in config else {}
     apply(resource('AzureControlPlane', 'default', bootstrap='bootstrap', release='bootstrap',
-                   blipCapacity=config.get('capacity', 0)))
+                   blipCapacity=config.get('capacity', 0), **settings))
 
 
 def install_api(config, boot, admins):
@@ -373,12 +374,14 @@ def ensure_group(config, name):
 
 
 def up(args, account):
+    for role, pool in args.fleet['pools'].items():
+        node.local_size(pool['size'], args.blip_storage if role == 'blip' else 0)
     assets = fleet.assets(args)
     caller = admin.caller_oid()
     config = dict(rg_id=args.rg_id, vault=args.vault, location=args.location, defer_grants=args.defer_grants,
                   vault_id=args.rg_id + '/providers/Microsoft.KeyVault/vaults/' + args.vault,
                   image='Canonical:ubuntu-24_04-lts:server:latest', groups=args.groups, cells=args.cells,
-                  cores=1, size=args.node_size, cidrs=args.allowed_cidr, **args.fleet)
+                  cores=1, size=args.node_size, osDisk=node.LOCAL, cidrs=args.allowed_cidr, **args.fleet)
     if args.monitoring:
         config['monitoring'] = monitoring.settings(args.monitoring)
     if args.create_group:
@@ -567,13 +570,44 @@ def rollout(k, args):
         time.sleep(5)
 
 
+def upgrade_templates(kube):
+    import yaml
+
+    for path in ('platform.yaml', 'trd.yaml'):
+        for doc in (HERE / 'manifests' / path).read_text().split('\n---\n'):
+            if 'kind: TenonResourceDefinition' not in doc:
+                continue
+            if yaml.safe_load(doc)['spec']['names']['plural'] in ('azurevmpools', 'azurevms', 'azurecontrolplanes'):
+                admin._kubectl(kube, 'apply', '--validate=false', '-f', '-', stdin=doc)
+
+    # Preserve the live watches, shards and service settings.
+    scripts = {'azure-rollout': HERE / 'manifests/rollout.yaml', 'mortise-replicas': REPO / 'mortise/deploy/replicas.yaml',
+               'blip-scheduler': REPO / 'blip/deploy/scheduler.yaml'}
+    resource = 'controllers.mortise.tenon.io'
+    for obj in json.loads(admin._kubectl(kube, 'get', resource, '-o', 'json'))['items']:
+        meta = obj['metadata']
+        name = meta['name']
+        path = scripts.get(re.sub(r'^blip-scheduler-[0-9]+$', 'blip-scheduler', name))
+        if path:
+            script = yaml.safe_load(path.read_text())['spec']['script']
+            if script != obj['spec']['script']:
+                log(f'Updating {name} script')
+                patch = dict(metadata=dict(resourceVersion=meta['resourceVersion']), spec=dict(script=script))
+                admin._kubectl(kube, 'patch', resource, name, '--type=merge', '--patch-file=/dev/stdin', stdin=json.dumps(patch))
+
+
 def monitor(args):
-    # The cluster connection is for authentication only. Slots and physical
-    # machines can both have changed since bootstrap.
     kube = args.kubeconfig or admin.kubeconfig(args.vault)
-    slots = json.loads(admin._kubectl(kube, 'get', 'azurevms', '-o', 'json'))['items']
-    if not slots:
-        raise ValueError('no AzureVM slots to enroll')
+
+    def get(resource, *name):
+        return json.loads(admin._kubectl(kube, 'get', resource, *name, '-o', 'json'))
+
+    plane = get('azurecontrolplane', 'default')
+    status = plane['status']
+    release = get('azurerelease', status['currentRelease'])
+    if (release['metadata']['uid'] != status['currentUID'] or release['spec']['azurevm'] != node.bundle()[0]
+            or plane['spec']['release'] != status['currentRelease'] or status.get('targetRelease')):
+        raise ValueError('run make release and wait for the current executor bundle before upgrading VM templates')
     config = dict(vault=args.vault, rg_id=args.rg_id)
     if args.workspace:
         from monitoring.setup import destination
@@ -601,53 +635,58 @@ def monitor(args):
         cloud.grant(config, identity, principal, 'f1a07417-d97a-45cb-824c-7a7467783830')
     else:
         log(f'Assign Managed Identity Operator to {principal} on {identity} externally')
-    role = json.loads(admin._kubectl(kube, 'get', 'tenonroles', 'azurevm-controller', '-o', 'json'))
+    role = get('tenonroles', 'azurevm-controller')
     rule = dict(apiGroups=['azure.tenon.io'], resources=['azurevmpools', 'azurecontrolplanes'], verbs=['list'])
     if rule not in role['rules']:
         patch = dict(metadata=dict(resourceVersion=role['metadata']['resourceVersion']), rules=[*role['rules'], rule])
         admin._kubectl(kube, 'patch', 'tenonroles', 'azurevm-controller', '--type=merge',
                        '--patch-file=/dev/stdin', stdin=json.dumps(patch))
     if args.update_controllers:
-        import yaml
-        scheduler = yaml.safe_load((REPO / 'blip/deploy/scheduler.yaml').read_text())
-        replicas = yaml.safe_load((REPO / 'mortise/deploy/replicas.yaml').read_text())
-        resource = 'controllers.mortise.tenon.io'
-        for obj in json.loads(admin._kubectl(kube, 'get', resource, '-o', 'json'))['items']:
-            meta = obj['metadata']
-            name = meta['name']
-            if not re.fullmatch(r'blip-scheduler(-[0-9]+)?|mortise-replicas', name):
-                continue
-            script = (replicas if name == 'mortise-replicas' else scheduler)['spec']['script']
-            if script != obj['spec']['script']:
-                log(f'Updating {name} script')
-                patch = dict(metadata=dict(resourceVersion=meta['resourceVersion']), spec=dict(script=script))
-                admin._kubectl(kube, 'patch', resource, name, '--type=merge', '--patch-file=/dev/stdin', stdin=json.dumps(patch))
-    for slot in slots:
-        meta, status = slot['metadata'], slot.get('status') or {}
-        name = meta['name']
-        if not status.get('machine') or not status.get('vmID') or meta.get('deletionTimestamp'):
-            raise ValueError(f'{name} is in transition; retry after the rollout')
-        tags, vm_id, _, _ = operations.ownership(config, name, meta['uid'])
-        vm_id = operations.physical_id(vm_id, status['machine'])
-        vm = cloud.get_resource(vm_id, cloud.COMPUTE, tags, optional=True)
-        instance = str(uuid.UUID(status['vmID']))
-        if not vm or vm['properties']['vmId'] != instance:
-            raise ValueError(f'{name} is being replaced')
-        log(f'Staging monitoring on {name}')
-        assigned = vm['identity'].get('userAssignedIdentities') or {}
-        if identity.lower() not in {k.lower() for k in assigned}:
-            kind = 'SystemAssigned, UserAssigned' if 'SystemAssigned' in vm['identity']['type'] else 'UserAssigned'
-            identities = {key: {} for key in [*assigned, identity]}
-            cloud.arm('PATCH', vm_id, cloud.COMPUTE, {'identity': {'type': kind, 'userAssignedIdentities': identities}})
-            vm = cloud.get_resource(vm_id, cloud.COMPUTE, tags, optional=True, ready=lambda v: identity.lower() in {
-                k.lower() for k in v['identity'].get('userAssignedIdentities') or {}})
-            if not vm or vm['properties']['vmId'] != instance:
-                raise ValueError(f'{name} is being replaced')
-        guard = f'''test "$(curl -fsS -H Metadata:true --noproxy '*' 'http://169.254.169.254/metadata/instance/compute/vmId?api-version=2021-02-01&format=text')" = {instance}
-'''
-        current = dict(config, location=vm['location'], zone=vm['zones'][0])
-        cloud.run_command(vm_id, guard + monitoring.install(current, name))
-    log('Collectors installed. Metrics require a release with the loopback exporters.')
+        upgrade_templates(kube)
+
+    # The old rollout controller knows how to resize a managed disk VM. Wait
+    # for its successor before making a new pool size visible to it.
+    for _ in range(60):
+        current = get('azurecontrolplane', 'default')
+        st = current['status']
+        if (current['metadata']['uid'] != plane['metadata']['uid'] or st['currentUID'] != status['currentUID']
+                or current['spec']['release'] != status['currentRelease'] or current['spec'].get('paused')):
+            raise ValueError('control plane changed or paused during upgrade')
+        if st.get('vmTemplateVersion') == 1 and st['phase'] == 'Ready':
+            break
+        if not args.update_controllers and not st.get('vmTemplateVersion'):
+            raise ValueError('use --update-controllers to install the VM template schema and controller')
+        time.sleep(2)
+    else:
+        raise RuntimeError('waiting for the VM template controller to report Ready')
+
+    writes = []
+
+    def change(resource, obj, **spec):
+        meta = obj['metadata']
+        if meta.get('deletionTimestamp'):
+            raise ValueError(f'deleting {resource}/{meta["name"]}')
+        patch = dict(metadata=dict(uid=meta['uid'], resourceVersion=meta['resourceVersion']), spec=spec)
+        writes.append(dict(apiVersion='azure.tenon.io/v1alpha1', resource=resource, verb='patch', name=meta['name'], patch=patch))
+
+    pools = get('azurevmpools')['items']
+    if not any(p['spec']['role'] == 'tenon' for p in pools):
+        raise ValueError('missing Tenon pool')
+    for pool in pools:
+        spec = pool['spec']
+        if spec.get('osDisk') != node.LOCAL and not args.local_nvme:
+            raise ValueError('legacy pools require --local-nvme for a clean replacement')
+        size = {'Standard_D4ds_v5': 'Standard_D4ds_v6', 'Standard_D8s_v5': 'Standard_D8ds_v6'}.get(spec['size'], spec['size'])
+        node.local_size(size)
+        if spec.get('osDisk') != node.LOCAL or spec['size'] != size:
+            change('azurevmpools', pool, size=size, osDisk=node.LOCAL)
+    desired = monitoring.desired(config)
+    if writes or current['spec'].get('monitoring') != desired:
+        change('azurecontrolplanes', current, monitoring=desired)
+        admin._kubectl(kube, 'create', '--raw', '/apis/tenon.io/v1/transactions', '-f', '-', stdin=json.dumps(dict(writes=writes)))
+        log('VM templates submitted. Follow azurecontrolplane/default and azurevmpools for rollout progress.')
+    else:
+        log('VM templates already match the live deployment.')
 
 
 def refresh(args):
@@ -789,7 +828,7 @@ def main():
     create.add_argument('--location', required=True, help='Azure region with three availability zones')
     create.add_argument('--allowed-cidr', type=lambda x: str(ipaddress.IPv4Network(x)), action='append',
                         required=True, help='source for the public API; repeat for other networks')
-    create.add_argument('--node-size', default='Standard_D4ds_v5')
+    create.add_argument('--node-size', default='Standard_D4ds_v6')
     create.add_argument('--groups', type=int, default=24)
     create.add_argument('--cells', type=int, help='default: 3 with Blip, 1 otherwise')
     create.add_argument('--admin', type=uuid.UUID, action='append', default=[], help='additional Entra object ID')
@@ -802,9 +841,10 @@ def main():
     upload.add_argument('--compatible-from', required=True, help='certified compatible source release')
     upload.add_argument('--skip-build', action='store_true')
     renew = commands.add_parser('refresh', help='stage new 90-day service clients in Key Vault for automated pickup')
-    enroll = commands.add_parser('monitor', help='stage collectors and metrics drop-ins on an existing fleet')
+    enroll = commands.add_parser('monitor', help='set the managed Prometheus destination on the live control plane')
+    enroll.add_argument('--local-nvme', action='store_true', help='also migrate legacy pools to local NVMe on Ddsv6 VMs')
     enroll.add_argument('--defer-grants', action='store_true', help='assign the publisher identity role externally')
-    enroll.add_argument('--update-controllers', action='store_true', help='update the installed platform scheduler and replica scripts')
+    enroll.add_argument('--update-controllers', action='store_true', help='upgrade the rollout schema and installed controller scripts')
     enroll.add_argument('--kubeconfig', type=Path, help='use this platform kubeconfig instead of connecting via the vault')
     target = enroll.add_mutually_exclusive_group(required=True)
     target.add_argument('--workspace', nargs=2, metavar=('GROUP', 'NAME'), help='discover the live Azure Monitor workspace and publisher')

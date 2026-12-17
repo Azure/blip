@@ -13,7 +13,7 @@ import time
 from uuid import uuid4
 from urllib.parse import urlencode
 
-from . import cloud, drain, guest, metrics, monitoring, node, operations
+from . import cloud, drain, guest, metrics, node, operations
 
 
 VMS = '/apis/azure.tenon.io/v1alpha1/azurevms'
@@ -207,19 +207,12 @@ def main():
     cloud.CLIENT_ID = config['client_id']
     tls = ssl.create_default_context(cafile='/etc/azurevm/ca.crt')
     tls.load_cert_chain('/etc/azurevm/client.crt', '/etc/azurevm/client.key')
-    path = Path('/etc/blip-metrics/monitoring.json')
-    metrics.serve(partial(items, tls), path.exists)
+    metrics.serve(partial(items, tls), Path('/etc/blip-metrics/agent.yml').exists)
     local = f"tenon-{config['ordinal']}"
     active = {}
     Thread(target=heartbeat, args=(tls, local, node.bundle()[0], Event()), daemon=True).start()
     with ThreadPoolExecutor(WORKERS) as pool:
         while True:
-            try:
-                # Existing fleets can enroll after the release without restarting the executor.
-                if path.exists():
-                    config = dict(config, monitoring=monitoring.settings(path))
-            except (OSError, KeyError, ValueError, TypeError):
-                logging.exception('Cannot reload monitoring configuration')
             try:
                 sync(tls, config, pool, active)
             except Exception:

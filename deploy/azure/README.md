@@ -60,7 +60,7 @@ rg=joinery-test
 blip/deploy/agent/build.sh joinery:base
 KUBECONFIG=$($tool up -g "$rg" --vault "$vault" --location canadacentral \
   --allowed-cidr 203.0.113.42/32 --cells 4 --mortise-replicas 1 \
-  --blip-replicas 3 --blip-capacity 6 --blip-size Standard_D8s_v5 \
+  --blip-replicas 3 --blip-capacity 6 --blip-size Standard_D8ds_v6 \
   --guest-kernel "$KERNEL" --base-image joinery:base)
 export KUBECONFIG
 kubectl get azurevmpools,azurevms,azureoperations
@@ -121,20 +121,25 @@ starting the disruptive smoke workload.
 
 ### Storage
 
-Tenon keeps its WAL and Blip keeps its file-backed DiskPool on the persistent
-OS disk. On VM sizes with the `s` feature (including both defaults), new
-storage hosts use [Premium SSD](https://learn.microsoft.com/azure/virtual-machines/disks-types#premium-ssd-size)
-with a 256 GiB minimum. This costs at least the P15 rate per host. P15 provides
-1,100 base IOPS and up to 3,500 with burst credits, versus up to 500 base and
-600 burst on the equivalent Standard SSD. Larger Blip pools get the requested
-`--blip-storage` plus 32 GiB for the system. The minimum never enlarges the pool.
-Dedicated Mortise workers and sizes without `s` use Standard SSD.
+New pools use `spec.osDisk: LocalNVMe`. The [ephemeral OS disk](https://learn.microsoft.com/azure/virtual-machines/ephemeral-os-disks)
+occupies local NVMe on each VM, with no managed OS or data disks. Tenon and
+Mortise default to `Standard_D4ds_v6` (220 GiB); Blip defaults to
+`Standard_D8ds_v6` (440 GiB). Blip's file-backed DiskPool uses `--blip-storage`
+GiB of that disk. Leave at least 32 GiB for the system.
 
-Tenon and Blip use [read-only host caching](https://learn.microsoft.com/azure/virtual-machines/disks-performance#read-only-host-caching):
-reads can hit the cache, but writes must reach the managed disk before completion.
-Replacements apply this cache mode while retaining the disk's size, SKU and data.
-Use a Premium SSD-capable size when resizing a pool with Premium disks. A release
-rollout alone doesn't change existing disks or cache settings.
+Replacing a VM starts it with an empty disk. The rollout controller replaces
+one slot at a time and waits for Tenon membership, cell recovery and service
+readiness before continuing. Keep a majority available. For Blip, it checks
+the live [snapshot mirrors](../../blip/deploy/fabric.md), withdraws capacity
+and waits for guests and volumes to drain. A single-copy snapshot blocks the
+handoff. The successor initializes a new DiskPool UID and waits for the stripe
+mirrors to recover before accepting work again.
+
+To migrate existing managed disks while enabling monitoring, follow
+[Connect the fleet](../../observability/README.md#connect-the-fleet). Each old
+disk stays detached until its replacement passes recovery. The controller then
+checks the disk's ownership, attachment state and unique ID before deleting it.
+`make release` alone only updates software.
 
 ## Get a fresh admin kubeconfig
 
@@ -180,8 +185,8 @@ printed by `refresh`.
 Scale down through the pool so the controller can drain each slot. A busy
 host may delay removal. Scaling a removed Blip slot back up creates an empty
 file-backed DiskPool at the original `--blip-storage` size. The host accepts
-work once Blip reports the new pool Ready. For a replacement that keeps its
-disk and network identity, set a new `replace` token on the slot:
+work once Blip reports the new pool Ready. For a replacement that keeps the
+slot's network identity, set a new `replace` token on the slot:
 
 ```sh
 kubectl patch azurevm tenon-0 --type=merge -p '{"spec":{"replace":"repair-1"}}'

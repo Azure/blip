@@ -25,10 +25,10 @@ def arguments(create):
     hosts = create.add_argument_group('VM pools')
     hosts.add_argument('--tenon-replicas', type=int, default=3, help='storage/API nodes including the three seeds')
     hosts.add_argument('--mortise-replicas', type=int, default=0, help='additional global Mortise VMs')
-    hosts.add_argument('--mortise-size', default='Standard_D4ds_v5')
+    hosts.add_argument('--mortise-size', default='Standard_D4ds_v6')
     hosts.add_argument('--blip-replicas', type=int, default=0, help='compute hosts; enables sandbox installation')
     hosts.add_argument('--blip-capacity', type=int, help='pre-enroll this many hosts for future scale-out')
-    hosts.add_argument('--blip-size', default='Standard_D8s_v5', help='size supporting nested KVM')
+    hosts.add_argument('--blip-size', default='Standard_D8ds_v6', help='size supporting nested KVM and local NVMe')
     hosts.add_argument('--blip-storage', type=int, default=40, metavar='GiB', help='file-backed DiskPool per host')
     guest = create.add_argument_group('sandbox installation (--blip-replicas > 0)')
     guest.add_argument('--guest-kernel', type=Path, help='local x86_64 guest kernel')
@@ -56,7 +56,7 @@ def configure(args):
         if not operations.valid_size(size):
             raise ValueError(f'invalid {role} VM size')
         if replicas:
-            pools[role] = dict(replicas=replicas, size=size, zones=['1', '2', '3'])
+            pools[role] = dict(replicas=replicas, size=size, osDisk=node.LOCAL, zones=['1', '2', '3'])
     if not args.blip_replicas:
         if any([args.guest_kernel, args.guest_initramfs, args.mortise_image, args.base_image, args.cloud_hypervisor, args.crane,
                 args.blip_capacity]):

@@ -83,11 +83,16 @@ end
 local function recheck(req)
   return {action = "Check", node = req.node, uid = req.uid, canary = req.canary,
           replace = req.replace, cycle = req.cycle, verify = req.verify, enrolled = req.enrolled,
-          removed = req.removed}
+          removed = req.removed, cleanup = req.cleanup}
 end
 
 local function observed(req, result)
   local st = {phase = "Ready", message = "", running = result.running}
+  if req.action == "Enroll" or req.action == "Attach" then
+    st.monitoring = result.monitoring or null
+    st.osDisk = result.osDisk or null
+    if result.osDisk then st.staged = null end
+  end
   if req.action == "Stage" then
     st.staged = req.releaseUID
   elseif req.action == "Renew" then
@@ -117,11 +122,14 @@ local function finish(s, req, result, vm)
                   started = null, waitingSince = null}
   local next_step
   if result.missing then
-    -- An externally removed instance can be reattached only to its own
-    -- detached, tagged disk and NIC. Do not interrupt an unrelated slot.
+    -- Repair the last applied template, not a newer desired size or release.
     local missing = get("slots", result.missing)
     if not missing or missing.metadata.uid ~= result.uid then return wait(s, "Blocked", "Lost slot") end
-    next_step = {action = "Attach", node = result.missing, uid = result.uid, repair = true}
+    if missing.spec.role == "blip" and missing.status.osDisk then
+      return wait(s, "Blocked", "Lost local Blip storage on " .. result.missing .. "; verify snapshot coverage")
+    end
+    next_step = {action = "Attach", node = result.missing, uid = result.uid, repair = true,
+                 osDisk = missing.status.osDisk, monitoring = missing.status.monitoring}
     if a == "Check" and (req.node or req.enrolled or req.removed) and not s.resume then
       change.resume = recheck(req)
     end
@@ -138,12 +146,19 @@ local function finish(s, req, result, vm)
     change.checked, change.recovery = now(), null
     if req.verify then change.verified = req.verify end
     if vm then st.replace, st.cycle = req.replace, req.cycle end
-    if s.resume then next_step, change.resume = s.resume, null end
+    if req.cleanup then
+      next_step = {action = "Cleanup", node = req.node, cleanup = req.cleanup}
+    elseif s.resume then next_step, change.resume = s.resume, null end
+  elseif a == "Cleanup" then
+    if result.cleaned ~= req.cleanup.disk then return wait(s, "Blocked", "Unconfirmed old disk deletion") end
   elseif a == "Enroll" or a == "Attach" or a == "Stage" or a == "Renew" then
     change.verified = null
     st = observed(req, result)
     if a == "Attach" or a == "Renew" or result.provisioned then
       next_step = {action = "Check", node = req.node, replace = req.replace, cycle = req.cycle}
+      if a == "Attach" and result.osDisk and req.resources and req.resources.disk then
+        next_step.cleanup = {machine = req.machine, disk = req.resources.disk}
+      end
     elseif a == "Enroll" then
       change.checked = null
     end
@@ -163,7 +178,8 @@ local function finish(s, req, result, vm)
     end
     next_step = {action = a == "Drain" and "Retire" or (req.remove and "Release" or "Attach"),
                  node = req.node, replace = req.replace, cycle = req.cycle, newSize = req.newSize,
-                 remove = req.remove, resources = result.resources or req.resources}
+                 remove = req.remove, resources = result.resources or req.resources,
+                 monitoring = req.monitoring, osDisk = req.osDisk}
   elseif a == "Release" then
     if seed[req.node] or not req.remove or result.released ~= req.vmID then
       return wait(s, "Blocked", "Invalid slot release")
@@ -179,14 +195,18 @@ local function finish(s, req, result, vm)
     st.phase = "Recovering"
   end
   if vm then
-    patch("slots", key(vm), {status = st, spec = a == "Attach" and {size = req.newSize} or nil})
+    patch("slots", key(vm), {status = st, spec = a == "Attach" and {size = req.newSize, osDisk = result.osDisk} or nil})
   end
   delete("actions", ACTION)
   update(change)
 end
 
 local function dispatch(s, spec, vms, req, vm)
-  if req.action == "Check" then
+  -- Pin the VM template in the operation. A retry on a different executor
+  -- must finish that request even if the desired configuration has changed.
+  if req.action == "Enroll" then
+    req.monitoring, req.osDisk = spec.monitoring, vm.spec.osDisk
+  elseif req.action == "Check" then
     req.seconds = (spec.strategy or {}).minReadySeconds or 30
     if req.canary then req.seconds = req.seconds * 2 end
     if not vm and not req.enrolled and not req.removed then req.seconds = 2 end
@@ -205,7 +225,7 @@ end
 local function enrollment(pool)
   if not pool or pool.metadata.deletionTimestamp then return end
   local spec = pool.spec
-  return table.concat({pool.metadata.uid, spec.replicas, spec.size, table.concat(spec.zones or zones)}, ":")
+  return table.concat({pool.metadata.uid, spec.replicas, spec.size, spec.osDisk or "", table.concat(spec.zones or zones)}, ":")
 end
 
 -- Only independent non-disruptive actions use slot-named operations. Keep a
@@ -276,8 +296,8 @@ local function parallel(s, spec, vms, batch)
         if batch.action == "Stage" and st.machine and st.staged ~= batch.releaseUID then
           req = {action = "Stage", release = batch.release, releaseUID = batch.releaseUID}
         elseif batch.action == "Enroll" and not seed[name] and not st.machine then
-          req = {action = "Enroll", release = batch.release, cycle = spec.cycle or "",
-                 replace = vm.spec.replace or ""}
+          req = {action = "Enroll", release = batch.release, cycle = spec.cycle or "", monitoring = spec.monitoring,
+                 replace = vm.spec.replace or "", osDisk = vm.spec.osDisk}
         end
         if req then
           sequence, outstanding = sequence + 1, outstanding + 1
@@ -324,6 +344,13 @@ local function start(s, spec, vms, order, action, release, id)
     end
   end
   return parallel(s, spec, vms, batch)
+end
+
+local function configured(st, desired)
+  local current = st.monitoring
+  if not current or not desired then return current == desired end
+  return current.identityID == desired.identityID and current.clientID == desired.clientID
+      and current.writeURL == desired.writeURL
 end
 
 local function rollout(s, spec, vms, old, target, order, desired, remove)
@@ -375,13 +402,18 @@ local function rollout(s, spec, vms, old, target, order, desired, remove)
   for _, name in ipairs(order) do
     local vm = vms[name]
     if vm.spec.size ~= desired[name].size or vm.status.replace ~= (vm.spec.replace or "")
-        or vm.status.cycle ~= (spec.cycle or "") then
+        or vm.status.cycle ~= (spec.cycle or "") or vm.status.osDisk ~= desired[name].osDisk
+        or not configured(vm.status, spec.monitoring) then
+      if not desired[name].osDisk and (vm.status.osDisk or not configured(vm.status, spec.monitoring)) then
+        return wait(s, "Blocked", "Set LocalNVMe and a compatible size on pool " .. vm.spec.pool)
+      end
       return dispatch(s, spec, vms, {action = "Drain", cycle = spec.cycle or "",
+        osDisk = desired[name].osDisk, monitoring = spec.monitoring,
         replace = vm.spec.replace or "", newSize = desired[name].size}, vm)
     end
   end
-  if s.phase ~= "Ready" or s.totalNodes ~= #order or s.cycle ~= (spec.cycle or "") then
-    update({phase = "Ready", totalNodes = #order, cycle = spec.cycle or "", message = ""})
+  if s.phase ~= "Ready" or s.totalNodes ~= #order or s.cycle ~= (spec.cycle or "") or s.vmTemplateVersion ~= 1 then
+    update({phase = "Ready", totalNodes = #order, cycle = spec.cycle or "", message = "", vmTemplateVersion = 1})
   end
   queue(PLANE, 60)
 end
@@ -409,10 +441,10 @@ local function template(pool, i)
   if n >= SLOT_LIMIT then return end
   if spec.role == "mortise" then n = n + #seeds end
   return spec.role .. "-" .. n, {role = spec.role, size = spec.size, zone = zone,
-    pool = key(pool), poolUID = pool.metadata.uid}
+    pool = key(pool), poolUID = pool.metadata.uid, osDisk = spec.osDisk}
 end
 
-local function plan(s, vms, blipCapacity)
+local function plan(s, vms, blipCapacity, monitoring)
   local pools, desired, order, counts = {}, {}, {}, {}
   for _, pool in ipairs(list("pools", "pools")) do
     -- The index pins membership, not changes to an existing pool's spec.
@@ -460,7 +492,8 @@ local function plan(s, vms, blipCapacity)
     local want, st = desired[name], vm.status or {}
     if st.phase == "Ready" then
       count.readyReplicas = count.readyReplicas + 1
-      if want and vm.spec.size == want.size and vm.spec.zone == want.zone then
+      if want and vm.spec.size == want.size and vm.spec.zone == want.zone
+          and st.osDisk == want.osDisk and configured(st, monitoring) then
         count.updatedReplicas = count.updatedReplicas + 1
       end
     end
@@ -557,7 +590,7 @@ function reconcile(k)
     return dispatch(s, spec, vms, s.pending, vm)
   end
   if spec.paused then return wait(s, "Paused", "") end
-  local order, desired, remove = plan(s, vms, spec.blipCapacity or 0)
+  local order, desired, remove = plan(s, vms, spec.blipCapacity or 0, spec.monitoring)
   if not order then return end
   local old = get("releases", s.currentRelease or spec.bootstrap)
   if not old or old.metadata.deletionTimestamp or (s.currentUID and old.metadata.uid ~= s.currentUID) then

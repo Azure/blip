@@ -163,6 +163,77 @@ class DrainTest(unittest.TestCase):
         self.assertIn('systemctl stop blip', self.run.call_args.args[1])
         self.assertIn(self.instance, self.run.call_args.args[1])
 
+    def test_local_replacement_waits_for_mirrors_on_live_disks(self):
+        self.op['spec']['request'].update(remove=False, osDisk=node.LOCAL, newSize='Standard_D8ds_v6')
+        snapshot = dict(metadata=meta('save'), spec={})
+        self.collections['snapshots'] = [snapshot]
+        self.attempt('single-copy')
+        self.assertFalse(self.writes)
+        snapshot['spec']['striping'] = {}
+        origin = 'blip-1'
+        layout = dict(phase='Ready', uid=snapshot['metadata']['uid'], source=origin, slots=[])
+        hosts = {}
+        snapshot['status'] = dict(origin=origin, striping=layout, hosts=hosts)
+        for name in (NAME, origin, 'blip-2'):
+            layout['slots'].append(dict(node=name, generation=2, session='live'))
+            host, pool = self.host, self.pool
+            if name != NAME:
+                host, pool = deepcopy(host), deepcopy(pool)
+                host['metadata'] = meta(name)
+                pool['metadata'].update(meta(name))
+                tenant = deepcopy(self.objects[drain.TENANTS + 'blip-host-' + NAME])
+                m = tenant['metadata']
+                m.update(name='blip-host-' + name, uid=str(uuid4()))
+                m['annotations'].update({'blip.tenon.io/uid': m['uid'], 'blip.tenon.io/fabric': 'default/host/' + name})
+                self.objects[drain.TENANTS + m['name']] = tenant
+                dest = dict(name=name, uid=m['uid'], address=host['spec']['address'])
+                self.objects[drain.COMPUTE + 'blipnodenetworks/' + name] = dict(metadata=meta(name), spec=dict(host=dest))
+                base = '/tenants/' + m['uid'] + drain.COMPUTE
+                self.objects[base + 'bliphosts/' + name] = host
+                self.objects[base + 'diskpools'] = dict(metadata={}, items=[pool])
+            host['status'] = dict(ready=True, session='live', storage=dict(striping=True))
+            hosts[name] = dict(phase='Stored', shard=2, shardPool=pool['metadata']['uid'])
+        hosts[origin]['shard'] = 1
+        self.attempt('waiting for snapshot')
+        self.assertFalse(self.writes)
+        hosts[origin]['shard'] = 2
+        self.cordon()
+        old = hosts[origin]['shardPool']
+        hosts[origin]['shardPool'] = 'stale'
+        self.attempt('waiting for snapshot')
+        self.run.assert_not_called()
+        hosts[origin]['shardPool'] = old
+        controller.execute(None, self.config, deepcopy(self.op))
+        self.assertIn('systemctl stop blip', self.run.call_args.args[1])
+        result = self.op['status']['result']
+        req = dict(self.op['spec']['request'], action='Retire', resources=result['resources'])
+        blip = drain.Blip(lambda *a, **kw: self.api(None, *a, **kw), lambda path: controller.items(None, path),
+                          lambda: None, GIB)
+        layout['phase'] = 'Degraded'
+        layout['slots'][0]['offline'] = True
+        blip.retiring(req)
+        layout['slots'][1]['offline'] = True
+        with self.assertRaisesRegex(RuntimeError, 'waiting for snapshot'):
+            blip.retiring(req)
+        del layout['slots'][1]['offline']
+        req['action'] = 'Attach'
+        with self.assertRaisesRegex(RuntimeError, 'finalization'):
+            blip.resume(req)
+        self.collections['diskpools'].clear()
+        with self.assertRaisesRegex(RuntimeError, 'regrown'):
+            blip.resume(req)
+        new = self.collections['diskpools'][0]
+        new['metadata']['finalizers'] = ['compute.tenon.io/blip']
+        new['status'] = {'phase': 'Ready'}
+        layout['phase'] = 'Ready'
+        del layout['slots'][0]['offline']
+        with self.assertRaisesRegex(RuntimeError, 'waiting for snapshot'):
+            blip.resume(req)
+        self.assertTrue(self.host['metadata']['annotations'][drain.DRAIN])
+        hosts[NAME]['shardPool'] = new['metadata']['uid']
+        blip.resume(req)
+        self.assertIsNone(self.host['metadata']['annotations'][drain.DRAIN])
+
     def test_replaced_or_foreign_objects_never_grant_retirement(self):
         self.check.side_effect = RuntimeError('cluster recovering')
         self.attempt('cluster recovering')

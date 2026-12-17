@@ -51,32 +51,41 @@ Azure executor with `make release`. Once the rollout is Ready, run:
 ```sh
 export PATH="$PWD/deploy/azure/.local/venv/bin:$PATH"
 deploy/azure/tenon-azure monitor -g "$RG" --vault "$VAULT" \
-  --workspace "$MON_RG" "$MON_NAME" --update-controllers
+  --workspace "$MON_RG" "$MON_NAME" --update-controllers --local-nvme
+export KUBECONFIG="$(deploy/azure/tenon-azure kubeconfig --vault "$VAULT")"
+kubectl get azurecontrolplane,azurevmpools,azureoperations
 ```
 
-Run as a current fleet operator. Enrollment reads Tenon's `AzureVM` objects,
-resolves the physical machine from `status.machine`, and checks ownership
-and `status.vmID` against Azure. It uses the VM's current region and zone.
-The vault name identifies the deployment and lets the command obtain a
-platform connection. Pass `--kubeconfig PATH` to use an existing connection.
-Neither `.deploy.env` nor the original pool counts or VM names are needed.
+Run as a fleet administrator. This starts a **rolling VM replacement**.
+The command reads the live AzureControlPlane, release and pools from Tenon.
+The vault name identifies the deployment and provides a platform connection;
+pass `--kubeconfig PATH` to use an existing connection. There is no dependency
+on `.deploy.env`, bootstrap pool counts or physical VM names.
 
 `--workspace` reads the workspace, its default ingestion rule and endpoint,
 and the `<name>-metrics` identity in the Azure CLI subscription. The rule
 and endpoint live in Azure's managed resource group. If the operator cannot
 read that group, use `--monitoring "$cfg"` instead for the destination.
 
-The command updates the executor's inventory access, grants the fleet identity
-Managed Identity Operator on the publisher and attaches the publisher alongside
-each VM's existing identities. `--update-controllers` also updates the installed
-scheduler and replica controller scripts, preserving shard and runtime settings.
-For externally managed role assignments, use `--defer-grants` and assign the
-operator role separately. Rerun enrollment to refresh collector configuration.
+The command updates the executor's inventory access and grants the fleet identity
+Managed Identity Operator on the publisher. For externally managed assignments,
+use `--defer-grants` and grant the role separately. `--update-controllers` updates
+the VM schemas and rollout, scheduler and replica scripts, preserving live shard
+and runtime settings. It waits for the new rollout controller to report Ready.
+
+One Tenon transaction sets `AzureControlPlane.spec.monitoring` and, with
+`--local-nvme`, migrates the existing pool templates to [local NVMe](../deploy/azure/README.md#storage).
+It maps D4ds_v5 to D4ds_v6 and D8s_v5 to D8ds_v6, preserving replica counts
+and zones. The controller attaches the publisher identity and installs the
+collectors when provisioning each VM. Wait for the control plane to report
+Ready and every pool's updated and ready counts to match its desired count.
+Inspect `kubectl get azureoperations -o yaml` for any blocked handoff.
+Reapplying identical settings leaves running VMs in place.
 
 For a **new deployment**, add `MONITORING=/absolute/path/to/config.json` to
 `.deploy.env` before `make deploy`, or pass `--monitoring "$cfg"` to `up`.
 Omit `CREATE_GROUP=true` for a pre-created fleet group. Subsequent VM creation
-uses the settings on the seeds. Pass `--monitoring "$cfg"` to `down` to
+uses the template in Tenon. Pass `--monitoring "$cfg"` to `down` to
 remove the fleet identity's publisher grant during teardown. The monitoring
 group has its own lifecycle.
 

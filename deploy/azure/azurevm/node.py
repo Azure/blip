@@ -32,6 +32,16 @@ EXTENSION_IP = '10.42.0.5'
 BOOT_DIR = '/var/lib/blip/boot-assets'
 # Two P-256 keys and certificate chains per host fit in a 25 KiB Key Vault secret.
 SLOTS_PER_SECRET = 8
+LOCAL = 'LocalNVMe'
+# Gen2 Ddsv6 sizes with a single local NVMe device. Reject a bad template
+# before draining a healthy VM, not after discarding its local disk.
+NVME_GIB = {'Standard_D4ds_v6': 220, 'Standard_D8ds_v6': 440}
+
+
+def local_size(size, storage_gib=0):
+    if size not in NVME_GIB or storage_gib + 32 > NVME_GIB[size]:
+        raise ValueError(f'{size} needs a supported local NVMe disk with room for {storage_gib} GiB and the OS')
+    return NVME_GIB[size]
 
 
 def slot_id(slot):
@@ -71,6 +81,8 @@ def ensure_nic(config, nic_id, tags, slot, *, withdrawing=False):
         backends.append(config['extension_pool'])
 
     def configured(nic):
+        if config.get('osDisk') == LOCAL and not nic['properties'].get('enableAcceleratedNetworking'):
+            return False
         for entry in nic['properties'].get('ipConfigurations', []):
             props = entry['properties']
             pools = props.get('loadBalancerBackendAddressPools', [])
@@ -86,9 +98,11 @@ def ensure_nic(config, nic_id, tags, slot, *, withdrawing=False):
             'privateIPAllocationMethod': 'Static', 'privateIPAddress': ip,
             'subnet': {'id': config['subnet']}, 'loadBalancerBackendAddressPools': [{'id': p} for p in backends],
         }
+        accelerated = config.get('osDisk') == LOCAL or bool(nic and nic['properties'].get('enableAcceleratedNetworking'))
         cloud.arm('PUT', nic_id, cloud.NETWORK, {
             'location': config['location'], 'tags': nic['tags'] if nic else tags,
-            'properties': {'ipConfigurations': [{'name': 'ipconfig1', 'properties': settings}]},
+            'properties': {'enableAcceleratedNetworking': accelerated,
+                           'ipConfigurations': [{'name': 'ipconfig1', 'properties': settings}]},
         })
         cloud.get_resource(nic_id, cloud.NETWORK, tags, ready=configured)
 
@@ -127,20 +141,25 @@ def vm_body(config, name, slot, size, tags, nic_id, *, disk_id=None):
         disk.update(osType='Linux', createOption='Attach', managedDisk={'id': disk_id})
         return vm
 
-    premium = role != 'mortise' and premium_size(size)
-    disk.update(name=name + '-osdisk', createOption='FromImage',
-                managedDisk={'storageAccountType': 'Premium_LRS' if premium else 'StandardSSD_LRS'})
-    if role == 'blip':
-        disk['diskSizeGB'] = config['storage_gib'] + 32
-    if premium:
-        # P15 is the first tier above Standard SSD's 500 base IOPS. Extra
-        # headroom on the OS disk must not change the pinned DiskPool size.
-        disk['diskSizeGB'] = max(256, disk.get('diskSizeGB', 0))
+    if config.get('osDisk') == LOCAL:
+        gib = local_size(size, config['storage_gib'] if role == 'blip' else 0)
+        disk.update(createOption='FromImage', deleteOption='Delete', caching='ReadOnly', diskSizeGB=gib,
+                    diffDiskSettings={'option': 'Local', 'placement': 'NvmeDisk'},
+                    managedDisk={'storageAccountType': 'Standard_LRS'})
+        vm['properties']['storageProfile']['diskControllerType'] = 'NVMe'
+    else:
+        premium = role != 'mortise' and premium_size(size)
+        disk.update(name=name + '-osdisk', createOption='FromImage',
+                    managedDisk={'storageAccountType': 'Premium_LRS' if premium else 'StandardSSD_LRS'})
+        if role == 'blip':
+            disk['diskSizeGB'] = config['storage_gib'] + 32
+        if premium:
+            disk['diskSizeGB'] = max(256, disk.get('diskSizeGB', 0))
     publisher, offer, sku, version = config['image'].split(':')
     props = vm['properties']
     props['storageProfile']['imageReference'] = dict(publisher=publisher, offer=offer, sku=sku, version=version)
     props['osProfile'] = {
-        'computerName': name, 'adminUsername': 'azureuser',
+        'computerName': slot, 'adminUsername': 'azureuser',
         'linuxConfiguration': {
             'disablePasswordAuthentication': True, 'provisionVMAgent': True,
             'ssh': {'publicKeys': [{'path': '/home/azureuser/.ssh/authorized_keys', 'keyData': config['ssh']}]},
@@ -163,7 +182,7 @@ def tag_disk(disk_id, vm_id, tags, installed):
     cloud.get_resource(disk_id, DISK_API, {}, ready=lambda d: tags.items() <= (d.get('tags') or {}).items())
 
 
-def ensure_node(config, slot, size, uid, *, fence=None) -> str:
+def ensure_node(config, slot, size, uid, *, fence=None, operation=None, handoff=None) -> str:
     role, ordinal = slot_id(slot)
     if not uid or not config['vault']:
         raise ValueError('expected uid and vault')
@@ -171,25 +190,41 @@ def ensure_node(config, slot, size, uid, *, fence=None) -> str:
     if role == 'blip' and name not in config.get('hosts', {}):
         raise RuntimeError(f'{name} was not enrolled in the sandbox fabric')
     tags, vm_id, disk_id, nic_id = resources(config, name, uid)
+    local = config.get('osDisk') == LOCAL
+    if operation:
+        if not local:
+            raise ValueError('fresh replacement requires local NVMe')
+        vm_id += '-' + operation
+        interface = cloud.get_resource(nic_id, cloud.NETWORK, tags)
+        if handoff and interface['properties']['resourceGuid'] != handoff['nic']:
+            raise RuntimeError('NIC changed during handoff')
+        attached = (interface['properties'].get('virtualMachine') or {}).get('id')
+        if attached and attached.lower() != vm_id.lower():
+            raise RuntimeError('waiting for NIC detach')
+    vm_tags = dict(tags, **{'tenon-operation': operation}) if operation else tags
 
     def identified(vm):
         return vm['properties'].get('vmId')
 
-    vm = cloud.get_resource(vm_id, cloud.COMPUTE, tags, optional=True, ready=identified)
-    if vm is None and cloud.arm('GET', disk_id, DISK_API) is not None:
+    vm = cloud.get_resource(vm_id, cloud.COMPUTE, vm_tags, optional=True, ready=identified)
+    if vm is None and not operation and cloud.arm('GET', disk_id, DISK_API) is not None:
         raise RuntimeError(f'refusing to reuse existing disk {disk_id}')
     ensure_nic(config, nic_id, tags, name)
     if vm is None:
-        cloud.arm('PUT', vm_id, cloud.COMPUTE, vm_body(config, name, name, size, tags, nic_id))
-        vm = cloud.get_resource(vm_id, cloud.COMPUTE, tags, ready=identified)
+        cloud.arm('PUT', vm_id, cloud.COMPUTE, vm_body(config, vm_id.rsplit('/', 1)[1], name, size, vm_tags, nic_id))
+        vm = cloud.get_resource(vm_id, cloud.COMPUTE, vm_tags, ready=identified)
 
     props = vm['properties']
     if role == 'tenon' and ordinal < config['replicas'] and not has_identity(config, vm):
         raise RuntimeError(f'missing controller identity on {vm_id}')
-    check_attachments(vm, disk_id, nic_id)
+    check_attachments(vm, None if local else disk_id, nic_id)
+    check_detach(vm)
+    if 'monitoring' in config and not has_identity(config['monitoring'], vm):
+        raise RuntimeError('missing monitoring identity')
     instance = props['vmId']
     installed = vm['tags'].get('tenon-installed') == instance
-    tag_disk(disk_id, vm_id, tags, installed)
+    if not local:
+        tag_disk(disk_id, vm_id, tags, installed)
     if not installed:
         # A late Run Command from scale-out must not overwrite a newer
         # activation. Bootstrap has no AzureOperation sequence yet.
@@ -205,11 +240,11 @@ def ensure_node(config, slot, size, uid, *, fence=None) -> str:
         else:
             install_service(config, role, ordinal, run)
         # A replacement can reuse the ARM name while the installer runs.
-        vm = cloud.get_resource(vm_id, cloud.COMPUTE, tags)
+        vm = cloud.get_resource(vm_id, cloud.COMPUTE, vm_tags)
         if vm['properties']['vmId'] != instance:
             raise RuntimeError(f'{vm_id} was replaced during installation')
         cloud.arm('PATCH', vm_id, cloud.COMPUTE, {'tags': {**vm['tags'], 'tenon-installed': instance}})
-        cloud.get_resource(vm_id, cloud.COMPUTE, tags, ready=lambda v: v['tags'].get('tenon-installed') == instance)
+        cloud.get_resource(vm_id, cloud.COMPUTE, vm_tags, ready=lambda v: v['tags'].get('tenon-installed') == instance)
     return instance
 
 
@@ -231,16 +266,24 @@ def resources(config, slot, uid):
 def check_attachments(vm, disk, nic):
     props = vm['properties']
     storage = props['storageProfile']
-    if (storage['osDisk']['managedDisk']['id'].lower() != disk.lower() or storage.get('dataDisks')
+    os_disk = storage['osDisk']
+    placement = os_disk.get('diffDiskSettings') or {}
+    managed = (os_disk.get('managedDisk') or {}).get('id')
+    if disk:
+        matches = not placement and managed and managed.lower() == disk.lower()
+    else:
+        matches = not managed and placement.get('option') == 'Local' and placement.get('placement') == 'NvmeDisk'
+    if (not matches or storage.get('dataDisks')
             or [n['id'].lower() for n in props['networkProfile']['networkInterfaces']] != [nic.lower()]):
         raise RuntimeError('unexpected disk or NIC on Tenon VM')
 
 
 def check_detach(vm):
     props = vm['properties']
-    if (props['storageProfile']['osDisk'].get('deleteOption') != 'Detach'
+    disk = props['storageProfile']['osDisk']
+    if (disk.get('deleteOption') != ('Delete' if disk.get('diffDiskSettings') else 'Detach')
             or props['networkProfile']['networkInterfaces'][0]['properties'].get('deleteOption') != 'Detach'):
-        raise RuntimeError('OS disk and NIC must both survive VM deletion')
+        raise RuntimeError('NIC and managed OS disk must survive retirement; local OS disk must be deleted')
 
 
 def client_cert(pem, expected):

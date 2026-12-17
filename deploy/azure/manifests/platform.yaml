@@ -36,7 +36,7 @@ spec:
         description: Desired Azure capacity. One pool per role. Deleting a worker pool drains its slots. The Tenon pool is permanent.
         example:
           metadata: {name: tenon}
-          spec: {role: tenon, replicas: 6, size: Standard_D4ds_v5, zones: ['1', '2', '3']}
+          spec: {role: tenon, replicas: 6, size: Standard_D4ds_v6, osDisk: LocalNVMe, zones: ['1', '2', '3']}
         required: [spec]
         properties:
           spec:
@@ -45,11 +45,12 @@ spec:
             properties:
               role: {type: string, enum: [tenon, mortise, blip], description: 'Storage and API nodes, additional controller managers, or compute hosts.'}
               replicas: {type: integer, minimum: 0, maximum: 1000, description: Desired VM count. Tenon includes the three permanent seeds and requires at least three.}
+              osDisk: {type: string, enum: [LocalNVMe], description: Clean ephemeral OS and service storage on local NVMe. Omitted on legacy managed pools.}
               size:
                 type: string
                 maxLength: 64
                 pattern: '^Standard_[A-Z][A-Za-z]*[0-9][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*$'
-                description: Azure SKU. Changes roll through the pool one disk handoff at a time.
+                description: Azure SKU. Changes roll through the pool one slot at a time.
               zones:
                 type: array
                 description: Ordered distinct availability zones for workers. Defaults to 1, 2, 3. The three seeds stay in their original zones.
@@ -62,7 +63,7 @@ spec:
               phase: {type: string, description: Current pool reconciliation phase.}
               replicas: {type: integer, description: Number of owned slots.}
               readyReplicas: {type: integer, description: Slots through the recovery barrier.}
-              updatedReplicas: {type: integer, description: Ready slots at the requested size and zone.}
+              updatedReplicas: {type: integer, description: 'Ready slots at the requested size, zone, storage and monitoring configuration.'}
               message: {type: string, description: Reason for a delay.}
 ---
 apiVersion: tenon.io/v1
@@ -91,14 +92,15 @@ spec:
             type: object
             required: [role, size, pool, poolUID, zone]
             properties:
-              replace: {type: string, maxLength: 64, description: 'Change this token to cycle just this VM, retaining its disk and network identity.'}
+              replace: {type: string, maxLength: 64, description: 'Change this token to cycle just this VM, retaining its network identity.'}
               role: {type: string, enum: [tenon, mortise, blip], description: Workload role inherited from the pool.}
               pool: {type: string, minLength: 1, description: Name of the owning AzureVMPool.}
               poolUID: {type: string, minLength: 1, description: Immutable identity of the owning pool.}
-              zone: {type: string, enum: ['1','2','3'], description: Availability zone of the managed disk.}
+              zone: {type: string, enum: ['1','2','3'], description: Availability zone of the VM.}
+              osDisk: {type: string, enum: [LocalNVMe], description: Storage placement inherited from the pool.}
               size:
                 type: string
-                description: Azure VM size available in the node's zone, such as Standard_D4ds_v5.
+                description: Azure VM size available in the node's zone, such as Standard_D4ds_v6.
                 maxLength: 64
                 pattern: '^Standard_[A-Z][A-Za-z]*[0-9][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*$'
           status:
@@ -107,6 +109,8 @@ spec:
             properties:
               phase: {type: string, description: 'Current provisioning, activation or recovery step.'}
               machine: {type: string, description: Current physical Azure VM name.}
+              osDisk: {type: string, enum: [LocalNVMe], description: Verified local NVMe placement on the running VM.}
+              monitoring: {type: object, x-kubernetes-preserve-unknown-fields: true, description: Managed Prometheus settings applied to this VM instance.}
               running: {type: object, x-kubernetes-preserve-unknown-fields: true, description: Verified running SHA-256 by service.}
               executor: {type: object, x-kubernetes-preserve-unknown-fields: true, description: Local AzureVM process heartbeat and bundle digest.}
               blip: {type: object, x-kubernetes-preserve-unknown-fields: true, description: Ready Blip lease and host and DiskPool identities projected from the infrastructure tenant for this VM instance.}

@@ -32,7 +32,16 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 | `paused` | boolean | Stop between operations after completing any outstanding recovery. |
 | `retry` | string | Change this token to retry an AzureVM activation after automatic restoration. Maximum length: 64. |
 | `cycle` | string | Change this token to replace VMs one at a time. Maximum length: 64. |
+| [`monitoring`](#specmonitoring) | object | Managed Prometheus settings for every VM. Remove to disable collection. |
 | [`strategy`](#specstrategy) | object |  |
+
+### `spec.monitoring`
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `identityID` | string | **Required.** Resource ID of the dedicated metrics publisher identity. Pattern: `(?i)^/subscriptions/[0-9a-f-]+/resourceGroups/[\w.-]+/providers/Microsoft\.ManagedIdentity/userAssignedIdentities/[\w-]+$`. |
+| `clientID` | string | **Required.** Client ID of the metrics publisher identity. Pattern: `^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`. |
+| `writeURL` | string | **Required.** Prometheus remote-write URL for the workspace default ingestion rule. Pattern: `(?i)^https://[a-z0-9.-]+\.metrics\.ingest\.monitor\.azure\.com/dataCollectionRules/dcr-[0-9a-f]+/streams/Microsoft-PrometheusMetrics/api/v1/write\?api-version=[0-9-]+$`. |
 
 ### `spec.strategy`
 

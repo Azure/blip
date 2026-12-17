@@ -12,7 +12,7 @@ from . import guest, monitoring
 
 API = '/apis/azure.tenon.io/v1alpha1/'
 BOUNDS = (0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1200, 3600, float('inf'))
-OPERATIONS = ('Check', 'Stage', 'Enroll', 'Activate', 'Attach', 'Release', 'Retire', 'Drain', 'Renew', 'Other')
+OPERATIONS = ('Check', 'Stage', 'Enroll', 'Activate', 'Attach', 'Release', 'Retire', 'Drain', 'Cleanup', 'Renew', 'Other')
 lock = Lock()
 attempts = {(op, result): 0 for op in OPERATIONS for result in ('ok', 'retry')}
 bins = {op: [0] * len(BOUNDS) for op in OPERATIONS}
