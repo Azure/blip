@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 import admin
 import fleet
-from azurevm import certs, cloud, node
+from azurevm import certs, cloud, monitoring, node, operations
 from blip.deploy import fabric
 
 
@@ -379,6 +379,8 @@ def up(args, account):
                   vault_id=args.rg_id + '/providers/Microsoft.KeyVault/vaults/' + args.vault,
                   image='Canonical:ubuntu-24_04-lts:server:latest', groups=args.groups, cells=args.cells,
                   cores=1, size=args.node_size, cidrs=args.allowed_cidr, **args.fleet)
+    if args.monitoring:
+        config['monitoring'] = monitoring.settings(args.monitoring)
     if args.create_group:
         ensure_group(config, args.resource_group)
     if vault(config, caller, account):
@@ -565,6 +567,63 @@ def rollout(k, args):
         time.sleep(5)
 
 
+def monitor(args):
+    config, kube = existing(args)
+    config['monitoring'] = monitoring.settings(args.monitoring)
+    identity = config['monitoring']['identity_id']
+    controller = args.rg_id + '/providers/Microsoft.ManagedIdentity/userAssignedIdentities/' + args.vault
+    obj = cloud.arm('GET', controller, cloud.IDENTITY)
+    if not obj or (obj.get('tags') or {}).get('tenon-deploy') != args.vault:
+        raise ValueError('unowned managed identity')
+    principal = obj['properties']['principalId']
+    if not args.defer_grants:
+        cloud.grant(config, identity, principal, 'f1a07417-d97a-45cb-824c-7a7467783830')
+    else:
+        log(f'Assign Managed Identity Operator to {principal} on {identity} externally')
+    role = next(doc for doc in (HERE / 'manifests/platform.yaml').read_text().split('\n---\n')
+                if 'kind: TenonRole\nmetadata: {name: azurevm-controller}' in doc)
+    admin._kubectl(kube, 'apply', '--validate=false', '-f', '-', stdin=role)
+    if args.update_controllers:
+        import yaml
+        scheduler = yaml.safe_load((REPO / 'blip/deploy/scheduler.yaml').read_text())
+        replicas = yaml.safe_load((REPO / 'mortise/deploy/replicas.yaml').read_text())
+        resource = 'controllers.mortise.tenon.io'
+        for obj in json.loads(admin._kubectl(kube, 'get', resource, '-o', 'json'))['items']:
+            meta = obj['metadata']
+            name = meta['name']
+            if not re.fullmatch(r'blip-scheduler(-[0-9]+)?|mortise-replicas', name):
+                continue
+            script = (replicas if name == 'mortise-replicas' else scheduler)['spec']['script']
+            if script != obj['spec']['script']:
+                log(f'Updating {name} script')
+                patch = dict(metadata=dict(resourceVersion=meta['resourceVersion']), spec=dict(script=script))
+                admin._kubectl(kube, 'patch', resource, name, '--type=merge', '--patch-file=/dev/stdin', stdin=json.dumps(patch))
+    slots = json.loads(admin._kubectl(kube, 'get', 'azurevms', '-o', 'json'))['items']
+    for slot in slots:
+        meta, status = slot['metadata'], slot.get('status') or {}
+        name = meta['name']
+        if not status.get('machine') or meta.get('deletionTimestamp'):
+            raise ValueError(f'{name} is in transition; retry after the rollout')
+        tags, vm_id, _, _ = operations.ownership(config, name, meta['uid'])
+        vm_id = operations.physical_id(vm_id, status['machine'])
+        vm = cloud.get_resource(vm_id, cloud.COMPUTE, tags)
+        instance = str(uuid.UUID(status['vmID']))
+        if vm['properties']['vmId'] != instance:
+            raise ValueError(f'{name} is being replaced')
+        log(f'Staging monitoring on {name}')
+        assigned = vm['identity'].get('userAssignedIdentities') or {}
+        if identity.lower() not in {k.lower() for k in assigned}:
+            kind = 'SystemAssigned, UserAssigned' if 'SystemAssigned' in vm['identity']['type'] else 'UserAssigned'
+            identities = {key: {} for key in [*assigned, identity]}
+            cloud.arm('PATCH', vm_id, cloud.COMPUTE, {'identity': {'type': kind, 'userAssignedIdentities': identities}})
+            cloud.get_resource(vm_id, cloud.COMPUTE, tags, ready=lambda v: identity.lower() in {
+                k.lower() for k in v['identity'].get('userAssignedIdentities') or {}})
+        guard = f'''test "$(curl -fsS -H Metadata:true --noproxy '*' 'http://169.254.169.254/metadata/instance/compute/vmId?api-version=2021-02-01&format=text')" = {instance}
+'''
+        cloud.run_command(vm_id, guard + monitoring.install(dict(config, zone=vm['zones'][0]), name))
+    log('Collectors installed. Metrics require a release with the loopback exporters.')
+
+
 def refresh(args):
     config, kube = existing(args)
     # Stage the next leaves before rollout's 30-day renewal window. Also
@@ -590,6 +649,8 @@ def delete_empty_group(args):
 
 def down(args):
     config = dict(rg_id=args.rg_id, defer_grants=args.defer_grants)
+    if args.monitoring:
+        config['monitoring'] = monitoring.settings(args.monitoring)
 
     def resources():
         # Match the full case-insensitive ARM type, including its provider.
@@ -715,6 +776,11 @@ def main():
     upload.add_argument('--compatible-from', required=True, help='certified compatible source release')
     upload.add_argument('--skip-build', action='store_true')
     renew = commands.add_parser('refresh', help='stage new 90-day service clients in Key Vault for automated pickup')
+    enroll = commands.add_parser('monitor', help='stage collectors and metrics drop-ins on an existing fleet')
+    enroll.add_argument('--defer-grants', action='store_true', help='assign the publisher identity role externally')
+    enroll.add_argument('--update-controllers', action='store_true', help='update the installed platform scheduler and replica scripts')
+    for command in (create, enroll):
+        command.add_argument('--monitoring', type=Path, required=command is enroll, help='monitoring settings JSON')
     tenant = commands.add_parser('tenant', help='manage tenant access').add_subparsers(dest='action', required=True)
     add = tenant.add_parser('add', help='enroll an Entra directory or Kubernetes front proxy')
     add.add_argument('--kubeconfig', type=Path, help='target Kubernetes cluster admin kubeconfig')
@@ -730,13 +796,14 @@ def main():
         if command != add:
             command.add_argument('--user', type=uuid.UUID, required=True, help='user object ID in this directory')
     destroy = commands.add_parser('down', help='delete the tagged deployment, including all disks')
+    destroy.add_argument('--monitoring', type=Path, help='remove the controller grant on this monitoring identity')
     destroy.add_argument('--yes', action='store_true', required=True)
     destroy.add_argument('--delete-empty-group', action='store_true', help='also delete the matching tagged group once empty')
     destroy.add_argument('--defer-grants', action='store_true', help='remove Azure roles externally')
-    for command in (create, destroy, kube, add, grant, revoke, upload, renew):
+    for command in (create, destroy, kube, add, grant, revoke, upload, renew, enroll):
         command.add_argument('--vault', required=True, help='Key Vault name identifying this deployment')
         command.add_argument('--subscription', help='Azure subscription (defaults to current)')
-    for command in (create, destroy, upload, renew):
+    for command in (create, destroy, upload, renew, enroll):
         command.add_argument('--resource-group', '-g', required=True)
     args = parser.parse_args()
     configured = args.command == 'deploy'
@@ -780,7 +847,7 @@ def main():
         subprocess.run(['make', '-C', HERE, 'build'], check=True)
         with admin._operator(args.vault) as (k, _):
             return rollout([*k, '--request-timeout=30s'], args)
-    if args.command in ('up', 'down', 'publish', 'refresh'):
+    if args.command in ('up', 'down', 'publish', 'refresh', 'monitor'):
         os.umask(0o077)
         args.rg_id = f'/subscriptions/{cloud.CLI}/resourceGroups/{args.resource_group}'
         args.pending = Path.home() / '.local/state/tenon-azure' / (args.vault + '.pending')
@@ -792,6 +859,8 @@ def main():
             publish(args)
         elif args.command == 'refresh':
             refresh(args)
+        elif args.command == 'monitor':
+            monitor(args)
         else:
             down(args)
             if args.delete_empty_group:

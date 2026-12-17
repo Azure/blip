@@ -123,6 +123,9 @@ kind: TenonRole
 metadata: {name: azurevm-controller}
 rules:
 - apiGroups: [azure.tenon.io]
+  resources: [azurevmpools, azurecontrolplanes]
+  verbs: [list]
+- apiGroups: [azure.tenon.io]
   resources: [azurevms]
   verbs: [get, list, patch]
 - apiGroups: [azure.tenon.io]

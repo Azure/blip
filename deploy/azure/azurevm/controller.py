@@ -13,7 +13,7 @@ import time
 from uuid import uuid4
 from urllib.parse import urlencode
 
-from . import cloud, drain, guest, node, operations
+from . import cloud, drain, guest, metrics, monitoring, node, operations
 
 
 VMS = '/apis/azure.tenon.io/v1alpha1/azurevms'
@@ -99,6 +99,7 @@ def heartbeat(tls, local, sha, stop):
             vm = request(tls, path)
             if vm:
                 status(tls, path, vm, executor={'sha': sha, 'at': int(time.time())})
+                metrics.heartbeat = int(time.time())
                 pending = Path('/opt/tenon/pending')
                 if pending.exists():
                     op, _, target = pending.read_text().split()
@@ -174,6 +175,7 @@ def execute(tls, config, op):
     lease = Thread(target=renew, daemon=True)
     lease.start()
     token = cloud.before_write.set(current)
+    started = time.monotonic()
     try:
         if req['action'] in ('Stage', 'Enroll'):
             slots = [request(tls, VMS + '/' + req['node'])]
@@ -195,6 +197,7 @@ def execute(tls, config, op):
         cloud.before_write.reset(token)
         stop.set()
         lease.join()
+    metrics.record(req['action'], 'result' in fields, time.monotonic() - started)
     status(tls, path, current(), **fields)
 
 
@@ -204,11 +207,19 @@ def main():
     cloud.CLIENT_ID = config['client_id']
     tls = ssl.create_default_context(cafile='/etc/azurevm/ca.crt')
     tls.load_cert_chain('/etc/azurevm/client.crt', '/etc/azurevm/client.key')
+    path = Path('/etc/blip-metrics/monitoring.json')
+    metrics.serve(partial(items, tls), path.exists)
     local = f"tenon-{config['ordinal']}"
     active = {}
     Thread(target=heartbeat, args=(tls, local, node.bundle()[0], Event()), daemon=True).start()
     with ThreadPoolExecutor(WORKERS) as pool:
         while True:
+            try:
+                # Existing fleets can enroll after the release without restarting the executor.
+                if path.exists():
+                    config = dict(config, monitoring=monitoring.settings(path))
+            except (OSError, KeyError, ValueError, TypeError):
+                logging.exception('Cannot reload monitoring configuration')
             try:
                 sync(tls, config, pool, active)
             except Exception:

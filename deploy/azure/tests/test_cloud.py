@@ -148,7 +148,7 @@ class DeferredTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d, patch.object(subprocess, 'check_output', az):
             args = SimpleNamespace(vault='test', rg_id=GROUP, resource_group='test', pending=Path(d) / 'pending',
-                                   defer_grants=True)
+                                   defer_grants=True, monitoring=None)
             self.cli['down'](args)
         self.assertEqual(deleted[0], 'tenon-2-successor')
         self.assertCountEqual(deleted[1:4], ['tenon', 'mortise', 'blip'])

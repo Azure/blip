@@ -13,7 +13,7 @@ import tarfile
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 
-from . import certs, cloud
+from . import certs, cloud, monitoring
 
 
 HERE = Path(__file__).resolve().parent
@@ -103,6 +103,10 @@ def vm_body(config, name, slot, size, tags, nic_id, *, disk_id=None):
     identity = {'type': 'SystemAssigned'}
     if role == 'tenon' and ordinal < config['replicas']:
         identity = {'type': 'UserAssigned', 'userAssignedIdentities': {config['identity_id']: {}}}
+    if 'monitoring' in config:
+        if role != 'tenon' or ordinal >= config['replicas']:
+            identity['type'] = 'SystemAssigned, UserAssigned'
+        identity.setdefault('userAssignedIdentities', {})[config['monitoring']['identity_id']] = {}
     # The OS disk also holds the WAL or the file-backed DiskPool. Cache reads
     # without leaving dirty host-cache writes for each group commit to drain.
     disk = {'deleteOption': 'Detach', 'caching': 'ReadWrite' if role == 'mortise' else 'ReadOnly'}
@@ -194,6 +198,8 @@ def ensure_node(config, slot, size, uid, *, fence=None) -> str:
         def run(script):
             return cloud.run_command(vm_id, prefix + script)
 
+        if 'monitoring' in config:
+            run(monitoring.install(config, name))
         if role == 'tenon':
             install(config, ordinal, run)
         else:

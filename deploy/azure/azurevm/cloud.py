@@ -228,7 +228,9 @@ def grant(config, scope, principal, role, principal_type='ServicePrincipal', *, 
 def grant_controller(config, principal, *, remove=False):
     # VM Contributor includes NICs, subnet/LB pool joins and storage account listKeys.
     roles = [(config['rg_id'], 'Virtual Machine Contributor', '9980e02c-c2be-4d73-94e8-173b1dc7cf3c')]
-    # Only the group survives teardown. The other scopes belong to the tagged vault and identity.
+    # The group and the external metrics identity survive teardown.
+    if 'monitoring' in config:
+        roles.append((config['monitoring']['identity_id'], 'Managed Identity Operator', 'f1a07417-d97a-45cb-824c-7a7467783830'))
     if not remove:
         roles.append((config['identity_id'], 'Managed Identity Operator', 'f1a07417-d97a-45cb-824c-7a7467783830'))
         domains = ['server', 'peer']
