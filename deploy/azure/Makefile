@@ -1,6 +1,8 @@
 .PHONY: help build check test venv guest-assets status deploy release
 .DEFAULT_GOAL := help
 controller_deploy := manifests
+libs_rollout := controllers/lib/policy.lua
+libs_capacity := $(libs_rollout) controllers/lib/observations.lua controllers/lib/scaling.lua
 include ../../controllers.mk
 
 help:
@@ -81,5 +83,6 @@ check:
 	python3 -B tenon-azure --help
 
 test:
+	lua5.4 tests/capacity.lua
 	lua5.4 tests/rollout.lua
 	python3 -B -m unittest discover -s tests

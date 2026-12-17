@@ -67,6 +67,7 @@ local function step()
       vm.status.executor = {at = clock, sha = sha}
     end
   end
+  dofile("controllers/lib/policy.lua")
   dofile("controllers/rollout.lua")
   reconcile("default")
   return db.actions.current
@@ -116,6 +117,38 @@ for _, k in ipairs(order) do run("Enroll", k) end
 run("Check")
 step()
 assert(cp.status.phase == "Ready" and storage.status.updatedReplicas == 3)
+-- Only fresh matching recommendations can change spec. Completion is only
+-- recorded once rollout has observed recovery and current pool counts.
+do
+  local p = {minReplicas = 3, maxReplicas = 6, observeOnly = true}
+  storage.spec.autoscaling = p
+  local o = {at = clock, watermark = clock, ready = 3, coverage = 1}
+  local r = {ready = true, replicas = 4, reason = "Utilization", policy = capacity_policy(storage, cp.spec)}
+  storage.status.autoscaling = {observation = o, recommendation = r}
+  assert(not step() and storage.spec.replicas == 3)
+  p.observeOnly = false
+  assert(not step() and storage.spec.replicas == 3)
+  r.policy, o.at = capacity_policy(storage, cp.spec), clock - 26
+  assert(not step() and storage.spec.replicas == 3)
+  cp.spec.paused, o.at = true, clock
+  assert(not step() and storage.spec.replicas == 3)
+  cp.spec.paused = false
+  step()
+  assert(not step() and storage.spec.replicas == 4)
+  local d = storage.status.autoscaling.lastDecision
+  assert(d.result == "Pending" and d.previousReplicas == 3)
+  run("Enroll", "tenon-3")
+  assert(d.result == "Pending")
+  run("Check", "tenon-3")
+  step()
+  step()
+  assert(d.result == "Ready" and d.finished > d.started)
+  storage.spec.autoscaling, storage.spec.replicas = nil, 3
+  for _, a in ipairs({"Drain", "Retire", "Release"}) do run(a, "tenon-3") end
+  run("Check")
+  step()
+  assert(not step() and not storage.status.autoscaling)
+end
 cp.spec.release = "v2"
 local target = add("releases", "v2", {tenon = "x", mortise = "y", azurevm = "z", blip = "d"})
 step()
@@ -306,6 +339,20 @@ end
 run("Enroll", "mortise-3")
 run("Check", "mortise-3")
 assert(not step() and cp.status.totalNodes == 6 and managers.status.readyReplicas == 1)
+-- An admission raced the idle observation. Return the slot to service,
+-- without ever authorizing Retire or losing the original disk.
+do
+  local d = {started = clock, previousReplicas = 1, desiredReplicas = 0, result = "Pending"}
+  compute.status.autoscaling, compute.spec.replicas = {lastDecision = d}, 0
+  local op = step()
+  local req = op.spec.request
+  assert(req.action == "Drain" and req.remove and req.withdrawUntil > clock and req.decision == d.started)
+  serial = serial + 1
+  op.status = {result = {declined = req.vmID}}
+  assert(not step() and d.result == "Declined" and compute.spec.replicas == 1)
+  run("Check")
+  assert(not step() and db.slots["blip-0"].status.phase == "Ready")
+end
 local renew = refresh
 refresh = nil
 clock = clock + 40

@@ -1,5 +1,6 @@
 """Withdraw one fabric destination while Blip and Mortise still serve its owners."""
 
+import time
 from uuid import UUID
 
 from . import guest, node
@@ -242,6 +243,22 @@ class Blip:
             if local:
                 self.mirrored(base)
             authorize(blip=pin)
+        # Mortise grants an automatic withdrawal a bounded window. A claim can
+        # race its sample. Undo our own mark only while the exact original disk
+        # is still live; persist the refusal first so a takeover cannot retire it.
+        if remove and 'withdrawUntil' in req and disk and not disk.get('deletionTimestamp'):
+            if (report.get('declined') or time.time() >= req['withdrawUntil']
+                    or any(self.items(base + 'virtualmachineclaims'))
+                    or any(self.items(base + 'sandboxattempts'))
+                    or any((p.get('status') or {}).get('claimed') for p in self.items(base + 'virtualmachinepools'))
+                    or any((s.get('spec') or {}).get('striping') is None for s in self.items(base + 'snapshots'))):
+                if not report.get('declined'):
+                    authorize(declined=True)
+                if owner:
+                    self.mark(base, meta, None, disk)
+                return False
+        if report.get('declined'):
+            raise RuntimeError('Blip withdrawal target changed after refusal')
         if not owner:
             self.mark(base, meta, mark, disk)
             raise RuntimeError('waiting for Blip admissions to stop')

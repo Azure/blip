@@ -45,6 +45,15 @@ spec:
             properties:
               role: {type: string, enum: [tenon, mortise, blip], description: 'Storage and API nodes, additional controller managers, or compute hosts.'}
               replicas: {type: integer, minimum: 0, maximum: 1000, description: Desired VM count. Tenon includes the three permanent seeds and requires at least three.}
+              autoscaling:
+                type: object
+                description: Opt into Mortise capacity management. Remove to retain the current desired count under manual control.
+                required: [minReplicas, maxReplicas]
+                properties:
+                  minReplicas: {type: integer, minimum: 0, maximum: 1000}
+                  maxReplicas: {type: integer, minimum: 1, maximum: 1000}
+                  targetUtilization: {type: number, minimum: 0.1, maximum: 0.95, description: Fraction of usable capacity. Defaults to 0.70.}
+                  observeOnly: {type: boolean, description: Publish recommendations without resizing. Defaults to false.}
               osDisk: {type: string, enum: [LocalNVMe], description: Clean ephemeral OS and service storage on local NVMe. Omitted on legacy managed pools.}
               size:
                 type: string
@@ -64,6 +73,7 @@ spec:
               replicas: {type: integer, description: Number of owned slots.}
               readyReplicas: {type: integer, description: Slots through the recovery barrier.}
               updatedReplicas: {type: integer, description: 'Ready slots at the requested size, zone, storage and monitoring configuration.'}
+              autoscaling: {type: object, x-kubernetes-preserve-unknown-fields: true, description: Mortise observations, recommendation, stabilization state and last committed scale operation.}
               message: {type: string, description: Reason for a delay.}
 ---
 apiVersion: tenon.io/v1
@@ -159,6 +169,16 @@ apiVersion: tenon.io/v1
 kind: TenonRole
 metadata: {name: azure-rollout}
 rules:
+- apiGroups: [tenon.io]
+  resources: [tenonstreams]
+  namespaces: [default]
+  resourceNames: [azure-capacity]
+  verbs: [get]
+- apiGroups: [tenon.io]
+  resources: [tenonstreams/records]
+  namespaces: [default]
+  resourceNames: [azure-capacity]
+  verbs: [get, create]
 - apiGroups: [azure.tenon.io]
   resources: [azurecontrolplanes, azurevmpools]
   verbs: [get, list, watch, patch]

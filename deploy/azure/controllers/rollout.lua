@@ -11,7 +11,7 @@ local BATCH = 160
 
 function changed(watch, meta)
   -- Coalesce heartbeats rather than scan every slot for each worker renewal.
-  local heartbeat = watch == "members" or (watch == "slots" and meta.name:match("^blip%-"))
+  local heartbeat = watch == "members" or watch == "slots"
   queue(PLANE, heartbeat and 1 or 0)
 end
 
@@ -171,6 +171,18 @@ local function finish(s, req, result, vm)
     else
       change.canaries = {[req.component] = req.releaseUID}
     end
+  elseif a == "Drain" and result.declined then
+    if not req.withdrawUntil or not req.remove or vm.spec.role ~= "blip" or result.declined ~= req.vmID then
+      return wait(s, "Blocked", "Unexpected withdrawal refusal")
+    end
+    local pool = get("pools", vm.spec.pool)
+    local d = pool and ((pool.status or {}).autoscaling or {}).lastDecision
+    if pool and pool.metadata.uid == req.poolUID and d and d.started == req.decision then
+      local restore = pool.spec.replicas == d.desiredReplicas and not pool.metadata.deletionTimestamp
+      patch("pools", key(pool), {spec = restore and {replicas = d.previousReplicas} or nil,
+        status = {autoscaling = {lastDecision = {result = "Declined", finished = now()}, recommendation = null}}})
+    end
+    change.checked = null
   elseif a == "Drain" or a == "Retire" then
     if (a == "Drain" and (result.drained ~= req.vmID or not result.resources))
         or (a == "Retire" and result.retired ~= req.vmID) then
@@ -353,7 +365,48 @@ local function configured(st, desired)
       and current.writeURL == desired.writeURL
 end
 
-local function rollout(s, spec, vms, old, target, order, desired, remove)
+-- Only called at the quiescent edge of rollout, with all pool versions
+-- conditioned. Consume one recommendation, preferring growth over contraction.
+local function scale(spec, pools, vms)
+  local candidate, desired, reason
+  for _, role in ipairs({"tenon", "mortise", "blip"}) do
+    local pool = pools[role]
+    if pool and not pool.metadata.deletionTimestamp then
+      local a = (pool.status or {}).autoscaling or {}
+      local p, d, r, o = pool.spec.autoscaling, a.lastDecision, a.recommendation, a.observation
+      local n = pool.spec.replicas
+      if d and d.result == "Pending" then
+        patch("pools", key(pool), {status = {autoscaling = {recommendation = null,
+          lastDecision = {result = d.desiredReplicas == n and "Ready" or "Superseded", finished = now()}}}})
+        return
+      elseif not p and next(a) then
+        patch("pools", key(pool), {status = {autoscaling = null}})
+        return
+      elseif p and not p.observeOnly and r and r.ready and o and o.coverage == 1 and o.ready == n
+          and now() >= o.at and now() - o.at <= 25 and now() - o.watermark < 40
+          and (not d or o.at > d.finished) then
+        local stamp, invalid = capacity_policy(pool, spec)
+        local grow = r.replicas > n
+        local tail = vms["blip-" .. (n-1)]
+        if not invalid and stamp == r.policy and (grow and r.replicas <= p.maxReplicas
+            or r.replicas == n-1 and r.replicas >= p.minReplicas and (role ~= "blip"
+              or o.tailIdle and tail and tail.metadata.uid == o.tailUID)) then
+          if not candidate or grow and desired < candidate.spec.replicas then
+            candidate, desired, reason = pool, r.replicas, r.reason
+          end
+        end
+      end
+    end
+  end
+  if candidate then
+    local decision = {started = now(), previousReplicas = candidate.spec.replicas,
+        desiredReplicas = desired, reason = reason, result = "Pending", finished = null}
+    patch("pools", key(candidate), {spec = {replicas = desired},
+      status = {autoscaling = {lastDecision = decision, recommendation = null}}})
+  end
+end
+
+local function rollout(s, spec, vms, old, target, order, desired, remove, pools)
   local id, digests = target.metadata.uid, target.spec
   local coordinatorReady = true
   for _, name in ipairs(seeds) do
@@ -374,7 +427,18 @@ local function rollout(s, spec, vms, old, target, order, desired, remove)
     end
     return update({restored = null, phase = "Reconciling", message = "", checked = null})
   end
-  if remove then return dispatch(s, spec, vms, {action = "Drain", remove = true}, remove) end
+  if remove then
+    local req = {action = "Drain", remove = true}
+    if remove.spec.role == "blip" then
+      local pool = pools.blip
+      local d = ((pool.status or {}).autoscaling or {}).lastDecision
+      if d and d.result == "Pending" and d.desiredReplicas == pool.spec.replicas
+          and d.previousReplicas == d.desiredReplicas + 1 and key(remove) == "blip-" .. d.desiredReplicas then
+        req.withdrawUntil, req.decision = now() + 180, d.started
+      end
+    end
+    return dispatch(s, spec, vms, req, remove)
+  end
   for _, name in ipairs(order) do
     local vm = vms[name]
     if (vm.status.expires or 0) <= now() + 30 * 86400 then
@@ -414,13 +478,18 @@ local function rollout(s, spec, vms, old, target, order, desired, remove)
   end
   if s.phase ~= "Ready" or s.totalNodes ~= #order or s.cycle ~= (spec.cycle or "") or s.vmTemplateVersion ~= 1 then
     update({phase = "Ready", totalNodes = #order, cycle = spec.cycle or "", message = "", vmTemplateVersion = 1})
+  elseif not pools.changed then
+    scale(spec, pools, vms)
   end
   queue(PLANE, 60)
 end
 
 local function summary(pool, status)
   for field, value in pairs(status) do
-    if (pool.status or {})[field] ~= value then return patch("pools", key(pool), {status = status}) end
+    if (pool.status or {})[field] ~= value then
+      patch("pools", key(pool), {status = status})
+      return true
+    end
   end
 end
 
@@ -505,6 +574,7 @@ local function plan(s, vms, blipCapacity, monitoring)
       elseif not remove or ordinal > tonumber(key(remove):match("%d+$")) then remove = vm end
     end
   end
+  local changed
   for role, pool in pairs(pools) do
     local c = counts[role]
     local keep, held = {}, false
@@ -524,8 +594,9 @@ local function plan(s, vms, blipCapacity, monitoring)
     else
       c.phase = (c.replicas == pool.spec.replicas and c.updatedReplicas == c.replicas) and "Ready" or "Reconciling"
     end
-    summary(pool, c)
+    changed = summary(pool, c) or changed
   end
+  pools.changed = changed
   if spare then return delete("slots", key(spare)) end
   local added = 0
   for _, name in ipairs(seeds) do order[#order+1] = name end
@@ -537,7 +608,7 @@ local function plan(s, vms, blipCapacity, monitoring)
       if added == BATCH then return end
     end
   end
-  if added == 0 then return order, desired, remove end
+  if added == 0 then return order, desired, remove, pools end
 end
 
 function reconcile(k)
@@ -590,7 +661,7 @@ function reconcile(k)
     return dispatch(s, spec, vms, s.pending, vm)
   end
   if spec.paused then return wait(s, "Paused", "") end
-  local order, desired, remove = plan(s, vms, spec.blipCapacity or 0, spec.monitoring)
+  local order, desired, remove, pools = plan(s, vms, spec.blipCapacity or 0, spec.monitoring)
   if not order then return end
   local old = get("releases", s.currentRelease or spec.bootstrap)
   if not old or old.metadata.deletionTimestamp or (s.currentUID and old.metadata.uid ~= s.currentUID) then
@@ -617,5 +688,5 @@ function reconcile(k)
         checked = null, message = ""})
     end
   end
-  rollout(s, spec, vms, old, target, order, desired, remove)
+  rollout(s, spec, vms, old, target, order, desired, remove, pools)
 end

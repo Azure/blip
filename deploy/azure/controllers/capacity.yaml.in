@@ -1,0 +1,13 @@
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: azure-capacity}
+spec:
+  fleet: true
+  watches:
+  - {name: pools, apiVersion: azure.tenon.io/v1alpha1, resource: azurevmpools, scope: all, passive: true}
+  - {name: planes, apiVersion: azure.tenon.io/v1alpha1, resource: azurecontrolplanes, passive: true}
+  - {name: slots, apiVersion: azure.tenon.io/v1alpha1, resource: azurevms, passive: true}
+  - {name: leases, apiVersion: coordination.tenon.io/v1alpha1, resource: keepalives, passive: true}
+  - {name: guests, apiVersion: compute.tenon.io/v1alpha1, resource: virtualmachinepools, passive: true}
+  - {name: streams, apiVersion: tenon.io/v1, resource: tenonstreams, passive: true}
+  script: |

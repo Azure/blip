@@ -1,0 +1,421 @@
+# THIS FILE IS GENERATED. DO NOT MODIFY. Edit controllers/capacity.yaml.in and controllers/capacity.lua, then run make controllers.
+apiVersion: mortise.tenon.io/v1alpha1
+kind: Controller
+metadata: {name: azure-capacity}
+spec:
+  fleet: true
+  watches:
+  - {name: pools, apiVersion: azure.tenon.io/v1alpha1, resource: azurevmpools, scope: all, passive: true}
+  - {name: planes, apiVersion: azure.tenon.io/v1alpha1, resource: azurecontrolplanes, passive: true}
+  - {name: slots, apiVersion: azure.tenon.io/v1alpha1, resource: azurevms, passive: true}
+  - {name: leases, apiVersion: coordination.tenon.io/v1alpha1, resource: keepalives, passive: true}
+  - {name: guests, apiVersion: compute.tenon.io/v1alpha1, resource: virtualmachinepools, passive: true}
+  - {name: streams, apiVersion: tenon.io/v1, resource: tenonstreams, passive: true}
+  script: |
+    do -- controllers/lib/policy.lua
+    -- Recheck the envelope in the same transaction as the desired-count write.
+    function capacity_policy(pool, plane)
+      local s, p = pool.spec, pool.spec.autoscaling
+      local lo, hi = 0, 1000
+      local zones = s.zones or {"1", "2", "3"}
+      if s.role == "tenon" then
+        lo, hi = 3, 3 + 332 * #zones
+        if zones[1] == "1" then hi = hi + 1 end -- ordinal 999 is in zone one
+      elseif s.role == "blip" then
+        hi = plane.blipCapacity or 0
+        lo = hi >= 3 and 3 or 1
+      else
+        hi = math.min(61, plane.mortiseCapacity or 0) -- 64 global shards, including seed workers
+      end
+      local stamp = table.concat({s.replicas, s.size, s.osDisk or "", table.concat(zones), p.minReplicas,
+        p.maxReplicas, p.targetUtilization or 0.70, tostring(p.observeOnly or false), hi}, ":")
+      if p.minReplicas < lo or p.minReplicas > p.maxReplicas then return stamp, "InvalidBounds" end
+      if p.maxReplicas > hi then return stamp, "UnpreparedCapacity" end
+      return stamp
+    end
+    end
+    do -- controllers/lib/observations.lua
+    -- Only aggregate current identities. The watermark is the oldest source in
+    -- this round; polling a frozen report cannot advance a stabilization window.
+    local function fresh(o, at)
+      if not at or at > now() + 2 or now() - at >= 30 then return false end
+      o.watermark = math.min(o.watermark, at)
+      return true
+    end
+
+    local function sample(pool)
+      return {at = now(), watermark = now(), replicas = pool.spec.replicas,
+              ready = (pool.status or {}).readyReplicas or 0, coverage = 0, utilization = 0}
+    end
+
+    local function nodes(pool, slots, o, visit)
+      local n = 0
+      for _, vm in ipairs(slots) do
+        if vm.spec.poolUID == pool.metadata.uid then
+          local st = vm.status or {}
+          local b = st[pool.spec.role]
+          if not vm.metadata.deletionTimestamp and st.phase == "Ready" and st.vmID and b and b.vmID == st.vmID
+              and fresh(o, b.at) and visit(vm, b) then n = n + 1 end
+        end
+      end
+      if o.replicas > 0 and n <= o.replicas then o.coverage = n / o.replicas end
+    end
+
+    local function tenon(pool, slots)
+      local o, zones = sample(pool), {}
+      o.reads, o.writes, o.readLimit, o.writeLimit = 0, 0, 0, 0
+      o.storageBytes, o.usedBytes, o.queueFull, o.diskErrors = 0, 0, 0, 0
+      o.hottestDisk, o.hottestAPI = 0, 0
+      nodes(pool, slots, o, function(vm, b)
+        local v = b.values
+        if not v or not v.tenon_disk_capacity_bytes or not v.tenon_disk_reserve_bytes
+            or not v.tenon_disk_available_bytes or not v.tenon_disk_sample_errors_total or not v.shared_queue
+            or not v.tenon_api_reads_running or not v.tenon_api_writes_running
+            or (v.tenon_api_reads_limit or 0) <= 0 or (v.tenon_api_writes_limit or 0) <= 0 then return end
+        local space = v.tenon_disk_capacity_bytes - v.tenon_disk_reserve_bytes
+        if space <= 0 then return end
+        local used = math.max(0, v.tenon_disk_capacity_bytes - v.tenon_disk_available_bytes)
+        local z = zones[vm.spec.zone] or {space = 0, used = 0, largest = 0}
+        zones[vm.spec.zone] = z
+        z.space, z.used, z.largest = z.space + space, z.used + used, math.max(z.largest, space)
+        o.reads, o.writes = o.reads + v.tenon_api_reads_running, o.writes + v.tenon_api_writes_running
+        o.readLimit, o.writeLimit = o.readLimit + v.tenon_api_reads_limit, o.writeLimit + v.tenon_api_writes_limit
+        o.storageBytes, o.usedBytes = o.storageBytes + space, o.usedBytes + used
+        o.queueFull, o.diskErrors = o.queueFull + v.shared_queue, o.diskErrors + v.tenon_disk_sample_errors_total
+        o.hottestDisk = math.max(o.hottestDisk, used / space)
+        o.hottestAPI = math.max(o.hottestAPI, v.tenon_api_reads_running / v.tenon_api_reads_limit,
+                               v.tenon_api_writes_running / v.tenon_api_writes_limit)
+        return true
+      end)
+      if o.coverage == 1 then
+        o.utilization = math.max(o.reads / o.readLimit, o.writes / o.writeLimit, o.usedBytes / o.storageBytes)
+        -- Keep room to move the retiring replica within its failure domain.
+        local order = pool.spec.zones or {"1", "2", "3"}
+        local z = zones[order[(o.replicas - 4) % #order + 1]]
+        o.zoneRoom = z and z.space > z.largest and z.used <= (z.space - z.largest) * 0.7 or false
+      end
+      return o
+    end
+
+    local function members(n)
+      local reports, requests = {}, {}
+      for i = 1, n do requests[i] = {"leases", "mortise.mortise-" .. (i-1)} end
+      for start = 1, n, 64 do
+        local last = math.min(n, start + 63)
+        local leases = {begin(""):reads(table.unpack(requests, start, last))}
+        for i = start, last do
+          local member = leases[i-start+1]
+          local s = member and member.spec or {}
+          local at = time(s.renewTime)
+          if s.holder == "mortise-" .. (i-1) and not member.metadata.deletionTimestamp and at
+              and now() - at < (s.durationSeconds or 0) and s.state and not s.state.startup then
+            reports[#reports+1] = {at = at, holder = s.holder, state = s.state}
+          end
+        end
+      end
+      return reports
+    end
+
+    local function mortise(pool, reports)
+      local o, mask, n = sample(pool), 0, 0
+      o.running, o.limit, o.runnable, o.oldest, o.busyShards, o.errors, o.waitMs = 0, 0, 0, 0, 0, 0, 0
+      for _, r in ipairs(reports) do
+        local w = r.state.work
+        if w and w.busy and w.busy[2] and w.running and w.ready and w.oldest and w.failures and w.waitMs
+            and (w.limit or 0) > 0 and fresh(o, r.at - (w.age or 30)) then
+          o.running, o.limit, o.runnable = o.running + w.running, o.limit + w.limit, o.runnable + w.ready
+          o.errors, o.waitMs = o.errors + w.failures, o.waitMs + w.waitMs
+          o.oldest = math.max(o.oldest, w.oldest)
+          mask, n = mask | w.busy[1] | (w.busy[2] << 32), n + 1
+        end
+      end
+      while mask ~= 0 do o.busyShards, mask = o.busyShards + 1, mask & (mask - 1) end
+      o.coverage = n / (o.replicas + 3)
+      if n > 0 then o.utilization = o.running / o.limit end
+      return o
+    end
+
+    local function schedulers(o, reports)
+      local byShard, count, claims = {}, nil, {}
+      for _, r in ipairs(reports) do
+        for _, g in ipairs(r.state.schedulers or {}) do
+          if g.synced == 1 and g.shard and g.home and fresh(o, g.at) and fresh(o, r.at) then
+            local name = "mortise.shard." .. g.home
+            if not claims[name] then claims[name] = begin(""):get("leases", name) end
+            local claim = claims[name]
+            if claim and not claim.metadata.deletionTimestamp and claim.spec.holder == r.holder then
+              if byShard[g.shard] or count and g.shards ~= count then return end
+              byShard[g.shard], count = g, g.shards
+            end
+          end
+        end
+      end
+      local inv = byShard[0]
+      if not inv or not count or count < 1 or count > 64 or inv.hosts ~= o.replicas
+          or inv.healthy ~= inv.pools or inv.healthy < o.replicas then return end
+      o.arrivals, o.departures, o.waiting = 0, 0, 0
+      for i = 0, count-1 do
+        local g = byShard[i]
+        if not g or not g.waiting or not g.arrivals or not g.departures then return end
+        o.arrivals, o.departures, o.waiting = o.arrivals + g.arrivals, o.departures + g.departures, o.waiting + g.waiting
+      end
+      return inv
+    end
+
+    local function idle(uid)
+      local pools = begin(uid):list("guests", "gc-virtualmachinepools", "default")
+      for _, p in ipairs(pools) do
+        local s = p.status or {}
+        if p.metadata.deletionTimestamp or not s.healthy or s.claimed ~= 0 or s.backlog ~= 0
+            or not s.heartbeat or now() - s.heartbeat >= 30 then return false end
+      end
+      return #pools > 0
+    end
+
+    local function blip(pool, slots, reports)
+      local o, tail = sample(pool)
+      o.cpus, o.memoryMiB, o.storageMiB, o.freeMiB = 0, 0, 0, 0
+      nodes(pool, slots, o, function(vm, b)
+        if not b.tenantUID or not b.hostUID or not b.poolUID or (b.expires or 0) <= now()
+            or (b.cpus or 0) <= 0 or (b.memoryMiB or 0) <= 0 or (b.sizeGiB or 0) <= 0 or not b.freeMiB then return end
+        o.cpus, o.memoryMiB = o.cpus + b.cpus, o.memoryMiB + b.memoryMiB
+        o.storageMiB, o.freeMiB = o.storageMiB + b.sizeGiB * 1024, o.freeMiB + b.freeMiB
+        if key(vm) == "blip-" .. (o.replicas-1) then tail, o.tailUID = b, vm.metadata.uid end
+        return true
+      end)
+      if o.coverage ~= 1 then return o end
+      local inv = schedulers(o, reports)
+      if not inv or not tail then o.coverage = 0; return o end
+      o.parked, o.claimed, o.backlog = inv.parked, inv.claimed, inv.backlog
+      o.claimedCPUs, o.claimedMemoryMiB = inv.claimed_cpus, inv.claimed_memory_mib
+      o.utilization = math.max(o.claimedCPUs / o.cpus, o.claimedMemoryMiB / o.memoryMiB,
+        1 - o.freeMiB / o.storageMiB, (o.claimed + o.waiting) / math.max(1, o.claimed + o.parked))
+      o.tailIdle = false
+      if o.waiting == 0 and o.backlog == 0 and o.replicas > pool.spec.autoscaling.minReplicas
+          and o.claimedCPUs < o.cpus - tail.cpus and o.claimedMemoryMiB < o.memoryMiB - tail.memoryMiB
+          and o.storageMiB - o.freeMiB < (o.storageMiB - 1024 * tail.sizeGiB) * 0.7 then
+        local ok, empty = pcall(idle, tail.tenantUID)
+        o.tailIdle = ok and empty or false
+      end
+      return o
+    end
+
+    function observations(pools, slots)
+      local out = {}
+      if pools.tenon then out.tenon = tenon(pools.tenon, slots) end
+      if pools.mortise or pools.blip then
+        local n = 3
+        for _, vm in ipairs(slots) do if vm.spec.role == "mortise" then n = n + 1 end end
+        local reports = members(n)
+        if pools.mortise then out.mortise = mortise(pools.mortise, reports) end
+        if pools.blip then out.blip = blip(pools.blip, slots, reports) end
+      end
+      return out
+    end
+    end
+    do -- controllers/lib/scaling.lua
+    local settings = {
+      tenon   = {grow = 120, shrink = 1800, step = 3},
+      mortise = {grow = 60,  shrink = 900,  step = 2},
+      blip    = {grow = 30,  shrink = 900,  step = 2},
+    }
+
+    local function horizon(durations)
+      local values = {}
+      for i, v in ipairs(durations) do values[i] = v end
+      table.sort(values)
+      return math.min(900, math.max(30, values[math.ceil(#values * 0.9)] or 300))
+    end
+
+    -- Demand is measured in equivalents of a fully utilized VM. Never integrate
+    -- against an unavailable actuator, nor extrapolate a negative slope into a drain.
+    local function predict(o, last, n, target, integrate)
+      local dt = last and o.at - last.at or 0
+      o.demand = o.utilization * n
+      o.mean, o.trend, o.integral = o.demand, 0, 0
+      if dt > 0 and last.mean then
+        local a = 1 - math.exp(-dt / 60)
+        o.mean = last.mean + a * (o.demand - last.mean)
+        o.trend = last.trend + a * ((o.mean - last.mean) / dt - last.trend)
+        if integrate then
+          local error = o.mean - n * target
+          o.integral = math.min(0.5, math.max(0, last.integral + error * dt / 300))
+        end
+      end
+      o.forecast = o.mean + math.max(0, o.trend) * o.provisioningP90Seconds
+      o.runway = o.trend > 0 and math.max(0, (n - o.mean) / o.trend) or -1
+      return math.ceil((o.forecast + o.integral) / target)
+    end
+
+    local function pressure(role, o, last, n, want, target)
+      local idle = o.utilization <= target * 0.6 and o.mean <= target * (n-1)
+      local reason = o.mean > target * n and "Utilization" or "Forecast"
+      if role == "tenon" then
+        if last and o.diskErrors ~= last.diskErrors then return n, "DiskSampleError" end
+        if last and o.queueFull > last.queueFull and o.utilization >= target * 0.5 then
+          return math.max(want, n+1), "SharedAdmission"
+        end
+        if want < n and (not o.zoneRoom or o.hottestDisk >= target or o.hottestAPI >= target) then
+          return n, "InsufficientHeadroom"
+        end
+      elseif role == "mortise" then
+        if o.errors > 0 or last and o.waitMs ~= last.waitMs then return n, "Backpressure" end
+        if o.runnable > n and o.oldest >= 2 then want, reason = math.max(want, n+1), "RunnableWork" end
+        if want > n then
+          if o.busyShards <= n then return n, "ShardLimited" end
+          want = math.min(want, o.busyShards)
+        end
+        idle = idle and o.runnable == 0
+      else
+        if o.waiting > 0 then return math.max(want, n+1), "WaitingForCapacity" end
+        if want < n and not o.tailIdle then return n, "TailBusy" end
+      end
+      if want < n then
+        if not idle then return n, "Stable" end
+        reason = "ExcessCapacity"
+      end
+      return want, want == n and "Stable" or reason
+    end
+
+    function recommend(pool, cp, o, history, recovered)
+      local spec, prev = pool.spec, (pool.status or {}).autoscaling or {}
+      local p, role, r = spec.autoscaling, spec.role, spec.replicas
+      local tuning, offset = settings[role], role == "mortise" and 3 or 0
+      local stamp, invalid = capacity_policy(pool, cp.spec)
+      local target = p.targetUtilization or 0.70
+      local rec = {policy = stamp, replicas = r, ready = false, tracking = false, reason = invalid or "Incomplete", since = o.at}
+      o.target, o.provisioningP90Seconds = target, horizon(history.durations)
+      o.demand, o.mean, o.trend, o.integral, o.forecast, o.runway = 0, 0, 0, 0, 0, -1
+      if invalid or o.coverage ~= 1 or o.ready ~= r or (pool.status or {}).phase ~= "Ready" then return rec end
+      local old, last = prev.recommendation or {}, prev.observation
+      if old.policy ~= stamp then last = nil end
+      if last and (last.coverage ~= 1 or last.ready ~= r or o.at - last.at > 35 or o.at <= last.at
+          or old.reason == "Incomplete" or old.reason == "Stale") then last = nil end
+      if prev.observation and o.watermark <= prev.observation.watermark then rec.reason = "Stale"; return rec end
+      if not last and recovered and recovered.replicas == r and recovered.coverage == 1 and o.at > recovered.at
+          and o.at - recovered.at <= 35 then last = recovered end
+      local active = not cp.spec.paused and not cp.status.targetRelease and cp.spec.release == cp.status.currentRelease
+          and (cp.status.phase == "Ready" or (cp.status.phase == "Check" or cp.status.phase == "Reconciling")
+            and not cp.status.recovery and not cp.status.parallel and not cp.status.pending)
+      local n = r + offset
+      local want = predict(o, last, n, target, active and r < p.maxReplicas and not p.observeOnly)
+      local need, reason = pressure(role, o, last, n, want, target)
+      local desired = math.min(p.maxReplicas, math.max(p.minReplicas, need - offset))
+      if r < p.minReplicas then reason = "BelowMinimum"
+      elseif r > p.maxReplicas then
+        if need >= n then rec.reason = "AboveMaximum"; return rec end
+        reason = "AboveMaximum"
+      elseif desired == r and need > n then reason = "AtMaximum"
+      elseif desired == r and need < n then reason = "AtMinimum" end
+      rec.reason, rec.replicas = reason, math.min(r + tuning.step, math.max(r - 1, desired))
+      if desired == r then return rec end
+      if not active then rec.reason = "RolloutBusy"; return rec end
+      if desired < r and not history.continuous then rec.reason = "HistoryGap"; return rec end
+      local growing = desired > r
+      if last and last == prev.observation and old.tracking and (old.replicas - r) * (desired - r) > 0 then
+        rec.since = old.since
+      end
+      rec.tracking = true
+      rec.ready = o.at - rec.since >= (growing and tuning.grow or tuning.shrink)
+      return rec
+    end
+    end
+    -- Stateless singleton. All watches are passive: one bounded sample per round,
+    -- even when thousands of leases renew or the control plane is rolling.
+    local STREAM = "default/azure-capacity"
+
+    function init() queue("sample") end
+
+    local function replay(pool, prior)
+      local tx = begin("")
+      local stream = tx:get("streams", STREAM)
+      if not stream or stream.metadata.deletionTimestamp then return end
+      local uid = stream.metadata.uid
+      local function read(cursor)
+        return tx:reads({"stream", "streams", STREAM, {uid = uid, after = cursor, headersOnly = true}})
+      end
+      local same = prior.uid == uid
+      local h = {uid = uid, durations = same and prior.durations or array({}), continuous = same}
+      local page = read(same and prior.cursor or 0)
+      if page.code == 410 and page.earliest then
+        h.continuous, h.durations = false, array({})
+        page = read(page.earliest - 1)
+      end
+      if page.code or page.sealed then return end
+      -- Seek to the recent window after an extended outage. Samples carry a
+      -- bounded copy of the duration distribution for cold-start reconstruction.
+      if page.next < page.latest then
+        h.continuous = false
+        page = read(math.max(page.earliest - 1, page.latest - 90))
+        if page.code then return end
+      end
+      local recovered, seen
+      for _, row in ipairs(page.records) do
+        local r = row.headers or {}
+        if r.poolUID == pool.metadata.uid then
+          if r.type == "outcome" and r.result == "Ready" and r.desiredReplicas > r.previousReplicas then
+            h.durations[#h.durations+1] = r.at - r.started
+            if #h.durations > 20 then table.remove(h.durations, 1) end
+          elseif r.type == "sample" then
+            if not h.continuous and r.durations then h.durations = r.durations end
+            recovered, seen = r.observation, r.at
+          end
+        end
+      end
+      h.cursor = page.next
+      h.continuous = h.continuous and seen ~= nil and now() - seen <= 35
+      return h, recovered
+    end
+
+    local function publish(tx, pool, cp, o, batches)
+      local prev = (pool.status or {}).autoscaling or {}
+      local ok, h, recovered = pcall(replay, pool, prev.history or {})
+      if not ok or not h then
+        h = {uid = "", cursor = 0, continuous = false, durations = array({})}
+        recovered = nil
+      end
+      local rec = recommend(pool, cp, o, h, recovered)
+      local state = {observation = o, recommendation = rec, history = h}
+      if h.uid ~= "" then
+        local batch = batches[h.uid] or array({})
+        batches[h.uid] = batch
+        local function add(row)
+          row.role, row.poolUID = pool.spec.role, pool.metadata.uid
+          batch[#batch+1] = {headers = row}
+        end
+        local d = prev.lastDecision
+        if d and prev.recordedDecision ~= d.started then
+          add({type = "decision", at = d.started, previousReplicas = d.previousReplicas,
+               desiredReplicas = d.desiredReplicas, reason = d.reason})
+          state.recordedDecision = d.started
+        end
+        add({type = "sample", at = o.at, observation = o, durations = h.durations,
+             recommendation = rec.replicas, reason = rec.reason})
+        if d and d.result ~= "Pending" and prev.recordedOutcome ~= d.finished then
+          add({type = "outcome", at = d.finished, started = d.started, result = d.result,
+               previousReplicas = d.previousReplicas, desiredReplicas = d.desiredReplicas})
+          state.recordedOutcome = d.finished
+        end
+      end
+      tx:expect("pools", key(pool), pool.metadata.resourceVersion)
+      tx:patch("pools", key(pool), {status = {autoscaling = state}})
+    end
+
+    function reconcile(k)
+      local tx, pools, batches = begin(""), {}, {}
+      for _, pool in ipairs(tx:list("pools", "pools")) do
+        if pool.spec.autoscaling and not pool.metadata.deletionTimestamp then pools[pool.spec.role] = pool end
+      end
+      local cp = next(pools) and begin(""):get("planes", "default")
+      if cp and cp.status and not cp.metadata.deletionTimestamp then
+        local samples = observations(pools, tx:list("slots", "slots"))
+        for role, pool in pairs(pools) do publish(tx, pool, cp, samples[role], batches) end
+        local ok, code = tx:commit()
+        if not ok and code == 409 then return queue(k, 1) end
+        assert(ok, code)
+        -- The object transaction owns the estimates and cursor. One best-effort
+        -- append after commit; a lost reply never repeats a scale operation.
+        for uid, rows in pairs(batches) do pcall(append, "", "streams", STREAM, {uid = uid, records = rows}) end
+      end
+      queue(k, 15)
+    end

@@ -54,6 +54,7 @@ spec:
             properties:
               bootstrap: {type: string, description: Initial release name.}
               blipCapacity: {type: integer, minimum: 0, maximum: 1000, description: Number of consecutive Blip slots enrolled at bootstrap. Defaults to zero.}
+              mortiseCapacity: {type: integer, minimum: 0, maximum: 1000, description: Additional Mortise slots prepared by the workstation for automatic enrollment.}
               release: {type: string, description: Desired AzureRelease name.}
               paused: {type: boolean, description: Stop between operations after completing any outstanding recovery.}
               retry: {type: string, maxLength: 64, description: Change this token to retry an AzureVM activation after automatic restoration.}

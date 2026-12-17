@@ -404,6 +404,8 @@ def execute(config, operation, slots, ready, maintenance, authorize, remove, bli
         if action == 'Drain':
             if role == 'blip':
                 pin = blip.drain(req, report, authorize, run, op, status.get('blip'))
+                if pin is False:
+                    return {'declined': instance}
                 if local:
                     resources['blip'] = pin
             else:

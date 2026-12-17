@@ -133,6 +133,27 @@ class DrainTest(unittest.TestCase):
             else:
                 self.assertTrue(self.op['status']['result']['provisioned'])
 
+    def test_automatic_withdrawal_race_and_takeover(self):
+        self.op['spec']['request']['withdrawUntil'] = 4102444800
+        self.cordon()
+        self.collections['virtualmachineclaims'].append({'metadata': meta()})
+        self.before_commit.side_effect = controller.Conflict('lost lease')
+        self.attempt('Conflict')
+        self.assertTrue(self.op['status']['declined'])
+        self.before_commit.side_effect = None
+        self.collections['virtualmachineclaims'].clear()
+        controller.execute(None, dict(self.config, ordinal=1), deepcopy(self.op))
+        self.assertEqual(self.op['status']['result'], {'declined': self.instance})
+        self.assertIsNone(self.host['metadata']['annotations'][drain.DRAIN])
+        self.assertNotIn('deletionTimestamp', self.pool['metadata'])
+        self.run.assert_not_called()
+
+    def test_automatic_withdrawal_deadline(self):
+        self.op['spec']['request']['withdrawUntil'] = 1
+        controller.execute(None, self.config, deepcopy(self.op))
+        self.assertEqual(self.op['status']['result'], {'declined': self.instance})
+        self.assertFalse(self.writes)
+
     def cordon(self):
         self.attempt('admissions')
         self.assertIn(self.instance, self.host['metadata']['annotations'][drain.DRAIN])
