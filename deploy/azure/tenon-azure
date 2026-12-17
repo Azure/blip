@@ -23,6 +23,7 @@ import admin
 import fleet
 from azurevm import certs, cloud, monitoring, node, operations
 from blip.deploy import fabric
+from deployment_config import deployment_settings
 
 
 HERE = Path(__file__).resolve().parent
@@ -684,29 +685,12 @@ def down(args):
         args.pending.unlink()
 
 
-def deployment_settings(path):
-    # Read literal settings, never source the file as shell or Make code.
-    if not path.is_file():
-        raise ValueError(f'missing {path}; copy .deploy.env.example to .deploy.env and set the target')
-    settings = {}
-    for n, line in enumerate(path.read_text().splitlines(), 1):
-        if not line.strip() or line.lstrip().startswith('#'):
-            continue
-        key, sep, value = (part.strip() for part in line.partition('='))
-        if not sep or not re.fullmatch('[A-Z][A-Z0-9_]*', key) or not value or key in settings:
-            raise ValueError(f'{path}:{n}: expected a unique KEY=value')
-        settings[key] = value
-    for key in ('EXPECTED_TENANT', 'SUBSCRIPTION'):
-        if not settings.get(key):
-            raise ValueError(f'{path}: {key} is required')
-        settings[key] = str(uuid.UUID(settings[key]))
-    return settings
-
-
 def deployment_args(path):
     settings = deployment_settings(path)
     flags = []
     for key, value in settings.items():
+        if key in ('MON_RG', 'MON_NAME'):
+            continue  # Used only by monitoring/setup.py.
         option = '--' + key.lower().replace('_', '-')
         if key in ('CREATE_GROUP', 'DEFER_GRANTS'):
             if value not in ('true', 'false'):

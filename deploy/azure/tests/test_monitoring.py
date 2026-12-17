@@ -9,10 +9,32 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from azurevm import cloud, metrics, monitoring, node
+from monitoring import setup
 from tests.test_fleet import cli
 
 
 class MonitoringTest(unittest.TestCase):
+    def test_setup_pins_subscription_and_rejects_wrong_tenant_before_writes(self):
+        subscription = str(uuid4())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / '.deploy.env'
+            path.write_text(f'EXPECTED_TENANT={uuid4()}\nSUBSCRIPTION={subscription}\nRESOURCE_GROUP=stable\n'
+                            'LOCATION=canadacentral\nMON_RG=monitoring\nMON_NAME=metrics\n')
+            self.assertFalse(any(a.startswith('--mon-') for a in cli.deployment_args(path)))
+            other = json.dumps({'id': subscription, 'tenantId': str(uuid4())}).encode()
+            with patch.object(setup.sys, 'argv', ['setup.py', '--config', str(path)]), \
+                    patch.object(subprocess, 'check_output', return_value=other) as run, \
+                    patch.object(setup.sys, 'stderr'), self.assertRaises(SystemExit) as exc:
+                setup.main()
+            self.assertEqual(exc.exception.code, 2)
+            run.assert_called_once_with(['az', 'account', 'show', '--subscription', subscription, '--only-show-errors', '-o', 'json'])
+
+    def test_monitoring_preview_refuses_deletion(self):
+        az = Mock(side_effect=[True, {'status': 'Succeeded', 'changes': [{'changeType': 'Delete', 'resourceId': 'old'}]}])
+        with self.assertRaisesRegex(ValueError, 'deletions'):
+            setup.deploy('monitoring', 'metrics', 'canadacentral', az)
+        self.assertEqual(az.call_args.args[:3], ('deployment', 'group', 'what-if'))
+
     def setUp(self):
         self.group = f'/subscriptions/{uuid4()}/resourceGroups/demo'
         self.publisher = self.group + '/providers/Microsoft.ManagedIdentity/userAssignedIdentities/mon-metrics'

@@ -12,20 +12,25 @@ replica deduplication and the meaning of missing series.
 ## Set up Azure
 
 Run from the repository root with the [Azure prerequisites](../deploy/azure/README.md)
-and Azure CLI Bicep support. Use the fleet's subscription, region, resource
-group (`RG`) and vault (`VAULT`). Choose a separate monitoring group (`MON_RG`)
-and available workspace/Grafana name (`MON_NAME`). The fleet group must exist.
+and Azure CLI Bicep support. Use the fleet's repo-root `.deploy.env` with
+`EXPECTED_TENANT`, `SUBSCRIPTION`, `RESOURCE_GROUP`, `LOCATION` and `VAULT`.
+Add a separate monitoring group (`MON_RG`) and available workspace/Grafana
+name (`MON_NAME`). The fleet group must exist.
 Use an account that can deploy resources and assign roles in both groups and
 on the workspace's default data collection rule.
 
 ```sh
-az account set --subscription "$SUBSCRIPTION"
-az group create -n "$MON_RG" -l "$LOCATION"
-cfg="$HOME/$VAULT-monitoring.json"
-python3 deploy/azure/monitoring/setup.py --group "$MON_RG" --name "$MON_NAME" \
-  --location "$LOCATION" --fleet-group "$RG" --output "$cfg" \
-  --admin "$(az ad signed-in-user show --query id -o tsv)"
+cfg="$HOME/blip-monitoring.json"
+python3 deploy/azure/monitoring/setup.py
 ```
+
+Setup checks the tenant before making changes, passes the configured subscription
+to every Azure CLI call, creates the monitoring group if absent, previews the
+Bicep deployment and then provisions it. The CLI default subscription is unchanged.
+Grafana Admin defaults to the signed-in user in that directory. Pass `--admin
+USER_OBJECT_ID` for another user or when deploying with a service principal.
+Use `--config PATH` for another env file, `--output PATH` to change `cfg`,
+or `--group`, `--name`, `--location` and `--fleet-group` to override settings.
 
 Add `--viewers GROUP_OBJECT_ID` for the platform operators' Entra group. The
 [template](../deploy/azure/monitoring/main.bicep) links Azure Managed Grafana
@@ -45,12 +50,13 @@ and data source settings. No credentials are required in the file.
 
 ## Connect the fleet
 
-For an **existing deployment**, first roll out the instrumented binaries and
+Set `SUBSCRIPTION`, `RG` and `VAULT` below to the `SUBSCRIPTION`, `RESOURCE_GROUP`
+and `VAULT` values from `.deploy.env`. For an **existing deployment**, first roll out the instrumented binaries and
 Azure executor with `make release`. Once the rollout is Ready, run:
 
 ```sh
 export PATH="$PWD/deploy/azure/.local/venv/bin:$PATH"
-deploy/azure/tenon-azure monitor -g "$RG" --vault "$VAULT" \
+deploy/azure/tenon-azure monitor --subscription "$SUBSCRIPTION" -g "$RG" --vault "$VAULT" \
   --monitoring "$cfg" --update-controllers
 ```
 
@@ -88,7 +94,7 @@ the workspace integration to propagate. Run:
 
 ```sh
 python3 observability/grafana.py apply "$cfg"
-export KUBECONFIG="$(deploy/azure/tenon-azure kubeconfig --vault "$VAULT")"
+export KUBECONFIG="$(deploy/azure/tenon-azure kubeconfig --subscription "$SUBSCRIPTION" --vault "$VAULT")"
 python3 observability/grafana.py verify "$cfg" --deployment "$VAULT" \
   --kubeconfig "$KUBECONFIG" --minutes 30
 ```
