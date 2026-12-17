@@ -10,7 +10,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use checkpoint::{Journal, Rows};
 use mlua::{Error, Function, Lua, LuaSerdeExt, Result, Table, Value};
 use ring::digest::{SHA256, digest};
-pub use scheduler::metrics;
+pub use scheduler::{member_state, metrics};
 use serde_json::{Map, Value as Json};
 use std::collections::{HashMap, HashSet};
 use std::future::pending;
@@ -530,7 +530,7 @@ async fn instance(
             Ok(())
         })?,
     )?;
-    let _monitor = scheduler::install(&lua, &runtime.name, &plan.settings)?;
+    let _monitor = scheduler::install(&lua, &runtime.name, &plan.settings, runtime.home())?;
     let _replicas = scheduler::replicas(&lua, &runtime.name)?;
     globals.set("settings", lua.to_value_with(&plan.settings, OPTS)?)?;
     budget.reset();
@@ -688,7 +688,10 @@ async fn instance(
                 reporter.status(u64::MAX, &failures);
                 if let Some(worker) = &worker {
                     let keys = queue.keys.lock().unwrap();
+                    let now = unix();
+                    let ready = keys.waiting.iter().filter(|(k, at)| **at > 0. && **at <= now && !keys.running.contains(*k)).count();
                     worker.update(metrics::Work {
+                        ready, busy: if ready > 0 || !keys.running.is_empty() { 1 << runtime.home() } else { 0 },
                         queued: keys.waiting.len(), running: keys.running.len(),
                         oldest: keys.waiting.values().copied().reduce(f64::min).map_or(0., |at| (unix() - at).max(0.)),
                         failures: failures.len(), shards: 0,

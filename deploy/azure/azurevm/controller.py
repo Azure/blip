@@ -110,6 +110,41 @@ def heartbeat(tls, local, sha, stop):
         stop.wait(10)
 
 
+def sample_node(tls, vm):
+    # Never fail over a node-local sample, nor target an address supplied by status.
+    name = vm['metadata']['name']
+    st = vm.get('status') or {}
+    if not st.get('vmID') or st.get('privateIP') != node.private_ip(name):
+        return
+    at = int(time.time())
+    sample = exchange(tls, node.private_ip(name), '/tenon/admin/capacity', None, 'GET')
+    if sample:
+        status(tls, VMS + '/' + name, vm, tenon=dict(at=at, vmID=st['vmID'], values=sample))
+
+
+def measurements(tls, ordinal):
+    # Stripe the read-only probes over the permanent seeds. A gap is observable;
+    # never turn probe failures into zero load or consume an operation worker.
+    with ThreadPoolExecutor(8) as workers:
+        while True:
+            try:
+                if any(p['spec']['role'] == 'tenon' and p['spec'].get('autoscaling')
+                       for p in items(tls, metrics.API + 'azurevmpools')):
+                    probes = [workers.submit(sample_node, tls, vm) for vm in items(tls, VMS)
+                              if vm['spec']['role'] == 'tenon' and node.slot_id(vm['metadata']['name'])[1]
+                              % len(node.SEEDS) == ordinal]
+                    for probe in probes:
+                        try:
+                            probe.result()
+                        except Conflict:
+                            pass  # slot changed, discard this measurement
+                        except Exception:
+                            logging.exception('Tenon capacity probe failed')
+            except Exception:
+                logging.exception('Capacity inventory failed')
+            time.sleep(10)
+
+
 def sync(tls, config, pool, active):
     for name, job in list(active.items()):
         if job.done():
@@ -211,6 +246,7 @@ def main():
     local = f"tenon-{config['ordinal']}"
     active = {}
     Thread(target=heartbeat, args=(tls, local, node.bundle()[0], Event()), daemon=True).start()
+    Thread(target=measurements, args=(tls, config['ordinal']), daemon=True).start()
     with ThreadPoolExecutor(WORKERS) as pool:
         while True:
             try:

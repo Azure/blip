@@ -214,10 +214,10 @@ impl CoreRx {
     }
 }
 
-/// Keep each root's last good (available, reserve) on transient errors (initially open).
+/// Keep each root's last good (available, reserve, total) on transient errors (initially open).
 fn update_pressure(
     flag: &AtomicBool,
-    last: &mut [Option<(u64, u64)>],
+    last: &mut [Option<(u64, u64, u64)>],
     samples: impl IntoIterator<Item = Option<(u64, u64)>>,
 ) {
     use Ordering::Relaxed;
@@ -229,15 +229,16 @@ fn update_pressure(
         // Leave 10% for WAL, compaction and incoming snapshots. Aim for at least 1 GiB
         // (two snapshot drains), but never reserve more than a quarter of a small volume.
         let limit = (total / 10).max(1 << 30).min(total / 4);
-        *prev = Some((available, limit));
+        *prev = Some((available, limit, total));
     }
     // The least headroom determines both the node-wide decision and the reported bytes.
-    let Some((available, limit)) =
-        last.iter().flatten().copied().min_by_key(|&(a, r)| a as i128 - r as i128)
+    let Some((available, limit, total)) =
+        last.iter().flatten().copied().min_by_key(|&(a, r, _)| a as i128 - r as i128)
     else {
         return;
     };
     crate::stats::DISK_AVAILABLE_BYTES.store(available, Relaxed);
+    crate::stats::DISK_CAPACITY_BYTES.store(total, Relaxed);
     crate::stats::DISK_RESERVE_BYTES.store(limit, Relaxed);
     flag.store(available <= limit, Relaxed);
 }

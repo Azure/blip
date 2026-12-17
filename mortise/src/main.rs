@@ -55,6 +55,7 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         };
         return run::guest::run(Config::load(path)?).await;
     }
+    tenon_client::metrics::enable();
     tenon_client::metrics::serve(fleet::metrics)?;
     let mut name = String::new();
     let mut extensions = None;
@@ -92,12 +93,19 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     // Never load Controller scripts from a credential's implicit tenant scope.
     let client = Client::new(&Config::load(&config)?)?.platform();
     let mut term = signal(SignalKind::terminate())?;
-    let election = Election::with_limits(
+    let observer = client.clone();
+    let election = Election::with_options(
         &client,
         "mortise",
         &name,
-        Duration::from_secs(heartbeat),
-        writes as usize,
+        tenon_client::ElectionOptions {
+            heartbeat: Duration::from_secs(heartbeat),
+            writes: writes as usize,
+            member_state: Some(Box::new(move || {
+                fleet::member_state(reconciles, observer.retry_stats())
+            })),
+            ..Default::default()
+        },
     )?;
     let opts = Arc::new(run::Opts {
         name: name.clone(),

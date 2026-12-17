@@ -113,6 +113,7 @@ spec:
               monitoring: {type: object, x-kubernetes-preserve-unknown-fields: true, description: Managed Prometheus settings applied to this VM instance.}
               running: {type: object, x-kubernetes-preserve-unknown-fields: true, description: Verified running SHA-256 by service.}
               executor: {type: object, x-kubernetes-preserve-unknown-fields: true, description: Local AzureVM process heartbeat and bundle digest.}
+              tenon: {type: object, x-kubernetes-preserve-unknown-fields: true, description: Timestamped API and disk measurements pinned to this Tenon VM instance.}
               blip: {type: object, x-kubernetes-preserve-unknown-fields: true, description: Ready Blip lease and host and DiskPool identities projected from the infrastructure tenant for this VM instance.}
               staged: {type: string, description: UID of the last release staged here.}
               cycle: {type: string, description: Last completed fleet replacement token.}
@@ -136,7 +137,7 @@ rules:
   resources: [azureoperations]
   verbs: [get, list, patch]
 - apiGroups: [tenon.io]
-  resources: [maintenance, maintenancemembers]
+  resources: [maintenance, maintenancemembers, nodecapacity]
   verbs: [get]
 - apiGroups: [tenon.io]
   resources: [maintenancemembers]

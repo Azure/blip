@@ -22,7 +22,10 @@ local function heartbeat(uid, name, instance)
       or state.hostUID ~= host.metadata.uid or not status.agent or state.agent ~= status.agent
       or state.startup or not at or not since or since > at or at > now()
       or now() - at >= (spec.durationSeconds or 0) then return end
+  local cap = status.capacity or {}
   return {tenantUID = uid, hostUID = host.metadata.uid, poolUID = pool.metadata.uid,
+          cpus = cap.cpus or 0, memoryMiB = cap.memoryMiB or 0,
+          sizeGiB = pool.status.sizeGiB or 0, freeMiB = pool.status.freeMiB or 0,
           vmID = instance, at = at, since = since, expires = at + spec.durationSeconds}
 end
 

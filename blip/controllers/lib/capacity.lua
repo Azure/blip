@@ -166,6 +166,8 @@ function new_capacity(fabric, shard, count, wake, available)
     end
     s.claimed = claimed
     if eligible then
+      local resources = spec.resources or {}
+      s.cpus, s.memory = resources.cpus, resources.memoryMiB
       s.parked, s.backlog, s.cached, s.local_disks = st.parked, st.backlog, cached, local_disks
       if local_disks then
         for name in pairs(local_disks) do copies[copy_slot(name)] = s end
@@ -177,13 +179,20 @@ function new_capacity(fabric, shard, count, wake, available)
   function capacity:inventory(g)
     local at = monotonic()
     g.parked, g.claimed, g.backlog, g.healthy = 0, 0, 0, 0
+    g.claimed_cpus, g.claimed_memory_mib, g.hosts, g.pools = 0, 0, 0, 0
     for _, d in pairs(destinations) do
+      local active, pools = false, 0
       for _, s in pairs(d.pools) do
+        pools = pools + 1
         if s.parked and s.deadline > at then
+          active = true
+          g.claimed_cpus = g.claimed_cpus + s.claimed * (s.cpus or 0)
+          g.claimed_memory_mib = g.claimed_memory_mib + s.claimed * (s.memory or 0)
           g.parked, g.claimed = g.parked + s.parked, g.claimed + s.claimed
           g.backlog, g.healthy = g.backlog + s.backlog, g.healthy + 1
         end
       end
+      if active then g.hosts, g.pools = g.hosts + 1, g.pools + pools end
     end
   end
 
@@ -207,7 +216,7 @@ function new_capacity(fabric, shard, count, wake, available)
     if not s.parked then s.local_disks, s.reader = nil, nil end
     if persist then
       persist("pool:" .. uid .. "/" .. m.name, {uid = s.uid, rv = s.rv, deleted = deleted,
-        parked = s.parked, claimed = s.claimed, backlog = s.backlog, cached = s.cached,
+        parked = s.parked, claimed = s.claimed, backlog = s.backlog, cached = s.cached, cpus = s.cpus, memory = s.memory,
         heartbeat = s.heartbeat, future = s.future, expires = s.deadline and now() + s.deadline - at})
     end
     index(expiry, s, s.parked and s.deadline > at and s.deadline or nil)
@@ -225,6 +234,7 @@ function new_capacity(fabric, shard, count, wake, available)
     local s = destinations[uid].pools[name]
     s.uid, s.rv, s.deleted = row.uid, row.rv, row.deleted
     s.saved, s.claimed, s.backlog, s.cached = row.parked, row.claimed, row.backlog, row.cached
+    s.cpus, s.memory = row.cpus, row.memory
     s.heartbeat, s.future = row.heartbeat, row.future
     s.deadline = row.expires and monotonic() + math.min(TTL, row.expires - now())
   end

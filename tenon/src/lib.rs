@@ -252,6 +252,7 @@ pub mod stats {
     /// Bytes the LSM wrote, by kind: WAL, flush, L0 merge, tier merge, stale rewrite.
     pub static STORE_BYTES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     pub static DISK_AVAILABLE_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static DISK_CAPACITY_BYTES: AtomicU64 = AtomicU64::new(0);
     pub static DISK_RESERVE_BYTES: AtomicU64 = AtomicU64::new(0);
     pub static DISK_SAMPLE_ERRORS: AtomicU64 = AtomicU64::new(0);
     pub static DISK_REFUSED: AtomicU64 = AtomicU64::new(0);

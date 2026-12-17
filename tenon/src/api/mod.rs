@@ -271,6 +271,25 @@ impl Api {
         })
     }
 
+    // The same bounded, node-local sample goes to the exporter and fleet observers.
+    // No request identities, topology, or coordinator RPC on this path.
+    fn capacity(&self) -> [(&'static str, u64); 8] {
+        use crate::stats::*;
+        use std::sync::atomic::Ordering::Relaxed;
+        let (reads, r) = self.inflight[0].0.sample();
+        let (writes, w) = self.inflight[1].0.sample();
+        [
+            ("tenon_api_reads_running", reads as u64),
+            ("tenon_api_reads_limit", r as u64),
+            ("tenon_api_writes_running", writes as u64),
+            ("tenon_api_writes_limit", w as u64),
+            ("tenon_disk_available_bytes", DISK_AVAILABLE_BYTES.load(Relaxed)),
+            ("tenon_disk_capacity_bytes", DISK_CAPACITY_BYTES.load(Relaxed)),
+            ("tenon_disk_reserve_bytes", DISK_RESERVE_BYTES.load(Relaxed)),
+            ("tenon_disk_sample_errors_total", DISK_SAMPLE_ERRORS.load(Relaxed)),
+        ]
+    }
+
     pub fn metrics(&self, out: &mut String) {
         use crate::stats::*;
         use std::fmt::Write;
@@ -292,11 +311,12 @@ impl Api {
         ] {
             hist.export(out, name);
         }
+        for (name, value) in self.capacity() {
+            header(out, name, if name.ends_with("_total") { "counter" } else { "gauge" });
+            writeln!(out, "{name} {value}").unwrap();
+        }
         for (name, counter) in [
             ("tenon_api_inflight_requests", &INFLIGHT),
-            ("tenon_disk_available_bytes", &DISK_AVAILABLE_BYTES),
-            ("tenon_disk_reserve_bytes", &DISK_RESERVE_BYTES),
-            ("tenon_disk_sample_errors_total", &DISK_SAMPLE_ERRORS),
             ("tenon_disk_refused_total", &DISK_REFUSED),
             ("tenon_router_frames_total", &ROUTER_FRAMES),
             ("tenon_direct_frames_total", &DIRECT_FRAMES),
@@ -1260,6 +1280,7 @@ async fn dispatch(api: &Api, r: &mut Req, segs: &[&str], cbor: bool) -> Resp {
         ] if r.method == Method::POST => workload_token(api, r, ns, plural, name, cbor).await,
         ["tenon", "admin", "nodes"] => admin::nodes(api, r).await,
         ["tenon", "admin", "maintenance"] => admin::maintenance(api, r).await,
+        ["tenon", "admin", "capacity"] => admin::capacity(api, r),
         ["tenon", "admin", "stats"] => admin::stats(api, r),
         ["healthz" | "livez"] => Ok(respond(StatusCode::OK, "text/plain", "ok")),
         ["readyz"] if api.shutting_down.load(Ordering::Acquire) => {
@@ -2837,6 +2858,21 @@ mod admin {
             v["state"] = serde_json::to_value(&reports[0].1.0).expect("state serializes");
         }
         Ok(json_response(StatusCode::OK, &v, false))
+    }
+
+    pub fn capacity(api: &Api, r: &Req) -> Result<Response<RespBody>, ApiError> {
+        if r.method != Method::GET {
+            return Err(ApiError::new(405, "MethodNotAllowed", "GET"));
+        }
+        if !r.ident.master() {
+            permit(api, r, "get", "nodecapacity")?;
+        }
+        let mut report: std::collections::BTreeMap<_, _> = api.capacity().into_iter().collect();
+        report.insert(
+            "shared_queue",
+            crate::stats::API_QUEUE_FULL.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        Ok(json_response(StatusCode::OK, &serde_json::json!(report), false))
     }
 
     /// `/tenon/admin/stats` (system:masters only): GET this node's counters.
