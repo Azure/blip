@@ -47,6 +47,10 @@ setup enable acme --cidr 10.60.0.0/16 --image "$IMAGE" \
 - For direct access, supply a dedicated client CA on the **first** `enable`.
   Repeat `--user CN` or `--group O` for other subjects. For platform-only
   access, omit the CA and subjects and use `setup tenant acme …` as admin.
+- If an existing tenant intentionally uses a wildcard `tenant-user` role,
+  pass `--tenant-admin-group oidc:<issuer-prefix>:<group>` on each `enable`.
+  It checks that this is the only binding and subject for that role and the
+  issuer maps groups. It does not create or modify the admin grant.
 
 ## Start Mortise and Blip
 

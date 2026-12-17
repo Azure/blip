@@ -2,3 +2,4 @@ target/
 __pycache__/
 /deploy/azure/.local/
 /.deploy.env
+/TODO.md

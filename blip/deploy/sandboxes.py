@@ -144,7 +144,7 @@ def add_host(k, delegated, args):
         kubectl(k, 'replace', objects=[obj])
 
 
-def access(target, subjects, spec):
+def access(target, subjects, spec, admin_group=None):
     objects = manifests('sandbox-user.yaml', 'sandbox-launcher.yaml')
     if subjects:
         objects.append(resource('TenonRoleBinding', 'sandbox-users', roleRef={'name': 'sandbox-user'}, subjects=subjects))
@@ -156,8 +156,16 @@ def access(target, subjects, spec):
         require(obj['spec']['group'] in groups or key in {t + '.compute.tenon.io' for t in CUSTOMER_TYPES.split()},
                 f'unexpected TenonResourceDefinition/{key}')
     roles = listing(target, 'tenonroles')
+    bindings = listing(target, 'tenonrolebindings')
     roles.pop('sandbox-user', None)
     shared = {o['metadata']['name']: o for o in manifests('../../tenon/deploy/tenant.yaml') if o['kind'] == 'TenonRole'}
+    if admin_group:
+        # Acknowledge an existing grant only. Never install or broaden tenant admin access.
+        grants = [b['subjects'] for b in bindings.values() if b['roleRef']['name'] == 'tenant-user']
+        require('tenant-user' in roles and grants == [[{'kind': 'Group', 'name': admin_group}]] and any(
+            o.get('groupsClaim') and o.get('prefix') and admin_group.startswith(f"oidc:{o['prefix']}:")
+            for o in spec.get('oidc', [])), 'expected tenant-user bound only to the specified OIDC group')
+        shared['tenant-user']['rules'] = [dict(apiGroups=['*'], resources=['*'], verbs=['*'])]
     roles.pop('sandbox-launcher', None)
     for key, obj in roles.items():
         if key in shared:
@@ -165,7 +173,7 @@ def access(target, subjects, spec):
             continue
         require(not obj.get('labelRules') and all(set(r['apiGroups']) <= groups for r in obj['rules']),
                 f'unexpected TenonRole/{key}')
-    for key, obj in listing(target, 'tenonrolebindings').items():
+    for key, obj in bindings.items():
         if obj['roleRef']['name'] == 'sandbox-user' and key != 'sandbox-users':
             user = obj['subjects'][0]['name']
             require((user.startswith('k8s:') and spec.get('frontProxy')) or any(
@@ -247,7 +255,7 @@ def enable(k, delegated, args):
     if args.isolated:
         require(not listing(target, 'tenonrolebindings'), f'{key}: unexpected execution tenant grants')
     else:
-        access(target, subjects, obj['spec'])
+        access(target, subjects, obj['spec'], args.tenant_admin_group)
     allocation = resource('SandboxNetwork', key, spec=spec)
     if args.stage:
         ensure(k, [allocation])
@@ -286,6 +294,7 @@ def main():
     tenant.add_argument('--client-ca', type=Path)
     tenant.add_argument('--user', action='append', default=[], metavar='CN')
     tenant.add_argument('--group', action='append', default=[], metavar='O')
+    tenant.add_argument('--tenant-admin-group', help='accept an existing wildcard tenant-user role bound only to this OIDC group')
     tenant.add_argument('--stage', action='store_true', help='batch enrollments; run activate once at the end')
     egress = tenant.add_mutually_exclusive_group()
     egress.add_argument('--isolated', action='store_true', help='platform-only Mortise execution tenant; DHCP only')
