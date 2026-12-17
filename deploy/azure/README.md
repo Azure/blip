@@ -4,6 +4,9 @@ Three Tenon seeds in separate zones run the coordinators, storage, API,
 global Mortise and Azure executors. You can add storage nodes, Mortise
 workers and Blip hosts independently. Tenant controllers run in Blip VMs.
 
+For platform metrics, see [Managed Prometheus and Grafana](../../observability/README.md).
+It covers new fleets and enrollment after a release.
+
 ## Deploy from the repo root
 
 On Linux amd64, sign in with the Azure CLI and install `uv`, Python 3.11+,
