@@ -286,7 +286,8 @@ def make(key, config):
         panel('Scrape age', 'time() - timestamp(up)', 's', '{{instance}} · {{job}}', limit=90)
         panel('Scrape duration', 'scrape_duration_seconds', 's', '{{instance}} · {{job}}')
         panel('Samples per scrape', 'sum by (job) (scrape_samples_post_metric_relabeling)', legend='{{job}}')
-        panel('Observed series', 'count by (job) ({' + HOST + ',job!=""})', legend='{{job}}')
+        panel('Active series per agent', 'prometheus_agent_active_series', legend='{{instance}}',
+              note='Series tracked in the local agent WAL, including recently inactive targets.')
         panel('Remote write backlog', 'prometheus_remote_storage_samples_pending', legend='{{instance}}')
         for s in ('samples_total', 'samples_failed_total', 'samples_dropped_total', 'samples_retried_total'):
             panel('Write · ' + s.replace('_total', '').replace('_', ' '), rate('prometheus_remote_storage_' + s, 'instance'), 'ops', '{{instance}}')
