@@ -354,11 +354,17 @@ that unseen objects disappeared. An expired cursor or membership change
 requires a new scan of that feed.
 
 Implement `restore(k, value)` and call `persist(k, value)` to checkpoint
-compact JSON rows (`nil` removes a row). Mortise saves them with per-cell
-cursors, timers and unfinished keys in a platform TenonStream. On handoff,
-`restore` runs in key order after `init`. A changed Controller UID, spec,
-generation or cell set starts fresh. If the snapshot exceeds 96 MiB, Mortise
-keeps the last complete checkpoint. Work can repeat after any handoff.
+compact JSON rows (`nil` removes a row). Mortise checkpoints applied cell
+cursors, changed rows and changes to pending keys in a platform TenonStream.
+Timers use absolute deadlines; interrupted work is due immediately. Only the
+last chunk publishes a checkpoint. Periodic full snapshots bound replay. If
+a snapshot exceeds 96 MiB, Mortise keeps the last complete checkpoint.
+
+On handoff, `restore` runs in key order after `init`. A changed Controller
+UID, spec, generation or cell set starts fresh. The v2 reader accepts v1
+snapshots and can continue from them without rewriting the queue. Rolling
+back to a v1 binary after a v2 checkpoint causes a fresh scan. Work can
+repeat after any handoff.
 
 ### HTTP handlers
 
