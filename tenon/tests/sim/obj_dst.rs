@@ -1779,7 +1779,7 @@ pub(super) mod watch_dst {
                     let l = &h.lsm.borrow();
                     self.src.committed(now, *group, (*from, ents), *wm, (l, t), &mut send);
                     let evs = ents.iter().filter_map(|e| e.data.as_deref());
-                    let revs = evs.flat_map(|d| crate::node::events(d)).map(|e| e.0);
+                    let revs = evs.flat_map(crate::node::events).map(|e| e.0);
                     let at = crate::obj::now_ms();
                     COMMITTED.with_borrow_mut(|c| revs.for_each(|r| _ = c.entry(r).or_insert(at)));
                 }

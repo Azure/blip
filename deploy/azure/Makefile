@@ -64,8 +64,14 @@ guest-assets: .local/kernel/$(kernel).ready .local/cloud-hypervisor
 	install -m 0644 "$$(../../blip/shim/build.sh --vsock)" .local/guest.cpio
 	sha256sum .local/kernel/vmlinuz .local/cloud-hypervisor .local/guest.cpio
 
-build build-control:
-	cd ../.. && cargo build --locked --release -p tenon -p mortise $(if $(filter build,$@),-p blip)
+# Build each service with its own features. A combined build enables Mortise's
+# allocator background threads in Tenon and changes the control-only artifacts.
+build-control:
+	cd ../.. && cargo build --locked --release -p tenon
+	cd ../.. && cargo build --locked --release -p mortise
+
+build: build-control
+	cd ../.. && cargo build --locked --release -p blip
 
 status:
 	test -f "$(KUBECONFIG)"
