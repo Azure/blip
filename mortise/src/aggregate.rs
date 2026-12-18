@@ -1,29 +1,12 @@
 //! One ordered feed per watch and cell. The producer can reconnect from the
 //! last enqueued frame; only the consumer can checkpoint an applied cursor.
-use serde::{Deserialize, Serialize};
 use std::error::Error;
 use std::time::Duration;
+pub use tenon_client::WatchPosition as Cursor;
 use tenon_client::runtime::WatchSpec;
-use tenon_client::{Api, Client, Event as Frame, Object, WatchPartition};
+use tenon_client::{Api, Client, Event as Frame, Object, WatchPartition, WatchStep};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
-pub struct Cursor {
-    rv: u64,
-    // A missing token preserves the floor but cannot authorize a resume.
-    membership: Option<u64>,
-}
-
-impl Cursor {
-    pub fn version(self) -> String {
-        self.rv.to_string()
-    }
-
-    fn resume(self) -> Option<u64> {
-        self.membership.filter(|_| self.rv != 0)
-    }
-}
 
 #[allow(clippy::large_enum_variant)]
 pub enum Event {
@@ -50,28 +33,15 @@ impl Progress {
         &mut self,
         tenant: Option<String>,
         frame: Frame<Object>,
-    ) -> Result<Option<Event>, &'static str> {
-        let meta = match &frame {
-            Frame::Added(o) | Frame::Modified(o) => &o.metadata,
-            Frame::Deleted(m) | Frame::Bookmark(m) => m,
+    ) -> Result<Option<Event>, Box<dyn Error + Send + Sync>> {
+        let rv = match frame.step(self.cursor.rv, self.scanning)? {
+            WatchStep::Initial(_) => self.cursor.rv,
+            WatchStep::Advance(rv) => rv,
+            WatchStep::CaughtUp if !self.ready => self.cursor.rv,
+            WatchStep::StaleBookmark => return Err("stale watch bookmark".into()),
+            _ => return Ok(None),
         };
-        let rv = meta
-            .resource_version
-            .parse::<u64>()
-            .map_err(|_| "invalid watch resource version")?;
-        // A scan may contain older rows and catch-up changes. Only its end
-        // bookmark orders it. A resume instead sends ordinary bookmarks, and
-        // even an unchanged RV certifies that we have caught up.
         if matches!(frame, Frame::Bookmark(_)) {
-            if self.scanning && !frame.initial_end() {
-                return Ok(None);
-            }
-            if rv < self.cursor.rv {
-                return Err("stale watch bookmark");
-            }
-            if self.ready && rv == self.cursor.rv {
-                return Ok(None);
-            }
             self.cursor = Cursor {
                 rv,
                 membership: self.membership,
@@ -83,16 +53,8 @@ impl Progress {
                 Event::Ready
             }));
         }
-        if meta.name.is_empty() {
-            return Err("missing watch object name");
-        }
         let tenant = tenant.ok_or("missing watch tenant UID")?;
-        if !self.scanning {
-            if rv <= self.cursor.rv {
-                return Ok(None);
-            }
-            self.cursor.rv = rv;
-        }
+        self.cursor.rv = rv;
         let (object, deleted) = match frame {
             Frame::Bookmark(_) => unreachable!(),
             Frame::Added(o) | Frame::Modified(o) => (o, false),
@@ -133,8 +95,12 @@ impl Feed {
             loop {
                 // The same heap consumes this ordered channel across reconnects.
                 // Only a new heap needs a journal to supply the initial cursor.
-                let resume = cursor.resume();
-                let rv = resume.map(|_| cursor.rv.to_string()).unwrap_or_default();
+                let resume = cursor.resumable(true);
+                let rv = if resume {
+                    cursor.version()
+                } else {
+                    String::new()
+                };
                 let mut ready = false;
                 let result: Result<(), Box<dyn Error + Send + Sync>> = async {
                     let mut stream = api
@@ -146,28 +112,17 @@ impl Feed {
                             partition.as_ref(),
                         )
                         .await?;
-                    if resume.is_some() && resume != stream.membership {
-                        // A registry change can leave the cell RV unchanged. Do
-                        // not consume even one frame from a different inventory.
+                    if resume && !stream.same_membership(cursor.membership) {
                         cursor.membership = None;
                         return Ok(());
                     }
-                    let scanning = resume.is_none();
-                    if scanning {
+                    if !resume {
                         cursor.membership = None;
                     }
-                    emit(
-                        cursor,
-                        if scanning {
-                            Event::Reset
-                        } else {
-                            Event::Resume
-                        },
-                    )
-                    .await?;
+                    emit(cursor, if resume { Event::Resume } else { Event::Reset }).await?;
                     let mut progress = Progress {
                         cursor,
-                        scanning,
+                        scanning: !resume,
                         ready: false,
                         membership: stream.membership,
                     };
@@ -186,7 +141,7 @@ impl Feed {
                             Ok(None) => (),
                             Err(e) => {
                                 cursor.membership = None;
-                                return Err(e.into());
+                                return Err(e);
                             }
                         }
                     }
@@ -195,7 +150,7 @@ impl Feed {
                 .await;
                 if let Err(e) = result {
                     if e.downcast_ref::<tenon_client::Error>()
-                        .is_some_and(|e| e.code == 410 || e.reason == "Decode")
+                        .is_some_and(tenon_client::Error::relist)
                     {
                         cursor.membership = None;
                     }
@@ -207,7 +162,7 @@ impl Feed {
                 if ready {
                     delay = RETRY;
                 }
-                if resume.is_some() && cursor.resume().is_none() {
+                if resume && !cursor.resumable(true) {
                     continue;
                 }
                 sleep(delay).await;

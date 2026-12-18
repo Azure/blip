@@ -1,7 +1,8 @@
 //! Cursor fan-out. A feed owns a stream and its destinations, never the objects
 //! it has delivered. Only processed events become controller checkpoints.
 use super::{Change, Msg, Rotation, unix};
-use crate::{Api, Event, IDLE, Object, Scope};
+pub(crate) use crate::WatchPosition as Position;
+use crate::{Api, Event, IDLE, Object, Scope, WatchStep};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -13,20 +14,6 @@ use tokio::time::sleep;
 // Limit concurrent initial index scans across the process. Cursor resumes
 // don't hold a permit: they have no closing initial-events bookmark.
 static LISTS: Semaphore = Semaphore::const_new(4);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Position {
-    pub rv: u64,
-    pub membership: Option<u64>,
-}
-
-impl Position {
-    pub(super) fn resumable(self, cell: bool) -> bool {
-        // A watch from zero scans current rows without a closing bookmark.
-        // A cell revision alone can't establish which tenants it covered.
-        self.rv != 0 && (!cell || self.membership.is_some())
-    }
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Progress {
@@ -51,6 +38,9 @@ pub(super) struct Routes {
 struct Stream {
     task: AbortHandle,
     progress: Progress,
+    // Subscribers can join from ahead. Don't skip intervening events for the
+    // original subscribers, but a replacement snapshot must cover everyone.
+    relist_floor: Option<u64>,
     // Empty UID for a single-space watch. A cell event visits only subscribers
     // of its own tenant; bookmarks and gap notifications reach everyone.
     subscribers: HashMap<Arc<str>, HashMap<u64, Subscriber>>,
@@ -153,6 +143,7 @@ impl Subscriber {
             Stream {
                 task: task.abort_handle(),
                 progress,
+                relist_floor: None,
                 subscribers: HashMap::new(),
             }
         });
@@ -228,6 +219,7 @@ impl Shared {
             return true;
         };
         let target = routes.streams.get_mut(&other).unwrap();
+        target.relist_floor = target.relist_floor.max(this.relist_floor).max(Some(at.rv));
         for (uid, group) in this.subscribers {
             target.subscribers.entry(uid).or_default().extend(group);
         }
@@ -259,10 +251,9 @@ impl Output {
         mut at: Option<Position>,
         resync: Option<u64>,
     ) {
-        let mut published = at;
+        let mut floor = at.map(|p| p.rv);
         let mut retry = false;
         let mut failed = false;
-        let mut minute = None;
         let cell = matches!(api.client.1, Scope::Cell(_));
         loop {
             let mut permit = if at.is_none() {
@@ -270,14 +261,12 @@ impl Output {
             } else {
                 None
             };
-            let rv = at.map_or_else(String::new, |p| p.rv.to_string());
+            let rv = at.map_or_else(String::new, Position::version);
             let mut rotation = Rotation::new(&api.client);
             let result = async {
                 let mut stream = api.watch(&namespace, &selector, &rv, true).await?;
                 let membership = stream.membership;
-                if stream.aggregate && at.is_some_and(|p| p.membership != membership) {
-                    // Registry changes can invalidate a cursor at the same RV,
-                    // including when the terminal 410 was lost in transit.
+                if at.is_some_and(|p| !stream.same_membership(p.membership)) {
                     at = None;
                     retry = true;
                     return Ok(false);
@@ -293,6 +282,7 @@ impl Output {
                     .await;
                 }
                 retry = true;
+                let mut minute = None;
                 let mut idle = Duration::from_secs(600);
                 while let Some((uid, event)) = rotation
                     .next(
@@ -302,44 +292,35 @@ impl Output {
                     )
                     .await?
                 {
-                    let end = event.initial_end();
+                    let bookmark = matches!(event, Event::Bookmark(_));
+                    if bookmark {
+                        idle = IDLE;
+                    }
+                    let scanning = at.is_none();
+                    let replay = match event.step(floor.unwrap_or_default(), scanning)? {
+                        WatchStep::Initial(rv) => floor.is_none_or(|n| rv <= n).then_some(rv),
+                        WatchStep::Advance(rv) => {
+                            drop(permit.take());
+                            at = Some(Position { rv, membership });
+                            floor = Some(rv);
+                            None
+                        }
+                        WatchStep::CaughtUp => None,
+                        _ => continue,
+                    };
+                    // Coalesce periodic checkpoints across watches. The first
+                    // bookmark also makes an idle resume eligible to converge.
+                    if bookmark {
+                        let now = (unix() / 60.0) as u64;
+                        if minute.replace(now) == Some(now) {
+                            continue;
+                        }
+                    }
                     let (meta, exists) = match event {
                         Event::Added(o) | Event::Modified(o) => (o.metadata, Some(true)),
                         Event::Deleted(m) => (m, Some(false)),
                         Event::Bookmark(m) => (m, None),
                     };
-                    if exists.is_some() && meta.name.is_empty() {
-                        break;
-                    }
-                    let Ok(rv) = meta.resource_version.parse::<u64>() else {
-                        break;
-                    };
-                    let position = Position { rv, membership };
-                    if exists.is_none() {
-                        idle = IDLE
-                    }
-                    if end {
-                        if published.is_some_and(|p| rv < p.rv) {
-                            break;
-                        }
-                        drop(permit.take());
-                    } else if at.is_some_and(|p| rv <= p.rv) {
-                        continue;
-                    }
-                    if at.is_some() || end {
-                        at = Some(position);
-                        published = at;
-                    }
-                    // Coalesce periodic checkpoints across watches. A cell's
-                    // busy tenants must not suppress bookmarks to idle ones.
-                    if exists.is_none() {
-                        let now = (unix() / 60.0) as u64;
-                        if minute.replace(now) == Some(now) && !end {
-                            continue;
-                        }
-                    }
-                    let replay =
-                        (at.is_none() && published.is_none_or(|p| rv <= p.rv)).then_some(rv);
                     let change: Option<Change> = exists.map(|present| {
                         (Arc::new(meta), resync.is_none().then_some(present), replay)
                     });
@@ -349,13 +330,16 @@ impl Output {
                         Msg::Event(w, s, e, change.clone(), checkpoint)
                     })
                     .await;
-                    if end && let Some(id) = resync {
+                    if bookmark
+                        && scanning
+                        && let Some(id) = resync
+                    {
                         self.send(None, None, |(_, s, _)| Msg::Resynced(s, id))
                             .await;
                         return Ok(true);
                     }
-                    if exists.is_none()
-                        && at.is_some()
+                    if bookmark
+                        && let Some(position) = at
                         && position.resumable(cell)
                         && let Self::Shared(out) = &self
                         && out.join(position)
@@ -369,7 +353,7 @@ impl Output {
             drop(permit);
             match result {
                 Ok(true) => return,
-                Err(e) if e.code == 410 || e.reason == "Decode" => {
+                Err(e) if e.relist() => {
                     at = None;
                     retry = true;
                 }
@@ -389,6 +373,9 @@ impl Output {
                 && let Some(stream) = out.routes.lock().unwrap().streams.get_mut(&out.id)
             {
                 stream.progress = at.map_or(Progress::Scanning, Progress::Resuming);
+                if at.is_none() {
+                    floor = floor.max(stream.relist_floor.take());
+                }
             }
             if !rotation.due {
                 sleep(Duration::from_secs(1)).await;

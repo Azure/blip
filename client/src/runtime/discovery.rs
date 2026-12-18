@@ -1,7 +1,7 @@
 //! Cluster-scoped control-plane membership. Only the caller's projection is
 //! staged during discovery; live updates need no second copy of the members.
 use super::Rotation;
-use crate::{Api, BACKOFF, Event, IDLE, Resource};
+use crate::{Api, BACKOFF, Event, IDLE, Resource, WatchStep};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -53,35 +53,26 @@ pub fn discover<T: Resource, U: Send + 'static>(
                     };
                     let mut stream = api.watch("", &selector, &rv, false).await?;
                     while let Some(event) = rotation.next(resume, idle, stream.next()).await? {
-                        let end = event.initial_end();
-                        let Ok(version) = event.meta().resource_version.parse::<u64>() else {
-                            break;
+                        if matches!(event, Event::Bookmark(_)) {
+                            idle = IDLE;
+                        }
+                        let version = match event.step(at, fresh.is_some())? {
+                            WatchStep::Initial(rv) | WatchStep::Advance(rv) => rv,
+                            _ => continue,
                         };
-                        if fresh.is_none() && version <= at {
-                            continue;
-                        }
-                        if end && version < at {
-                            break;
-                        }
                         let update = match event {
                             Event::Added(o) | Event::Modified(o) => {
                                 Discovery::Change(o.meta().name.clone(), project(o))
                             }
                             Event::Deleted(m) => Discovery::Change(m.name, None),
                             Event::Bookmark(_) => {
-                                idle = IDLE;
-                                Discovery::Bookmark
+                                fresh.take().map_or(Discovery::Bookmark, Discovery::Replace)
                             }
                         };
-                        let update = if let Some(scan) = &mut fresh {
+                        if let Some(scan) = &mut fresh {
                             update.apply(scan);
-                            if !end {
-                                continue;
-                            }
-                            Discovery::Replace(fresh.take().unwrap())
-                        } else {
-                            update
-                        };
+                            continue;
+                        }
                         if tx.send((version, update)).await.is_err() {
                             break;
                         }
@@ -93,7 +84,7 @@ pub fn discover<T: Resource, U: Send + 'static>(
                 .await;
                 if let Err(e) = result {
                     eprintln!("tenon-client: discover {}: {e}", api.plural);
-                    if e.code == 410 || e.reason == "Decode" {
+                    if e.relist() {
                         resume = false;
                     }
                 }

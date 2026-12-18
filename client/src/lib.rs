@@ -94,6 +94,12 @@ pub struct Error {
 }
 
 impl Error {
+    /// A later bookmark cannot certify a watch that missed an event.
+    #[doc(hidden)]
+    pub fn relist(&self) -> bool {
+        self.code == 410 || self.reason == "Decode"
+    }
+
     fn ambiguous(mut self) -> Self {
         self.message
             .push_str("; the request may or may not have been applied");
@@ -1661,6 +1667,73 @@ impl<T: Resource> Event<T> {
             Self::Deleted(m) | Self::Bookmark(m) => m,
         }
     }
+
+    // Classify without advancing anything. Each consumer commits the step at
+    // its own boundary: cache mutation, ordered channel send or worker apply.
+    #[doc(hidden)]
+    pub fn step(&self, floor: u64, scanning: bool) -> Result<WatchStep> {
+        use WatchStep::*;
+        let meta = self.meta();
+        let rv = meta
+            .resource_version
+            .parse::<u64>()
+            .map_err(|_| Error::new("Decode", "invalid watch resource version"))?;
+        if !matches!(self, Self::Bookmark(_)) {
+            if meta.name.is_empty() {
+                return Err(Error::new("Decode", "missing watch object name"));
+            }
+            if scanning {
+                return Ok(Initial(rv));
+            }
+            return Ok(if rv > floor { Advance(rv) } else { Ignore });
+        }
+        if scanning {
+            if !self.initial_end() {
+                return Ok(Ignore);
+            }
+            if rv < floor {
+                return Err(Error::new("Decode", "stale watch snapshot"));
+            }
+            return Ok(Advance(rv));
+        }
+        Ok(match rv.cmp(&floor) {
+            std::cmp::Ordering::Less => StaleBookmark,
+            std::cmp::Ordering::Equal => CaughtUp,
+            std::cmp::Ordering::Greater => Advance(rv),
+        })
+    }
+}
+
+#[doc(hidden)]
+pub enum WatchStep {
+    Ignore,
+    /// Unordered scan row, including catch-up changes. Never a checkpoint.
+    Initial(u64),
+    /// A complete snapshot (possibly at the old floor), or new live progress.
+    Advance(u64),
+    /// An unchanged bookmark can certify readiness on a resumed stream.
+    CaughtUp,
+    StaleBookmark,
+}
+
+/// Numeric watch position. The revision remains a floor even after expiry.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct WatchPosition {
+    pub rv: u64,
+    pub membership: Option<u64>,
+}
+
+impl WatchPosition {
+    pub fn version(self) -> String {
+        self.rv.to_string()
+    }
+
+    pub fn resumable(self, cell: bool) -> bool {
+        // Zero starts a scan without a closing bookmark. A cell revision
+        // alone can't establish which tenants it covered.
+        self.rv != 0 && (!cell || self.membership.is_some())
+    }
 }
 
 /// A stream of watch events.
@@ -1677,6 +1750,12 @@ pub struct Watch<T> {
 }
 
 impl<T: DeserializeOwned> Watch<T> {
+    /// A disconnect may have hidden a terminal 410 at the very same cell RV.
+    #[doc(hidden)]
+    pub fn same_membership(&self, previous: Option<u64>) -> bool {
+        !self.aggregate || (previous.is_some() && self.membership == previous)
+    }
+
     /// The next event, or `None` at the end of the stream. ERROR events (such as a 410 for an
     /// expired `rv`) end the stream as `Err`.
     pub async fn next(&mut self) -> Result<Option<Event<T>>> {
@@ -1798,10 +1877,10 @@ type Cache<T> = HashMap<Key, (Option<u32>, Arc<T>)>;
 #[derive(Default)]
 struct Cursor {
     cell: Option<u32>,
-    membership: Option<u64>,
+    // Keep the wire spelling on resume. Clearing it doesn't lower the floor.
     rv: String,
-    // Last published version survives expiry of the resume token.
-    published: Option<u64>,
+    position: WatchPosition,
+    published: bool,
 }
 
 /// A cache of the objects matching a label selector, kept current by watches.
@@ -1924,7 +2003,7 @@ impl<T: Resource> Informer<T> {
                     Ok(w) => self.consume(w, &mut cursor, &tx).await,
                     Err(e) => {
                         eprintln!("tenon-client: watch {}: {e}", api.plural);
-                        if e.code == 410 {
+                        if e.relist() {
                             cursor.rv.clear();
                         }
                     }
@@ -1939,12 +2018,11 @@ impl<T: Resource> Informer<T> {
     }
 
     async fn consume(&self, mut w: Watch<T>, cursor: &mut Cursor, tx: &mpsc::UnboundedSender<Key>) {
-        // The old stream may have disconnected before its terminal 410.
-        if !cursor.rv.is_empty() && cursor.membership != w.membership {
+        if !cursor.rv.is_empty() && !w.same_membership(cursor.position.membership) {
             cursor.rv.clear();
             return;
         }
-        cursor.membership = w.membership;
+        cursor.position.membership = w.membership;
         // After a 410 workers are already running. A scan can be followed by catch-up
         // changes before initial-events-end; never expose that intermediate state.
         let mut fresh = cursor.rv.is_empty().then(HashMap::new);
@@ -1956,9 +2034,7 @@ impl<T: Resource> Informer<T> {
                 Ok(Ok(None)) => return,
                 Ok(Err(e)) => {
                     eprintln!("tenon-client: watch: {e}");
-                    // A later bookmark cannot certify a cache missing an event.
-                    // Relist so a corrected object can supersede a bad live event.
-                    if e.code == 410 || e.reason == "Decode" {
+                    if e.relist() {
                         cursor.rv.clear();
                     }
                     return;
@@ -1969,6 +2045,7 @@ impl<T: Resource> Informer<T> {
                 idle = IDLE;
             }
             if self.apply(ev, &mut fresh, cursor, tx).is_none() {
+                cursor.rv.clear();
                 return;
             }
         }
@@ -1982,18 +2059,10 @@ impl<T: Resource> Informer<T> {
         cursor: &mut Cursor,
         tx: &mpsc::UnboundedSender<Key>,
     ) -> Option<()> {
-        let end = ev.initial_end();
-        // Only the closing bookmark orders a full replay. Live events are
-        // strictly increasing; neither path may roll back the resume cursor.
-        let n = ev.meta().resource_version.parse::<u64>().ok()?;
-        if let Some(at) = cursor.published {
-            if fresh.is_none() && n <= at {
-                return Some(());
-            }
-            if end && n < at {
-                return None;
-            }
-        }
+        let n = match ev.step(cursor.position.rv, fresh.is_some()).ok()? {
+            WatchStep::Initial(n) | WatchStep::Advance(n) => n,
+            _ => return Some(()),
+        };
         // Publish the revision before releasing the write lock. A worker that
         // has read a changed object must not reuse an index at the old revision.
         let mut live;
@@ -2024,9 +2093,6 @@ impl<T: Resource> Informer<T> {
                 }
             }
             Event::Bookmark(m) => {
-                if fresh.is_some() && !end {
-                    return Some(());
-                }
                 if let Some(snapshot) = fresh.take() {
                     live = self.cache.write().unwrap();
                     Self::replace(&mut live, snapshot, cursor, tx);
@@ -2037,12 +2103,13 @@ impl<T: Resource> Informer<T> {
         if let Some(revision) = &self.revision {
             revision.store(n, Ordering::Release);
         }
-        if n == 0 || (cursor.cell.is_some() && cursor.membership.is_none()) {
+        cursor.position.rv = n;
+        if !cursor.position.resumable(cursor.cell.is_some()) {
             // Keep following this connection, but a reconnect must scan
             // again if we can't identify its membership or resume point.
             cursor.rv.clear();
         }
-        if cursor.published.replace(n).is_none() {
+        if !std::mem::replace(&mut cursor.published, true) {
             self.pending.send_modify(|n| *n -= 1);
         }
         Some(())
@@ -2055,7 +2122,7 @@ impl<T: Resource> Informer<T> {
         cursor: &Cursor,
         tx: &mpsc::UnboundedSender<Key>,
     ) {
-        if cursor.published.is_some() {
+        if cursor.published {
             cache.retain(|key, (cell, _)| {
                 if *cell != cursor.cell || snapshot.contains_key(key) {
                     return true;

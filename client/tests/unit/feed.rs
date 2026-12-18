@@ -1,10 +1,12 @@
 use super::*;
-use crate::{Client, Config, Meta};
+use crate::{Bytes, Client, Config, Connection, Meta};
+use serde_json::json;
 
 fn client() -> Client {
     Client::new(&Config {
         fleet: true,
-        servers: vec!["localhost:1".into()],
+        servers: vec!["127.0.0.1:1".into()],
+        connections: 1,
         ca: crate::tests::test_ca(),
         ..Default::default()
     })
@@ -26,6 +28,25 @@ fn subscribe(
     let api = Api::new(client, "v1", "hosts");
     let handle = sub.follow(&Handle::current(), api, Default::default(), at, true, None);
     (handle, rx)
+}
+
+fn private(client: &Client, resync: Option<u64>) -> (Subscription, mpsc::Receiver<Msg>) {
+    let (tx, rx) = mpsc::channel(2);
+    let sub = Subscriber {
+        dest: (1, 51, 5),
+        tx,
+        uid: Arc::default(),
+    }
+    .follow(
+        &Handle::current(),
+        Api::new(client, "v1", "hosts"),
+        Default::default(),
+        None,
+        false,
+        resync,
+    );
+    assert!(matches!(sub, Subscription::Private(_)));
+    (sub, rx)
 }
 
 fn source(sub: &Subscription) -> Shared {
@@ -50,25 +71,16 @@ fn source(sub: &Subscription) -> Shared {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-#[tokio::test(start_paused = true)]
-async fn guest_rotation_resumes_discovery_and_shard_watches_without_a_failure() {
-    use crate::runtime::{Discovery, discover};
-    use crate::{Bytes, Connection};
+// Replace just the TLS byte stream. Watches and their reconnects share the
+// normal HTTP/2 pool, and the test can keep multiple responses open.
+async fn requests(
+    client: &Client,
+) -> mpsc::UnboundedReceiver<(hyper::http::request::Parts, h2::SendStream<Bytes>)> {
     use hyper_util::rt::{TokioExecutor, TokioIo};
-    use serde_json::json;
-    use std::time::SystemTime;
-
-    // Stand in for just the TLS byte stream through Blip. Keep both HTTP/2
-    // responses open: neither EOF nor a server-side 401 should be needed.
-    let expiry = SystemTime::now() + Duration::from_secs(180);
-    let (rotate, bearer) = tokio::sync::watch::channel((Arc::from("one"), expiry));
-    let client = Client::via_vsock("peer.invalid", &crate::tests::test_ca(), 29798, bearer)
-        .unwrap()
-        .tenant("tenant");
     client.resolve().await.unwrap();
+    let (authority, addr) = client.0.routes.read().unwrap().peers[0].clone();
     let (socket, peer) = tokio::io::duplex(8192);
-    let (requests, mut incoming) = mpsc::unbounded_channel();
+    let (requests, incoming) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let mut conn = h2::server::handshake(peer).await.unwrap();
         while let Some(Ok((req, mut reply))) = conn.accept().await {
@@ -85,18 +97,173 @@ async fn guest_rotation_resumes_discovery_and_shard_watches_without_a_failure() 
     tokio::spawn(task);
     let slot = client.0.pool.slots.read().unwrap().all[0].clone();
     slot.conn.lock().await.1 = Some(Connection {
-        authority: client.0.server_name.clone(),
-        addr: ([0; 4], 0).into(),
+        authority,
+        addr,
         tx,
         draining: Arc::default(),
     });
 
-    let frame = |kind, object| Bytes::from(format!("{}\n", json!({"type":kind,"object":object})));
-    let bookmark = frame(
+    incoming
+}
+
+fn frame(kind: &str, object: serde_json::Value) -> Bytes {
+    Bytes::from(format!("{}\n", json!({"type":kind,"object":object})))
+}
+
+fn end(rv: &str) -> Bytes {
+    frame(
         "BOOKMARK",
-        json!({"metadata":{"resourceVersion":"7",
+        json!({"metadata":{"resourceVersion":rv,
             "annotations":{"k8s.io/initial-events-end":"true"}}}),
-    );
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn private_resync_delivers_unordered_rows_without_checkpoints_then_stops() {
+    let client = client();
+    let mut incoming = requests(&client).await;
+    let (_sub, mut events) = private(&client, Some(22));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_, mut scan) = incoming.recv().await.unwrap();
+        for (kind, name, rv) in [
+            ("ADDED", "a", "4"),
+            ("BOOKMARK", "", "9"),
+            ("ADDED", "b", "1"),
+            ("DELETED", "a", "5"),
+        ] {
+            let row = frame(kind, json!({"metadata":{"name":name,"resourceVersion":rv}}));
+            scan.send_data(row, false).unwrap();
+        }
+        scan.send_data(end("6"), false).unwrap();
+        for (name, rv) in [("a", 4), ("b", 1), ("a", 5)] {
+            assert!(matches!(events.recv().await,
+                Some(Msg::Event(1, 51, 5, Some((meta, None, Some(n))), None))
+                    if meta.name == name && n == rv));
+        }
+        assert!(matches!(
+            events.recv().await,
+            Some(Msg::Event(_, _, _, None, None))
+        ));
+        assert!(matches!(events.recv().await, Some(Msg::Resynced(51, 22))));
+        assert!(events.recv().await.is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn discovery_replaces_the_projection_at_the_floor_after_a_bad_frame() {
+    use crate::runtime::{Discovery, discover};
+    let client = client().platform();
+    let mut incoming = requests(&client).await;
+    let api = Api::<Object>::new(&client, "v1", "members");
+    let mut updates = discover(api, String::new(), |o| {
+        (!o.metadata.uid.is_empty()).then_some(o.metadata.uid)
+    });
+    let change = |name, uid, rv| {
+        frame(
+            "MODIFIED",
+            json!({"metadata":{
+                "name":name, "uid":uid, "resourceVersion":rv
+            }}),
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_, mut stream) = incoming.recv().await.unwrap();
+        stream.send_data(end("7"), false).unwrap();
+        assert!(matches!(
+            updates.recv().await,
+            Some((7, Discovery::Replace(_)))
+        ));
+        stream.send_data(change("a", "x", "8"), false).unwrap();
+        assert!(matches!(
+            updates.recv().await,
+            Some((8, Discovery::Change(_, Some(_))))
+        ));
+        stream.send_data(change("a", "x", "bad"), true).unwrap();
+        let (req, mut stale) = incoming.recv().await.unwrap();
+        assert!(req.uri.query().unwrap().contains("sendInitialEvents"));
+        stale.send_data(end("7"), true).unwrap();
+        let (req, mut scan) = incoming.recv().await.unwrap();
+        assert!(req.uri.query().unwrap().contains("sendInitialEvents"));
+        scan.send_data(change("a", "x", "5"), false).unwrap();
+        scan.send_data(change("b", "y", "2"), false).unwrap();
+        scan.send_data(change("a", "", "6"), false).unwrap();
+        scan.send_data(end("8"), false).unwrap();
+        assert!(matches!(updates.recv().await,
+            Some((8, Discovery::Replace(m))) if m.len() == 1 && m["b"] == "y"));
+        scan.send_data(change("b", "", "9"), false).unwrap();
+        assert!(matches!(updates.recv().await,
+            Some((9, Discovery::Change(name, None))) if name == "b"));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn equal_bookmarks_converge_resumes_and_preserve_the_highest_relist_floor() {
+    let client = client().platform();
+    let mut incoming = requests(&client).await;
+    let at = |rv| {
+        Some(Position {
+            rv,
+            membership: None,
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_a, mut first) = subscribe(&client, "", 1, at(7));
+        let (_, mut live) = incoming.recv().await.unwrap();
+        let (_b, mut second) = subscribe(&client, "", 2, at(6));
+        let (_, mut catchup) = incoming.recv().await.unwrap();
+        let mark = |rv| frame("BOOKMARK", json!({"metadata":{"resourceVersion":rv}}));
+        live.send_data(mark("7"), false).unwrap();
+        assert!(matches!(first.recv().await, Some(Msg::Event(_, 1, _, None, p)) if p == at(7)));
+        let delete = |rv| {
+            frame(
+                "DELETED",
+                json!({"metadata":{"name":"a","resourceVersion":rv}}),
+            )
+        };
+        catchup.send_data(delete("9"), false).unwrap();
+        catchup.send_data(mark("9"), false).unwrap();
+        assert!(matches!(second.recv().await, Some(Msg::Event(_, 2, _, Some(_), p)) if p == at(9)));
+        assert!(matches!(second.recv().await, Some(Msg::Event(_, 2, _, None, p)) if p == at(9)));
+        // The first worker still needs 8; the second deduplicates through 9.
+        live.send_data(delete("8"), false).unwrap();
+        for rx in [&mut first, &mut second] {
+            assert!(matches!(rx.recv().await, Some(Msg::Event(_, _, _, Some(_), p)) if p == at(8)));
+        }
+        live.send_data(frame("ERROR", json!({"code":410})), true)
+            .unwrap();
+        for rv in ["8", "9"] {
+            let (req, mut scan) = incoming.recv().await.unwrap();
+            assert!(req.uri.query().unwrap().contains("sendInitialEvents"));
+            for rx in [&mut first, &mut second] {
+                assert!(matches!(rx.recv().await, Some(Msg::Relist(..))));
+            }
+            scan.send_data(end(rv), true).unwrap();
+        }
+        for mut rx in [first, second] {
+            assert!(matches!(rx.recv().await, Some(Msg::Event(_, _, _, None, p)) if p == at(9)));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn guest_rotation_resumes_discovery_and_shard_watches_without_a_failure() {
+    use crate::runtime::{Discovery, discover};
+    use std::time::SystemTime;
+
+    let expiry = SystemTime::now() + Duration::from_secs(180);
+    let (rotate, bearer) = tokio::sync::watch::channel((Arc::from("one"), expiry));
+    let client = Client::via_vsock("peer.invalid", &crate::tests::test_ca(), 29798, bearer)
+        .unwrap()
+        .tenant("tenant");
+    let mut incoming = requests(&client).await;
+    let bookmark = end("7");
     let deleted = frame(
         "DELETED",
         json!({"metadata":{"name":"a","resourceVersion":"8"}}),
@@ -106,21 +273,7 @@ async fn guest_rotation_resumes_discovery_and_shard_watches_without_a_failure() 
         json!({"code":401,"reason":"Unauthorized","message":"Mortise assignment revoked"}),
     );
     tokio::time::timeout(Duration::from_secs(12), async {
-        let (tx, mut events) = mpsc::channel(2);
-        let sub = Subscriber {
-            dest: (1, 51, 5),
-            tx,
-            uid: Arc::default(),
-        }
-        .follow(
-            &Handle::current(),
-            Api::new(&client, "v1", "hosts"),
-            Default::default(),
-            None,
-            false,
-            None,
-        );
-        assert!(matches!(sub, Subscription::Private(_)));
+        let (sub, mut events) = private(&client, None);
         let (req, mut scan) = incoming.recv().await.unwrap();
         assert_eq!(req.headers["authorization"], "Bearer one");
         assert!(req.uri.query().unwrap().contains("sendInitialEvents"));

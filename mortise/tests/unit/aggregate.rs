@@ -59,14 +59,14 @@ async fn resume_validates_the_header_and_repairs_both_kinds_of_expiry() {
             match event {
                 Event::Disconnected => continue,
                 Event::Reset => {
-                    assert_eq!(cursor.resume(), None);
+                    assert!(!cursor.resumable(true));
                     phases.push("reset");
                 }
                 Event::Resume => phases.push("resume"),
                 Event::Change(t, _, true) if t == "a" && cursor.rv == 9 => phases.push("delete"),
                 Event::Ready => {
                     phases.push("ready");
-                    if cursor.resume() == Some(3) {
+                    if cursor.membership == Some(3) {
                         break;
                     }
                 }
@@ -118,12 +118,13 @@ fn a_scan_preserves_the_floor_but_only_its_end_can_be_resumed() {
     ));
     assert!(p.accept(None, bookmark("8", false)).unwrap().is_none());
     assert!(p.accept(None, bookmark("5", true)).is_err());
-    assert_eq!(p.cursor.resume(), None);
+    assert!(!p.cursor.resumable(true));
     assert!(matches!(
         p.accept(None, bookmark("6", true)),
         Ok(Some(Event::Ready))
     ));
-    assert_eq!(p.cursor.resume(), Some(7));
+    assert_eq!(p.cursor.membership, Some(7));
+    assert!(p.cursor.resumable(true));
     assert!(p.accept(Some("b".into()), row()).unwrap().is_none());
     p.ready = false;
     obj.metadata.resource_version = "9".into();
@@ -137,9 +138,22 @@ fn a_scan_preserves_the_floor_but_only_its_end_can_be_resumed() {
         p.accept(None, bookmark("9", false)),
         Ok(Some(Event::Ready))
     ));
+    assert!(p.accept(None, bookmark("9", false)).unwrap().is_none());
+    assert!(p.accept(None, bookmark("8", false)).is_err());
+    assert_eq!(p.cursor.rv, 9);
     assert!(matches!(
         p.accept(None, bookmark("10", false)),
         Ok(Some(Event::Bookmark))
     ));
     assert_eq!(p.cursor.rv, 10);
+}
+
+#[test]
+fn a_checkpoint_without_membership_or_a_positive_revision_requires_a_scan() {
+    for (rv, membership) in [(0, Some(7)), (9, None)] {
+        let saved = serde_json::json!({"rv":rv,"membership":membership});
+        let cursor: Cursor = serde_json::from_value(saved.clone()).unwrap();
+        assert!(!cursor.resumable(true));
+        assert_eq!(serde_json::to_value(cursor).unwrap(), saved);
+    }
 }
