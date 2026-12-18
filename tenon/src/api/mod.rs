@@ -1627,10 +1627,7 @@ async fn resource(
     let cbor = format == Format::Cbor && !matches!(view, View::Table(_));
     if collection {
         // Resolve only fields actually selected. Watches have no index-backed fields.
-        let mut filter = Filter::parse_with(ns, name, &r.q, |path, metadata| {
-            if metadata {
-                return Some(false);
-            }
+        let mut filter = Filter::parse_with(ns, name, &r.q, |path| {
             if verb == "watch" || !res.indexes.iter().any(|ix| ix.fields.contains(path)) {
                 return None;
             }
@@ -3103,7 +3100,6 @@ pub mod selector {
     use crate::error::ApiError;
     use crate::obj::{self, Record};
     use serde_json::Value;
-    use std::borrow::Cow;
     use std::collections::HashMap;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3118,13 +3114,13 @@ pub mod selector {
 
     /// A selector term; `Eq`/`Ne` have exactly one value.
     #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct Pair {
-        pub key: String,
+    pub struct Pair<K = String> {
+        pub key: K,
         pub values: Vec<String>,
         pub op: SelectorOp,
     }
 
-    impl Pair {
+    impl<K> Pair<K> {
         /// Evaluate this term against the field's value (`None` = field absent).
         fn eval(&self, got: Option<&str>) -> bool {
             let found = got.is_some_and(|g| self.values.iter().any(|v| v == g));
@@ -3188,13 +3184,21 @@ pub mod selector {
         out
     }
 
+    /// Name and namespace come from the storage key, even on a watch deletion.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Field {
+        Name,
+        Namespace,
+        Path(Vec<String>),
+    }
+
     /// What a list or watch selects: path scope (namespace, name) plus label and field selectors.
     #[derive(Clone)]
     pub struct Filter {
         pub ns: String,
         pub name: Option<String>,
         pub labels: Vec<Pair>,
-        pub fields: Vec<Pair>,
+        pub fields: Vec<Pair<Field>>,
         /// Guest election prefix and role (member or shard), assigned by the server.
         pub(super) lease: Option<(String, String)>,
     }
@@ -3210,8 +3214,8 @@ pub mod selector {
             paths: &[Vec<String>],
             numeric: &[Vec<String>],
         ) -> Result<Self, ApiError> {
-            Self::parse_with(ns, name, q, |path, metadata| {
-                (metadata || paths.contains(path)).then(|| numeric.contains(path))
+            Self::parse_with(ns, name, q, |path| {
+                paths.contains(path).then(|| numeric.contains(path))
             })
         }
 
@@ -3221,7 +3225,7 @@ pub mod selector {
             ns: &str,
             name: Option<&str>,
             q: &HashMap<String, String>,
-            field: impl Fn(&Vec<String>, bool) -> Option<bool>,
+            field: impl Fn(&Vec<String>) -> Option<bool>,
         ) -> Result<Self, ApiError> {
             // A namespace path scope must be an RFC 1123 label: at most 63 chars, no dots.
             let valid_label = ns.len() <= 63 && !ns.contains('.') && obj::valid_name(ns);
@@ -3230,27 +3234,28 @@ pub mod selector {
                 return Err(ApiError::bad_request(msg));
             }
             let get = |k: &str| q.get(k).map_or("", String::as_str);
-            let mut fields = parse(get("fieldSelector"))?;
-            for p in &mut fields {
-                let metadata = matches!(p.key.as_str(), "metadata.name" | "metadata.namespace");
-                match obj::parse_path(&p.key).as_ref().and_then(|path| field(path, metadata)) {
-                    None => {
-                        return Err(ApiError::bad_request(format!(
-                            "field label not supported: {}",
-                            p.key
-                        )));
-                    }
-                    Some(true) => {
-                        for v in &mut p.values {
-                            *v = obj::index_query_text(v);
+            let mut fields = Vec::new();
+            for Pair { key, mut values, op } in parse(get("fieldSelector"))? {
+                let key = match key.as_str() {
+                    "metadata.name" => Field::Name,
+                    "metadata.namespace" => Field::Namespace,
+                    _ => {
+                        let unsupported =
+                            || ApiError::bad_request(format!("field label not supported: {key}"));
+                        let path = obj::parse_path(&key).ok_or_else(unsupported)?;
+                        if field(&path).ok_or_else(unsupported)? {
+                            for v in &mut values {
+                                *v = obj::index_query_text(v);
+                            }
                         }
+                        Field::Path(path)
                     }
-                    _ => {}
-                }
+                };
+                fields.push(Pair { key, values, op });
             }
             // A metadata.name equality is also path scope, so watch deletions of other names never leak.
             let field_name =
-                (fields.iter()).find(|p| p.op == SelectorOp::Eq && p.key == "metadata.name");
+                (fields.iter()).find(|p| p.op == SelectorOp::Eq && p.key == Field::Name);
             Ok(Self {
                 ns: ns.into(),
                 name: name.or(field_name.map(|p| &*p.values[0])).map(Into::into),
@@ -3280,25 +3285,34 @@ pub mod selector {
         /// Namespace from the path or a `metadata.namespace` equality; "" for all.
         pub fn namespace(&self) -> &str {
             (self.fields.iter())
-                .find(|p| p.op == SelectorOp::Eq && p.key == "metadata.namespace")
+                .find(|p| p.op == SelectorOp::Eq && p.key == Field::Namespace)
                 .map_or(&self.ns, |p| &p.values[0])
         }
 
         /// The value field `path` has in every selected object, by an equality term or the scope.
         pub fn eq(&self, path: &[String]) -> Option<&str> {
-            fn eq(ps: &[Pair], k: impl Fn(&str) -> bool) -> Option<&str> {
-                let p = ps.iter().find(|p| p.op == SelectorOp::Eq && k(&p.key));
-                p.map(|p| &*p.values[0])
+            if let Some(p) = self.fields.iter().find(|p| {
+                p.op == SelectorOp::Eq
+                    && match &p.key {
+                        Field::Name => path == ["metadata", "name"],
+                        Field::Namespace => path == ["metadata", "namespace"],
+                        Field::Path(key) => key == path,
+                    }
+            }) {
+                return Some(&p.values[0]);
             }
-            let f = eq(&self.fields, |k| obj::parse_path(k).as_deref() == Some(path));
-            f.or(match path {
+            match path {
                 [m, f] if m == "metadata" && f == "namespace" => {
-                    Some(self.namespace()).filter(|ns| !ns.is_empty())
+                    (!self.ns.is_empty()).then_some(&self.ns)
                 }
                 [m, f] if m == "metadata" && f == "name" => self.name.as_deref(),
-                [m, l, k] if m == "metadata" && l == "labels" => eq(&self.labels, |x| x == k),
+                [m, l, k] if m == "metadata" && l == "labels" => self
+                    .labels
+                    .iter()
+                    .find(|p| p.op == SelectorOp::Eq && p.key == *k)
+                    .map(|p| p.values[0].as_str()),
                 _ => None,
-            })
+            }
         }
 
         /// Shards admitted by the selector for a defined type, where `SHARD_LABEL` is always set.
@@ -3332,8 +3346,10 @@ pub mod selector {
         /// Whether an object with label `pairs` under namespace `ns` and `name` matches, if they
         /// decide it: not if a field term names another field.
         pub fn matches_pairs(&self, ns: &str, name: &str, pairs: &[String]) -> Option<bool> {
-            let key = |p: &Pair| matches!(&*p.key, "metadata.name" | "metadata.namespace");
-            (self.fields.iter().all(key)).then(|| self.matches_labeled(ns, name, pairs, || None))
+            self.fields
+                .iter()
+                .all(|p| !matches!(p.key, Field::Path(_)))
+                .then(|| self.matches_labeled(ns, name, pairs, || None))
         }
 
         /// `o`: the object, read only for a field term on another field than the name or namespace.
@@ -3347,40 +3363,38 @@ pub mod selector {
             let label = |k: &str| (pairs.iter()).find_map(|p| p.strip_prefix(k)?.strip_prefix('='));
             self.in_scope(ns, name)
                 && (self.labels.iter()).all(|p| p.eval(label(&p.key)))
-                && self.fields.iter().all(|p| {
-                    let got = field(&p.key, ns, name, o());
-                    matches!(p.op, SelectorOp::Eq | SelectorOp::Ne) && p.eval(got.as_deref())
-                })
+                && self.matches_fields(ns, name, o)
         }
 
         pub fn matches(&self, obj: &Value) -> bool {
             let md = &obj["metadata"];
             let s = |f: &str| md[f].as_str().unwrap_or("");
             (self.ns.is_empty() || md["namespace"] == *self.ns)
-            && self.name.as_ref().is_none_or(|n| md["name"] == **n)
-            && (self.labels.iter()).all(|p| p.eval(md["labels"][&p.key].as_str()))
-            // Only `=`/`!=`; existence terms never match.
-            && self.fields.iter().all(|p| {
-                let got = field(&p.key, s("namespace"), s("name"), Some(obj));
-                matches!(p.op, SelectorOp::Eq | SelectorOp::Ne) && p.eval(got.as_deref())
-            })
+                && self.name.as_ref().is_none_or(|n| md["name"] == **n)
+                && (self.labels.iter()).all(|p| p.eval(md["labels"][&p.key].as_str()))
+                && self.matches_fields(s("namespace"), s("name"), || Some(obj))
         }
-    }
 
-    /// Field selector key k of an object (`o`, if at hand) stored under namespace `ns` and `name`.
-    fn field<'a>(
-        k: &str,
-        ns: &'a str,
-        name: &'a str,
-        o: Option<&'a Value>,
-    ) -> Option<Cow<'a, str>> {
-        match k {
-            "metadata.name" => Some(name.into()),
-            "metadata.namespace" => Some(ns).filter(|ns| !ns.is_empty()).map(Into::into),
-            _ => match obj::at(o?, &obj::parse_path(k)?)? {
-                Value::String(s) => Some(s.as_str().into()),
-                v => obj::index_text(v).map(Into::into),
-            },
+        fn matches_fields<'a>(
+            &self,
+            ns: &str,
+            name: &str,
+            object: impl Fn() -> Option<&'a Value>,
+        ) -> bool {
+            self.fields.iter().all(|p| {
+                // Only `=`/`!=`; existence and set terms never match fields.
+                if !matches!(p.op, SelectorOp::Eq | SelectorOp::Ne) {
+                    return false;
+                }
+                match &p.key {
+                    Field::Name => p.eval(Some(name)),
+                    Field::Namespace => p.eval((!ns.is_empty()).then_some(ns)),
+                    Field::Path(path) => match object().and_then(|o| obj::at(o, path)) {
+                        Some(Value::String(s)) => p.eval(Some(s)),
+                        v => p.eval(v.and_then(obj::index_text).as_deref()),
+                    },
+                }
+            })
         }
     }
 

@@ -93,6 +93,31 @@ fn patch_restores_omitted_server_fields_but_rejects_changed_identity() {
 }
 
 #[test]
+fn field_selectors_read_the_object_only_for_indexed_paths() {
+    use crate::api::selector::Filter;
+
+    let record = decode_record(&encode_record(&create(1).record)).unwrap();
+    let parsed = || record.raw().unwrap().0.1.get().is_some();
+    let paths = [parse_path("spec.n").unwrap(), parse_path("spec.missing").unwrap()];
+    let filter = |fields: &str| {
+        let query = [("fieldSelector".into(), fields.into())].into();
+        Filter::parse("", None, &query, &paths, &paths[..1]).unwrap()
+    };
+    let key = filter("metadata.name=w,metadata.namespace=ns");
+    assert!(key.matches_record("ns", "w", &record));
+    assert!(!key.in_scope("ns", "other"));
+    assert_eq!(key.matches_pairs("", "w", &record.pairs), Some(false));
+    assert!(!parsed());
+
+    let indexed = filter("spec['n']=1e0,spec.missing!=");
+    assert_eq!(indexed.eq(&paths[0]), Some("1"));
+    assert_eq!(indexed.matches_pairs("ns", "w", &record.pairs), None);
+    assert!(indexed.matches_record("ns", "w", &record));
+    assert!(parsed());
+    assert!(!filter("spec.missing=").matches_record("ns", "w", &record));
+}
+
+#[test]
 fn watch_effect_keeps_the_previous_wire_image() {
     use crate::node::machine::slim;
     let mut old = create(1).record;
