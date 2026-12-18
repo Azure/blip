@@ -393,8 +393,8 @@ struct Leader<M: Machine> {
     queue: VecDeque<(u64, M::Op)>,
     /// When the oldest queued op was submitted (bounded by QUEUE_TIMEOUT).
     qtime: u64,
-    /// Slot -> (client id, reply) until committed.
-    pending: BTreeMap<usize, (u64, M::Reply)>,
+    /// (First slot, client id, reply) in proposal order. Padding slots have no reply.
+    pending: VecDeque<(usize, u64, M::Reply)>,
     /// Last SeqReq / ping id.
     req: u64,
     /// Outstanding Next (req, n, sent) / Position / Epoch request ids.
@@ -762,7 +762,7 @@ impl<M: Machine> Group<M> {
                 last_rev: 0,
                 queue: VecDeque::new(),
                 qtime: 0,
-                pending: BTreeMap::new(),
+                pending: VecDeque::new(),
                 req: 0,
                 next: None,
                 retry: PERIOD,
@@ -842,7 +842,7 @@ impl<M: Machine> Group<M> {
                 if let Some(d) = &data {
                     self.machine.apply(rev, d);
                 }
-                l.pending.insert(l.log.len(), (id, reply));
+                l.pending.push_back((l.log.len(), id, reply));
                 l.log.v.push_back(Entry { rev, data: data.map(Bytes::from) });
                 l.log.v.extend(empty(rev + 1, rev + w));
                 rev += w;
@@ -1527,13 +1527,12 @@ impl<M: Machine> Group<M> {
             if let Some(w) = wm.filter(|_| established(l, &self.members, maj)) {
                 l.reported = l.reported.max(w.min(wmark(l)));
             }
-            let done: Vec<_> = l.pending.range(..c).map(|(&s, _)| s).collect();
-            let replies: Vec<_> = done.iter().filter_map(|s| l.pending.remove(s)).collect();
+            while l.pending.front().is_some_and(|p| p.0 < c) {
+                let (_, id, reply) = l.pending.pop_front().unwrap();
+                self.out.push(Action::Done { id, result: Out::Reply(Ok(reply)) });
+            }
             let m = commit_msg(l);
             l.told.0 = (l.commit, l.reported, l.log.gc);
-            for (id, r) in replies {
-                self.done(id, Ok(r));
-            }
             self.broadcast(m);
             self.wm_ping();
         }
@@ -1564,7 +1563,7 @@ impl<M: Machine> Group<M> {
     fn step_down(&mut self) {
         let chosen = self.chosen();
         let Some(l) = self.lead.take() else { return };
-        for (id, _) in l.pending.into_values() {
+        for (_, id, _) in l.pending {
             self.done(id, Err(Error::Unknown));
         }
         for (id, _) in l.queue {

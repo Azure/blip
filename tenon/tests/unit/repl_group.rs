@@ -330,9 +330,15 @@ fn grant_takes_whole_ops_and_fills_the_rest() {
     let want = [10, 11, 20, 21, 22, 23].map(|r| (r, r == 20 || r == 23));
     assert_eq!(slots(&g), want);
     assert_eq!(g.next_want(), None);
-    let l = g.lead.as_ref().unwrap();
-    assert_eq!(l.pending.keys().copied().collect::<Vec<_>>(), [2, 5]);
-    assert_eq!(l.last_rev, 23);
+    assert_eq!(g.lead.as_ref().unwrap().last_rev, 23);
+    for (synced, want) in [(2, vec![]), (5, vec![1]), (6, vec![2])] {
+        g.synced = synced;
+        let replies = g.on_synced(0).into_iter().filter_map(|a| match a {
+            Action::Done { id, result: Out::Reply(Ok(())) } => Some(id),
+            _ => None,
+        });
+        assert_eq!(replies.collect::<Vec<_>>(), want);
+    }
 }
 
 /// An Accept never ends between an entry and the empty slots of its further revisions,
