@@ -35,8 +35,7 @@ check: check-generated
 	$(MAKE) -C tenon shellcheck
 	$(MAKE) -C mortise shellcheck
 	$(MAKE) -C blip shellcheck
-	shellcheck test-api-discovery.sh
-	shellcheck -ax -P . deploy/azure/tests/*-smoke.sh
+	shellcheck -ax -P . test-api-discovery.sh deploy/azure/tests/*-smoke.sh
 
 # The optimized CI profile keeps assertions on. Always run the client against
 # a real server: its server-backed tests otherwise skip when TENON_BIN is unset.
