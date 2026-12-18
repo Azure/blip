@@ -217,7 +217,7 @@ async fn delete_backlog_hands_off_a_bounded_prefix_and_replays_the_rest() {
     let wave = PENDING * 2;
     let end = 10 + wave;
     deletes(&mut ctl, 1, 10, end);
-    ctl.tick();
+    ctl.tick(None);
     // Stay above the limit as the original wave drains. The checkpoint
     // should be able to move on without waiting for an empty queue.
     ctl.shards.get_mut(&0).unwrap().follows.clear();
@@ -262,7 +262,7 @@ async fn a_full_delete_checkpoint_can_make_room_for_a_late_timer() {
     for rv in 2..=PENDING + 1 {
         ctl.event(0, 0, 1, change(format!("d{rv}"), rv, false), position(rv));
     }
-    ctl.tick();
+    ctl.tick(None);
     {
         let saved = states.shards.lock().unwrap();
         let full = &saved[&0]["ctl"];
@@ -364,10 +364,11 @@ async fn guest_read_waiting_for_a_batch_is_recoverable_and_flushes_under_pressur
             _permit: ctl.reconciles.clone().try_acquire_owned().unwrap(),
         },
     );
+    ctl.pending_reads = true;
     ctl.event(0, 0, 1, change("b".into(), 9, true), position(9));
     ctl.flush();
     assert!(ctl.runs["a"].read.as_ref().unwrap().items.is_some());
-    ctl.tick();
+    ctl.tick(None);
     let saved = states.shards.lock().unwrap()[&0]["ctl"].clone();
     assert_eq!(saved["cursors"]["widgets"], "9");
     assert_eq!(saved["pending"], json!({"a":0,"b":0}));
@@ -401,7 +402,7 @@ async fn guest_fanout_does_not_checkpoint_past_a_full_queue() {
     ctl.drain_changes(Msg::Event(1, 0, 1, None, position(20)), PENDING - 2);
     assert_eq!(ctl.changes.len(), 1);
     for key in ["first", "second"] {
-        ctl.tick();
+        ctl.tick(None);
         assert_eq!(ctl.queue.keys.len(), PENDING);
         assert_eq!(
             states.shards.lock().unwrap()[&0]["ctl"]["cursors"]["owners"],
@@ -434,7 +435,7 @@ async fn explicit_overflow_keeps_the_acquired_checkpoint_through_stop() {
     };
     fanout(&mut ctl, 1);
     ctl.event(0, 1, 1, change("other".into(), 30, false), position(30));
-    ctl.tick();
+    ctl.tick(None);
     assert_eq!(
         states.shards.lock().unwrap()[&1]["ctl"]["pending"]["other"],
         0

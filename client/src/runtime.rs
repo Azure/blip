@@ -622,6 +622,7 @@ impl Runtime {
             ids: 0,
             queue: WorkQueue::default(),
             runs: HashMap::new(),
+            pending_reads: false,
             failing: HashMap::new(),
             logs: 0,
             wrote: HashMap::new(),
@@ -662,6 +663,9 @@ struct Ctl<P: Program> {
     ids: u64,
     queue: WorkQueue,
     runs: HashMap<String, Run<P::Job>>,
+    /// At least one read was queued since the last flush. It may since have
+    /// been answered from the last commit, or cancelled on lease loss.
+    pending_reads: bool,
     /// `(shard, message)` by key, or by watch and key for `changed`.
     failing: HashMap<String, (u32, String)>,
     logs: u32,
@@ -738,30 +742,7 @@ impl<P: Program> Ctl<P> {
                 self.unblock();
             }
             if ticked {
-                if let Some(worker) = &worker {
-                    let now = Instant::now();
-                    let mut busy = self.runs.values().fold(0u64, |m, run| m | 1 << run.shard);
-                    let mut ready = 0;
-                    for item in self.queue.keys.values() {
-                        if item.deadline().is_some_and(|at| at <= now) {
-                            ready += 1;
-                            busy |= 1 << item.shard;
-                        }
-                    }
-                    worker.update(crate::metrics::Work {
-                        busy,
-                        ready,
-                        queued: self.queue.keys.len().saturating_sub(self.runs.len()),
-                        running: self.runs.len(),
-                        oldest: self
-                            .queue
-                            .next()
-                            .map_or(0., |at| at.elapsed().as_secs_f64()),
-                        failures: self.failing.len(),
-                        shards: self.shards.len(),
-                    });
-                }
-                self.tick();
+                self.tick(worker.as_ref());
             }
             self.work();
             self.flush();
@@ -1290,6 +1271,7 @@ impl<P: Program> Ctl<P> {
             .and(r);
         match r {
             Ok(Step::Read(items)) => {
+                self.pending_reads = true;
                 self.ids += 1;
                 self.runs.get_mut(key).unwrap().read = Some(Read {
                     id: self.ids,
@@ -1313,6 +1295,9 @@ impl<P: Program> Ctl<P> {
     /// items, or they read alone. A reconcile whose own reads alone exceed a transaction fails
     /// with the count, rather than asking Tenon for a request it rejects.
     fn flush(&mut self) {
+        if !self.pending_reads {
+            return;
+        }
         // Overlapping commits return a slot at a time. A saturated guest can
         // otherwise spend its request budget on singleton GETs. Coalesce up to
         // half a wave or one millisecond; never delay an isolated reconcile.
@@ -1330,8 +1315,9 @@ impl<P: Program> Ctl<P> {
             }
             b.flush_by = None;
         }
-        let (mut batches, mut alone, mut many) =
-            (vec![(Vec::new(), Vec::new())], Vec::new(), Vec::new());
+        self.pending_reads = false;
+        let mut batches: Vec<(Vec<_>, Vec<Value>)> = Vec::new();
+        let (mut alone, mut many) = (Vec::new(), Vec::new());
         for (key, run) in &mut self.runs {
             let Some(read) = &mut run.read else { continue };
             let Some(items) = read.items.take() else {
@@ -1347,10 +1333,7 @@ impl<P: Program> Ctl<P> {
                 alone.push((vec![read], items));
                 continue;
             }
-            let full = batches
-                .last()
-                .is_some_and(|b| !b.1.is_empty() && b.1.len() + items.len() > MAX_TXN);
-            if full {
+            if batches.last().is_none_or(|b| b.1.len() + n > MAX_TXN) {
                 batches.push((Vec::new(), Vec::new()));
             }
             let b = batches.last_mut().expect("a batch");
@@ -1361,7 +1344,7 @@ impl<P: Program> Ctl<P> {
             let m = format!("read: {n} items in one request; the most is {MAX_TXN}");
             self.finish(&key, Done::Failed(m));
         }
-        for (batch, reads) in batches.into_iter().chain(alone).filter(|b| !b.0.is_empty()) {
+        for (batch, reads) in batches.into_iter().chain(alone) {
             let (client, tx) = (self.client.clone(), self.tx.clone());
             self.rt.spawn(async move {
                 let txn = Value::Object(Map::from_iter([("reads".into(), reads.into())]));
@@ -1397,6 +1380,7 @@ impl<P: Program> Ctl<P> {
                     // Recover the original items only on error. No copy on the hot path.
                     let items = &mut txn["reads"].as_array_mut().unwrap()[at];
                     read.items = Some(items.iter_mut().map(Value::take).collect());
+                    self.pending_reads = true;
                     run.alone |= split;
                     continue;
                 }
@@ -1501,27 +1485,45 @@ impl<P: Program> Ctl<P> {
         }
     }
 
-    fn tick(&mut self) {
+    fn tick(&mut self, worker: Option<&crate::metrics::Worker>) {
         self.publish(u64::MAX);
+        let now = Instant::now();
+        let mut oldest = now;
+        let mut ready = 0;
+        let mut shards = 0u64;
+        if self.bounded.is_some() || worker.is_some() {
+            shards = self.runs.values().fold(0u64, |m, run| m | 1 << run.shard);
+            for item in self.queue.keys.values() {
+                if let Some(at) = item.deadline().filter(|&at| at <= now) {
+                    ready += 1;
+                    oldest = oldest.min(at);
+                    shards |= 1 << item.shard;
+                }
+            }
+        }
+        let oldest = now - oldest;
+        if let Some(worker) = worker {
+            worker.update(crate::metrics::Work {
+                busy: shards,
+                ready,
+                queued: self.queue.keys.len().saturating_sub(self.runs.len()),
+                running: self.runs.len(),
+                oldest: oldest.as_secs_f64(),
+                failures: self.failing.len(),
+                shards: self.shards.len(),
+            });
+        }
         if let Some(b) = &mut self.bounded {
-            let now = Instant::now();
             let elapsed = now - std::mem::replace(&mut b.since, now);
             let busy = std::mem::take(&mut b.busy);
             let mut sample = Load {
                 running: !self.shards.is_empty(),
                 utilization: (busy.as_secs_f64() / elapsed.as_secs_f64().max(0.001)).min(1.0),
+                ready,
+                busy_shards: shards.count_ones(),
+                oldest_ready_ms: oldest.as_millis() as u64,
                 ..Load::default()
             };
-            let mut shards = self.runs.values().fold(0u64, |m, run| m | 1 << run.shard);
-            for item in self.queue.keys.values() {
-                if let Some(at) = item.deadline().filter(|&at| at <= now) {
-                    sample.ready += 1;
-                    sample.oldest_ready_ms =
-                        sample.oldest_ready_ms.max((now - at).as_millis() as u64);
-                    shards |= 1 << item.shard;
-                }
-            }
-            sample.busy_shards = shards.count_ones();
             if let Some((id, (_, message))) = self.failing.iter().min_by_key(|(id, _)| *id) {
                 sample.error = format!("{id}: {message}").chars().take(512).collect();
             } else if self.queue.keys.len() >= PENDING && sample.ready == 0 && self.runs.is_empty()
