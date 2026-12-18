@@ -231,7 +231,7 @@ def vault(config, caller, account):
     vid = config['vault_id']
     if config['defer_grants']:
         if not cloud.get_resource(vid, KEYVAULT, {'tenon-deploy': config['vault']}, optional=True):
-            raise ValueError('--defer-grants requires a pre-created, tagged Key Vault')
+            raise ValueError('DEFER_GRANTS=true requires a pre-created, tagged Key Vault')
     else:
         obj = ensure_resource(config, vid, KEYVAULT, properties={
             'tenantId': account['tenantId'], 'sku': {'family': 'A', 'name': 'standard'},
@@ -364,7 +364,7 @@ def install_api(config, boot, admins):
                 break
             time.sleep(3)
         else:
-            raise RuntimeError('Tenon API unreachable; check --allowed-cidr and seed health')
+            raise RuntimeError('Tenon API unreachable; check ALLOWED_CIDR and seed health')
 
         def apply(text):
             subprocess.run([*kubectl, 'apply', '--validate=false', '-f', '-'], input=text, text=True,

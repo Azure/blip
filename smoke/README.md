@@ -62,8 +62,9 @@ Run `python3 -m unittest discover -s smoke` for offline driver checks.
 
 ## Cleanup
 
-When you're done, remove the deployment. If you used `--defer-grants`,
-include it here too and [remove the group role](../deploy/azure/README.md#remove-the-deployment).
+When you're done, remove the deployment. If you set `DEFER_GRANTS=true` at
+bootstrap, pass `--defer-grants` to `down` and
+[remove the group role](../deploy/azure/README.md#remove-the-deployment).
 
 ```sh
 deploy/azure/tenon-azure down -g "$RG" --vault "$VAULT" --yes
