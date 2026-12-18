@@ -51,6 +51,14 @@ impl Copy {
     }
 }
 
+impl Readers {
+    pub(super) fn channel(self: &Arc<Self>) -> (Peer, mpsc::Receiver<(usize, Reply)>) {
+        let (send, requests) = mpsc::sync_channel(COPY_WORKERS);
+        let peer = self.peer(move |i, reply| send.send((i, reply)).unwrap());
+        (peer, requests)
+    }
+}
+
 #[test]
 fn interrupted_sparse_repair_cannot_publish_a_failed_wipe() {
     let dir = tempfile::tempdir().unwrap();
@@ -293,8 +301,9 @@ fn dense_splice_requires_the_whole_chunk_at_offset() {
 fn late_reply_cannot_overwrite_mirror() {
     const WATCHDOG: Duration = Duration::from_secs(5);
     let mirror = single_block(7);
-    let (slow, pending) = mpsc::sync_channel(1);
-    let (fast, requests) = mpsc::sync_channel(1);
+    let readers = Readers::new();
+    let (slow, pending) = readers.channel();
+    let (fast, requests) = readers.channel();
     let (done, result) = mpsc::channel();
     thread::spawn(move || {
         // Only the unanswered primary should time out. Bound a stalled
@@ -303,7 +312,7 @@ fn late_reply_cannot_overwrite_mirror() {
         let _ = done.send(fetch_blocks(0, sources, u64::MAX));
     });
     let (_, reply) = requests.recv_timeout(WATCHDOG).expect("no mirror request");
-    let (_, late) = pending.try_recv().expect("primary was skipped");
+    let (_, late) = pending.recv_timeout(WATCHDOG).expect("primary was skipped");
     assert!(late.expired());
     reply.send(Ok(mirror)).unwrap();
     let dst = tempfile::tempfile().unwrap();
@@ -324,6 +333,51 @@ fn late_reply_cannot_overwrite_mirror() {
     let mut byte = [0];
     dst.read_exact_at(&mut byte, 0).unwrap();
     assert_eq!(byte, [7]);
+}
+
+#[test]
+fn stalled_peer_cannot_consume_the_mirrors_workers_or_grow_unbounded() {
+    const WATCHDOG: Duration = Duration::from_secs(5);
+    let readers = Readers::new();
+    let (blocked, started) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let (finished, done) = mpsc::channel();
+    let slow = readers.peer(move |i, reply| {
+        if i == 0 {
+            blocked.send(()).unwrap();
+            wait.recv_timeout(WATCHDOG).unwrap();
+            finished.send(reply.expired()).unwrap();
+        }
+    });
+    let fast = readers.peer(|_, reply| reply.send(Ok(single_block(9))).unwrap());
+    let waiting = Arc::new(());
+    let request = |i| {
+        slow.request(
+            i,
+            Reply {
+                wanted: 1,
+                tx: mpsc::channel().0,
+                waiting: Arc::downgrade(&waiting),
+            },
+        )
+    };
+    request(0).unwrap();
+    started.recv_timeout(WATCHDOG).unwrap();
+    for i in 1..=COPY_WORKERS {
+        request(i).unwrap();
+    }
+    assert!(request(COPY_WORKERS + 1).is_err());
+    assert_eq!(readers.count(), 1);
+    // Submission to a full primary must immediately use the second peer.
+    let data = fetch_blocks(0, [(&slow, WATCHDOG), (&fast, WATCHDOG)], 1).unwrap();
+    let mut byte = [0];
+    data.file.read_exact_at(&mut byte, 0).unwrap();
+    assert_eq!(byte, [9]);
+    assert_eq!(readers.count(), 2);
+    drop(waiting);
+    drop((slow, fast, readers));
+    release.send(()).unwrap();
+    assert!(done.recv_timeout(WATCHDOG).unwrap());
 }
 
 #[test]
@@ -564,22 +618,19 @@ impl Sim {
         let seed = st["striping"]["phase"] == "Distributing";
         let full = self.full_chunks;
         let chunks = self.chunks;
+        let readers = Readers::new();
         let peer = |file: Option<File>| {
-            let (tx, rx) = mpsc::sync_channel::<(usize, Reply)>(8);
-            thread::spawn(move || {
-                let map = vec![if full { u64::MAX } else { 1 }; chunks];
-                for (chunk, reply) in rx {
-                    let result = if interrupt && chunk >= chunks - 6 {
-                        Err("interrupted".into())
-                    } else if let Some(f) = &file {
-                        stage_chunk(f, &map, chunk, Some(&reply)).map_err(io)
-                    } else {
-                        Ok(single_block(chunk as u8 + 1))
-                    };
-                    reply.send(result).unwrap();
-                }
-            });
-            tx
+            let map = vec![if full { u64::MAX } else { 1 }; chunks];
+            readers.peer(move |chunk, reply| {
+                let result = if interrupt && chunk >= chunks - 6 {
+                    Err("interrupted".into())
+                } else if let Some(f) = &file {
+                    stage_chunk(f, &map, chunk, Some(&reply)).map_err(io)
+                } else {
+                    Ok(single_block(chunk as u8 + 1))
+                };
+                reply.send(result).unwrap();
+            })
         };
         let source = if seed && full && st["origin"] == node {
             CopySource::Local(source.unwrap().try_clone().unwrap(), vec![u64::MAX; chunks])
@@ -839,6 +890,105 @@ fn fabric_save(volume: &str) -> mlua::Result<()> {
         assert_eq!(byte[0], i as u8 + 1);
     }
     lua.load("finish()").exec()
+}
+
+#[test]
+fn reusable_seed_columns_publish_receipts_without_starting_a_reader() {
+    let mut s = Sim::new();
+    s.join("dst", 10);
+    let thin = Thin::open(s.dir.path().into()).unwrap();
+    let mut dst = s.cache("dst");
+    dst.transfer = Some(Transfer::open(&thin, "dst", true).unwrap());
+    let readers = Readers::new();
+    let disk = tempfile::tempfile().unwrap();
+    disk.set_len(CHUNKS as u64 * CHUNK).unwrap();
+    disk.write_all_at(&[7], 0).unwrap();
+    let parent = Parent {
+        disk,
+        have: vec![1; CHUNKS],
+        partial: BTreeMap::new(),
+        dev: Dev::default(),
+        name: String::new(),
+        dm: String::new(),
+    };
+    let mut map = vec![0; CHUNKS];
+    map[0] = 1;
+    let copy = Copy {
+        slot: Some(0),
+        width: 3,
+        source: CopySource::Seed {
+            peer: readers.peer(|_, reply| reply.send(Err("seed offline".into())).unwrap()),
+            parent: Some(Box::new((parent, map))),
+        },
+    };
+    copy.run(dst, &Job::default()).unwrap();
+    assert_eq!(readers.count(), 0);
+    assert!(complete(&s.cache("dst").have, 0, 3));
+    let mut byte = [0];
+    File::open(s.dir.path().join("dst"))
+        .unwrap()
+        .read_exact_at(&mut byte, 0)
+        .unwrap();
+    assert_eq!(byte, [7]);
+    let transfer = Transfer::open(&thin, "dst", false).unwrap();
+    assert_eq!(
+        transfer.report(0, 3, CHUNKS).unwrap(),
+        json!({"reusedBlocks":1,"replicatedBlocks":0,"mixedBlocks":0})
+    );
+}
+
+#[test]
+fn lazy_readers_scale_with_missing_columns_and_bound_full_hydration() {
+    const WIDTH: usize = 96;
+    let mut s = Sim::new();
+    s.chunks = WIDTH * 3;
+    for (name, slot, committed) in [
+        ("first", Some(0), None),
+        ("last", Some(WIDTH - 1), Some(WIDTH - 2)),
+        ("hydrate", None, None),
+    ] {
+        s.join(name, 10);
+        let readers = Readers::new();
+        let requests = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+        let peers = (0..WIDTH)
+            .map(|i| {
+                let requests = requests.clone();
+                supplies(i, slot, WIDTH).then(|| {
+                    readers.peer(move |chunk, reply| {
+                        assert!(i == chunk % WIDTH || i == (chunk + 1) % WIDTH);
+                        requests.lock().unwrap().insert(i);
+                        reply.send(Ok(single_block(7))).unwrap();
+                    })
+                })
+            })
+            .collect();
+        let copy = Copy {
+            slot,
+            width: WIDTH,
+            source: CopySource::Ring(peers),
+        };
+        if let Some(column) = committed {
+            s.cache(name)
+                .publish(&(column..s.chunks).step_by(WIDTH).collect::<Vec<_>>())
+                .unwrap();
+        }
+        let dst = s.cache(name);
+        assert!(copy.needed(&dst.have).next().is_some());
+        assert_eq!(readers.count(), 0, "planning started peer threads");
+        copy.run(dst, &Job::default()).unwrap();
+        let used = requests.lock().unwrap();
+        match slot {
+            Some(0) => assert_eq!(*used, BTreeSet::from([1, WIDTH - 1])),
+            Some(_) => assert_eq!(*used, BTreeSet::from([0])),
+            None => assert_eq!(used.len(), WIDTH),
+        }
+        assert_eq!(readers.count(), used.len().min(readers::MAX_READERS));
+        let marks = s.cache(name).have;
+        assert!(slot.map_or_else(
+            || marks.iter().all(|&b| b == 1),
+            |i| complete(&marks, i, WIDTH)
+        ));
+    }
 }
 
 #[test]
@@ -1146,7 +1296,7 @@ fn delayed_reader_cannot_reconnect_to_a_different_slot() {
     let disk = File::open(s.dir.path().join("a")).unwrap();
     let map: Vec<_> = s.cache("a").have.into_iter().map(u64::from).collect();
     assert_eq!(map[0], 0);
-    let (tx, rx) = mpsc::sync_channel::<(usize, Reply)>(1);
+    let (tx, rx) = Readers::new().channel();
     stale.peers_mut()[0] = Some(tx);
     let peer = thread::spawn(move || {
         let (chunk, reply) = rx.recv().unwrap();
@@ -1236,7 +1386,7 @@ fn incremental_save() {
         );
         local.have[10] = 0; // receiver lost one chunk
         runs.apply(&mut local).unwrap();
-        let (tx, rx) = mpsc::sync_channel::<(usize, Reply)>(8);
+        let (tx, rx) = Readers::new().channel();
         let src = seed.try_clone().unwrap();
         let peer = thread::spawn(move || {
             let mut reads = BTreeSet::new();
@@ -1565,7 +1715,7 @@ fn cancellation_drains_only_the_inflight_batch() {
 fn partial_repair_keeps_reachable_half() {
     let mut sim = Sim::new();
     sim.join("a", 10);
-    let (tx, rx) = mpsc::sync_channel::<(usize, Reply)>(8);
+    let (tx, rx) = Readers::new().channel();
     let peer = thread::spawn(move || {
         for (i, reply) in rx {
             assert_eq!(i % 4, 1);

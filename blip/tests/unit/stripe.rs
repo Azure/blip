@@ -277,7 +277,7 @@ fn non_owner_save_reads_only_changed_blocks_on_both_mirrors() {
                 .collect(),
         );
         runs.apply(&mut local).unwrap();
-        let (tx, rx) = mpsc::sync_channel::<(usize, Reply)>(8);
+        let (tx, rx) = Readers::new().channel();
         let raw = tempfile::tempfile().unwrap();
         raw.set_len(6 * CHUNK).unwrap();
         let dst = Cache {

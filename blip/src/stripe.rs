@@ -25,10 +25,17 @@ use crate::snapshot::{self, Job, Snapshot, Snapshots, state};
 use crate::thin::{self, Dev, Thin, path};
 use crate::{cache, host, nvme, pool, run};
 
+mod readers;
+use readers::{Peer, Readers};
+
 pub(crate) const CHUNK: u64 = 4 << 20;
 pub(crate) const REPLICA: &str = "blip.tenon.io/stripe-uid";
 const BRIDGE: &str = "blip.tenon.io/stripes";
 const COPY_WORKERS: usize = 8;
+// Reconciliation must not wait for disk or reader capacity. Keep the slot
+// through writer teardown; queued snapshots retry on their next reconcile.
+const MAX_JOBS: usize = 8;
+static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_JOBS);
 
 #[cfg(test)]
 #[path = "../tests/stripe/dst.rs"]
@@ -221,8 +228,6 @@ impl Reply {
     }
 }
 
-type Peer = mpsc::SyncSender<(usize, Reply)>;
-
 struct Source {
     id: String,
     addr: Vec<host::StoragePath>,
@@ -255,44 +260,52 @@ impl Source {
         nvme::connect(thin, node, &self.id, (&self.addr, &self.public))
     }
 
-    fn reader(self, thin: Arc<Thin>, node: String, count: usize, owner: &Arc<()>) -> Peer {
-        let reader = nvme::StripeReader::new(&self.id, &node, owner);
-        let (send, requests) = mpsc::sync_channel::<(usize, Reply)>(8);
-        thread::spawn(move || {
-            let mut disk = None;
-            for (chunk, reply) in requests {
-                // A stalled connect or splice can outlive the entire queue.
-                if reply.expired() {
-                    continue;
-                }
-                let result = (|| {
-                    if disk.is_none() {
-                        let (raw, map) = reader.connect(&thin, (&self.addr, &self.public))?;
-                        disk = Some((raw, read_allocated(map, &self.id, count)?));
-                    }
-                    let (raw, map) = disk.as_ref().unwrap();
-                    match stage_chunk(raw, map, chunk, Some(&reply)) {
-                        Err(e)
-                            if e.raw_os_error()
-                                == Some(rustix::io::Errno::CANCELED.raw_os_error())
-                                && reply.expired() =>
-                        {
-                            Ok(None)
-                        }
-                        result => result.map(Some).map_err(io),
-                    }
-                })();
-                let Some(result) = result.transpose() else {
-                    continue;
-                };
-                if result.is_err() {
-                    disk = None;
-                    reader.disconnect();
-                }
-                let _ = reply.send(result);
+    fn reader(
+        self,
+        readers: &Arc<Readers>,
+        thin: Arc<Thin>,
+        node: String,
+        count: usize,
+        owner: &Arc<()>,
+    ) -> Peer {
+        let owner = Arc::downgrade(owner);
+        let mut reader = None;
+        let mut disk = None;
+        readers.peer(move |chunk, reply| {
+            // A stalled connect or splice can outlive the entire queue.
+            if reply.expired() {
+                return;
             }
-        });
-        send
+            if reader.is_none() {
+                let Some(owner) = owner.upgrade() else { return };
+                reader = Some(nvme::StripeReader::new(&self.id, &node, &owner));
+            }
+            let reader = reader.as_ref().unwrap();
+            let result = (|| {
+                if disk.is_none() {
+                    let (raw, map) = reader.connect(&thin, (&self.addr, &self.public))?;
+                    disk = Some((raw, read_allocated(map, &self.id, count)?));
+                }
+                let (raw, map) = disk.as_ref().unwrap();
+                match stage_chunk(raw, map, chunk, Some(&reply)) {
+                    Err(e)
+                        if e.raw_os_error() == Some(rustix::io::Errno::CANCELED.raw_os_error())
+                            && reply.expired() =>
+                    {
+                        Ok(None)
+                    }
+                    result => result.map(Some).map_err(io),
+                }
+            })();
+            let Some(result) = result.transpose() else {
+                return;
+            };
+            if result.is_err() {
+                disk = None;
+                reader.disconnect();
+            }
+            let _ = reply.send(result);
+        })
     }
 }
 
@@ -448,7 +461,8 @@ fn fetch_blocks<'a>(
             tx,
             waiting: Arc::downgrade(&waiting),
         };
-        if peer.try_send((chunk, reply)).is_err() {
+        if let Err(e) = peer.request(chunk, reply) {
+            error = Some(e);
             continue;
         }
         error = Some(match rx.recv_timeout(timeout) {
@@ -1566,10 +1580,14 @@ impl Snapshots {
                         status["striping"]["reuse"]["uid"] = parent.into();
                     }
                 } else if let Some(p) = Parent::compatible(thin, parent, node, &d) {
+                    let Ok(permit) = JOBS.try_acquire() else {
+                        return pending("waiting for stripe worker");
+                    };
                     thin.activate(&raw(&id), &name)?;
                     let seed = File::open(path(&raw(&id))).map_err(io)?;
                     let child = uid.clone();
                     self.start(uid, 0, move |thin, job| {
+                        let _permit = permit;
                         let runs = p.diff(&seed, &d, job);
                         if job.stopped() {
                             return Ok(());
@@ -1864,7 +1882,12 @@ impl Snapshots {
                 && pools.contains(&p.dev.pool)
                 && thin.pick(std::slice::from_ref(&p.dev.pool)).is_some()
             {
+                let Ok(permit) = JOBS.try_acquire() else {
+                    entry["message"] = "waiting for stripe worker".into();
+                    return Ok(status);
+                };
                 self.start(uid, 1, move |thin, job| {
+                    let _permit = permit;
                     p.verify_columns(job);
                     if job.stopped()
                         || p.have.contains(&1)
@@ -2087,13 +2110,19 @@ impl Snapshots {
         );
         entry["copied"] = copied.into();
         if let Some(dst) = cache.take().filter(|_| backfill) {
+            let Ok(permit) = JOBS.try_acquire() else {
+                entry["message"] = "waiting for stripe worker".into();
+                return Ok(status);
+            };
             let keep: Vec<_> = seed
                 .iter()
                 .chain(peers.iter().flatten())
                 .map(|p| p.id.clone())
                 .collect();
             let owner = Arc::new(());
-            let remote = |src: Source| src.reader(thin.clone(), node.clone(), count, &owner);
+            let readers = Readers::new();
+            let remote =
+                |src: Source| src.reader(&readers, thin.clone(), node.clone(), count, &owner);
             let source = if durable {
                 CopySource::Ring(
                     peers
@@ -2141,6 +2170,7 @@ impl Snapshots {
             // Peer repairs skip holes just like the initial seed copy.
             let resume = existing && !s.spec.volume.is_empty();
             self.start(uid, generation, move |_, job| {
+                let _permit = permit;
                 let _owner = owner;
                 if resume {
                     // Flush buffered writes before inspecting committed mappings.
