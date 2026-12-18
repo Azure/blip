@@ -455,6 +455,14 @@ class OperationTest(unittest.TestCase):
             resource.assert_not_called()
             arm.assert_not_called()
 
+    def test_mismatched_install_inputs_fail_before_provisioning(self):
+        vm = self.slots[1]
+        vm['status'] = {}
+        op = operation(vm, 'Enroll', release={'tenon': '1'*64, 'tenonInstall': '2'*64})
+        with patch.object(node, 'ensure_node') as provision, self.assertRaisesRegex(RuntimeError, 'installer files'):
+            self.execute(op)
+        provision.assert_not_called()
+
     def test_seed_enrollment_verifies_and_observes_one_owned_vm(self):
         vm = self.slots[1]
         vm['spec']['owner'] = 'seed-1'

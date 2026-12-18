@@ -240,6 +240,10 @@ def enroll(config, req, role, resources, fence, blip):
     release = req['release']
     pinned = {c: node.digest(release[guest.artifact(c)]) for c in guest.components(name, temporary)}
     if not temporary:
+        inputs = release['assets'] if role == 'blip' else release
+        expected = inputs.get(role + 'Install')
+        if expected is not None and expected != node.install_digest(role):
+            raise RuntimeError('installer files do not match enrollment release')
         config.update({guest.artifact(c) + '_sha': sha for c, sha in pinned.items()})
         if role == 'blip':
             config['assets'] = release['assets']

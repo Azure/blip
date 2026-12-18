@@ -274,7 +274,20 @@ settle()
 local renewed = inventory()
 assert(transfers == 7 and not renewed[expiring] and #list("slots", "slots") == 9)
 for name, id in pairs(old) do if name ~= expiring then assert(renewed[name] == id) end end
-db.releases.v2.metadata.uid = "replaced"
+-- Installer changes must roll the affected role even with identical binaries.
+for _, role in ipairs({"tenon", "blip"}) do
+  local name = role .. "-units"
+  local assets = {tenonInstall = "new-unit"}
+  if role == "blip" then assets.blipInstall = "new-storage-script" end
+  old = inventory()
+  add("releases", name, {from=cp.spec.release, tenon="a", mortise="e", azurevm="c", blip="f", assets=assets})
+  cp.spec.release = name
+  settle()
+  for id, uid in pairs(inventory()) do
+    assert((old[id] ~= uid) == (db.slots[id].spec.role == role), "unexpected replacement: " .. id)
+  end
+end
+db.releases[cp.spec.release].metadata.uid = "replaced"
 step()
 assert(cp.status.phase == "Blocked" and not next(db.actions))
 

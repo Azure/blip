@@ -259,7 +259,12 @@ spec:
       local role = spec.role
       local artifacts = {[role] = release[role]}
       if role == "mortise" then artifacts.azurevm = release.azurevm end
-      if role == "blip" then artifacts.assets = release.assets end
+      if role == "tenon" and release.assets then artifacts.tenonInstall = release.assets.tenonInstall end
+      if role == "blip" and release.assets then
+        local assets = {}
+        for k, v in pairs(release.assets) do if k ~= "tenonInstall" then assets[k] = v end end
+        if next(assets) then artifacts.assets = assets end
+      end
       return {size = spec.size, osDisk = spec.osDisk, release = artifacts,
               monitoring = plane.monitoring, cycle = plane.cycle}
     end
