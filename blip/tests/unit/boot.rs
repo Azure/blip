@@ -61,6 +61,7 @@ async fn cancelled_fill_yields_to_waiter_and_external_winner() {
         fs::write(path, "loser").unwrap();
         fs::write(&cached, "winner").unwrap();
         prune(&a, &cache, &[]);
+        sweep(&cache).await;
         Ok(())
     }));
     assert!(futures_util::poll!(&mut second).is_pending());
@@ -70,6 +71,37 @@ async fn cancelled_fill_yields_to_waiter_and_external_winner() {
     assert_eq!(fs::read_to_string(path).unwrap(), "winner");
     assert_eq!(fs::metadata(&cached).unwrap().nlink(), 2);
     assert_eq!(fs::read_dir(&b).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn prune_is_local_and_sweep_retries_busy_orphans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cache, vm) = (tmp.path().join("cache"), tmp.path().join("vm"));
+    fs::create_dir(&cache).unwrap();
+    fs::create_dir(&vm).unwrap();
+    let cached = cache.join(ABC);
+    let link = vm.join(format!("boot-{ABC}"));
+    let orphan = cache.join("0".repeat(64));
+    fs::write(&orphan, "orphan").unwrap();
+    fs::write(&cached, "abc").unwrap();
+    fs::hard_link(&cached, &link).unwrap();
+    prune(&vm, &cache, &[link.to_str().unwrap().into()]);
+    assert!(orphan.exists() && link.exists());
+
+    // A concurrent fill may still need this cache name even though we've
+    // released the last VM link. Neither cleanup path should wait for it.
+    let busy = flight(&cached).lock_owned().await;
+    prune(&vm, &cache, &[]);
+    assert!(!link.exists() && cached.exists() && orphan.exists());
+    sweep(&cache).await;
+    assert!(cached.exists() && !orphan.exists());
+    drop(busy);
+    fs::hard_link(&cached, &link).unwrap();
+    sweep(&cache).await;
+    assert!(cached.exists());
+    fs::remove_file(link).unwrap();
+    sweep(&cache).await;
+    assert!(!cached.exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -260,12 +260,12 @@ impl Reconciler for Vms {
         let dir = self.dir.join(&vm.metadata.uid);
         let _guard = stop(&dir, self.grace(vm), &self.locks, &vm.metadata.uid).await?;
         self.identity.stop(&vm.metadata.uid);
+        boot::prune(&dir, &self.dir.join("boot"), &[]);
         if let Err(e) = fs::remove_dir_all(&dir)
             && e.kind() != io::ErrorKind::NotFound
         {
             return Err(format!("{}: {e}", dir.display()));
         }
-        boot::prune(&dir, &self.dir.join("boot"), &[]);
         fs::remove_file(self.locks.join(&vm.metadata.uid)).map_err(|e| e.to_string())?;
         Ok(())
     }

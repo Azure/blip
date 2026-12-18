@@ -11,6 +11,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use ring::digest::{Context, SHA256, digest};
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,10 @@ pub async fn fetch(f: &File, cache: &Path, dir: &Path) -> Result<String, String>
     fetch_in(f, cache, dir, Path::new(LOCAL_ROOT), download).await
 }
 
+fn valid_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 async fn fetch_in(
     f: &File,
     cache: &Path,
@@ -66,7 +71,7 @@ async fn fetch_in(
     download: impl AsyncFnOnce(&str, &Path) -> Result<(), String>,
 ) -> Result<String, String> {
     let sha = f.sha256.to_ascii_lowercase();
-    if !sha.is_empty() && (sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit())) {
+    if !sha.is_empty() && !valid_key(&sha) {
         return Err("sha256 must be 64 hex digits".into());
     }
     let local = f.url.strip_prefix("file://");
@@ -215,33 +220,55 @@ fn local_file(name: &str, root: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Removes the boot files in `dir` other than `keep`, then the cached files no VM links.
+/// Only the cache names corresponding to links we remove can have lost their
+/// last consumer. In particular a steady VM never needs to walk the cache.
 pub fn prune(dir: &Path, cache: &Path, keep: &[String]) {
-    for p in fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-    {
-        let boot = p
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with("boot-"));
-        if boot && !keep.iter().any(|k| Path::new(k) == p) {
-            drop(fs::remove_file(&p));
+    let Ok(files) = fs::read_dir(dir) else { return };
+    for file in files.flatten() {
+        let name = file.file_name();
+        let Some(key) = name.to_str().and_then(|s| s.strip_prefix("boot-")) else {
+            continue;
+        };
+        let path = file.path();
+        // Remove abandoned boot-* temp files too, but they have no cache key.
+        if !keep.iter().any(|k| Path::new(k) == path)
+            && fs::remove_file(path).is_ok()
+            && valid_key(key)
+        {
+            release(&cache.join(key));
         }
     }
-    for p in fs::read_dir(cache)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
+}
+
+fn release(cached: &Path) {
+    // A producer may be between publication and linking its first consumer.
+    // Never wait for a download: the next sweep can retry a busy key.
+    if let Ok(_guard) = flight(cached).try_lock()
+        && fs::symlink_metadata(cached).is_ok_and(|m| m.is_file() && m.nlink() == 1)
     {
-        // Don't unlink a cache entry between a miss and its first consumer.
-        if fs::metadata(&p).is_ok_and(|m| m.nlink() == 1)
-            && let Ok(_guard) = flight(&p).try_lock()
-            && fs::metadata(&p).is_ok_and(|m| m.nlink() == 1)
-        {
-            drop(fs::remove_file(&p));
+        drop(fs::remove_file(cached));
+    }
+}
+
+/// Recover orphaned cache names after a restart, failed link or busy flight.
+pub async fn sweep_periodically(cache: PathBuf) {
+    while !crate::host::displaced() {
+        sweep(&cache).await;
+        tokio::time::sleep(Duration::from_secs(300)).await;
+    }
+}
+
+async fn sweep(cache: &Path) {
+    let Ok(files) = fs::read_dir(cache) else {
+        return;
+    };
+    for file in files.flatten() {
+        tokio::task::consume_budget().await;
+        if crate::host::displaced() {
+            return;
+        }
+        if file.metadata().is_ok_and(|m| m.nlink() == 1) {
+            release(&file.path());
         }
     }
 }
