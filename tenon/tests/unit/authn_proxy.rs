@@ -63,16 +63,32 @@ fn registration_checks_issuers_and_peer_audience() {
     let a = json!({"issuerURL":"https://id.example", "clientID":"kubectl"});
     let mut b = json!({"issuerURL":"https://other.example", "clientID":"kubectl", "prefix":"b"});
     let obj = |oidc: Value| json!({"metadata":{"uid":"t"},"spec":{"oidc":oidc}});
-    let valid = |oidc| Tenant::validate(&obj(oidc), &Reserved::default()).is_ok();
+    let valid = |oidc| {
+        let t = obj(oidc);
+        let valid = Tenant::validate(&t, &Reserved::default()).is_ok();
+        let published = Registry::build([&t].into_iter(), &Registry::default());
+        assert_eq!(valid, published.tenants.contains_key("t"), "{t}");
+        valid
+    };
     assert!(valid(json!([a])));
+    assert!(valid(json!([])));
+    assert!(valid(json!([{"issuerURL":"https://id.example", "clientID":"app",
+        "discoveryURL":"https://discover.example/oidc?tenant=t", "groupsClaim":"roles",
+        "usernameClaim":"login", "prefix":"abc.X_1-"}])));
     assert!(!valid(json!(a)));
+    assert!(!valid(json!([null])));
+    assert!(!valid(json!([{"issuerURL":"https://id.example"}])));
+    assert!(!valid(json!([{"clientID":"app"}])));
     assert!(!valid(json!([a, b]))); // Missing prefix in a multi-issuer tenant.
     for (field, bad) in [
         ("issuerURL", "http://id.example"),
+        ("issuerURL", "https://id.example?query"),
+        ("discoveryURL", "http://id.example"),
         ("clientID", " "),
         ("prefix", "one:two"),
         ("caBundle", "not PEM"),
         ("usernameClaim", ""),
+        ("groupsClaim", " "),
         ("groupsPrefix", "unrecognized"),
     ] {
         let mut entry = a.clone();
@@ -96,6 +112,85 @@ fn registration_checks_issuers_and_peer_audience() {
     b["prefix"] = json!("b");
     b["issuerURL"] = a["issuerURL"].clone();
     assert!(!valid(json!([a, b])));
+    let mut issuers = (0..9).map(|i| json!({
+        "issuerURL":format!("https://id{i}.example"), "clientID":"app", "prefix":i.to_string()
+    })).collect::<Vec<_>>();
+    assert!(!valid(json!(issuers)));
+    issuers.pop();
+    assert!(valid(json!(issuers)));
+}
+
+#[test]
+fn tenant_writes_check_reserved_trust_and_index_only_live_ca_keys() {
+    use crate::obj::{self, Ctx, Op};
+
+    let dir = tls::dir("tenant-index");
+    let [first, next, platform] = ["first", "next", "platform"].map(|name| {
+        tls::ca(&dir, name);
+        std::fs::read_to_string(dir.join(format!("{name}.crt"))).unwrap()
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+    let ids = |pem: &str| anchor_ids(&certificates(pem).unwrap()).unwrap();
+    let member = |pem: &str, join| -> obj::Chg {
+        let mut k =
+            obj::value_key(obj::BUILTIN_GROUP, "frontProxyCA", &[ids(pem).pop_first().unwrap()])
+                .unwrap();
+        k.extend_from_slice(b"tenontenants//one/");
+        (k.into(), join, true)
+    };
+    let ctx = Ctx {
+        ident: Identity {
+            user: "system:tenon-tenant-controller".into(),
+            groups: vec!["system:masters".into()],
+        },
+        ..Default::default()
+    };
+    ctx.reserved
+        .set(Reserved {
+            anchors: ids(&platform),
+            peer_oidc: Some(("https://id.example".into(), "peer".into())),
+        })
+        .unwrap();
+    let key = obj::parse_data_key(&obj::data_key(obj::TENANT_TYPE, "", "one")).unwrap();
+    let write = |op, cur: Option<&obj::Record>, rev| {
+        let plan = obj::plan(&op, &ctx, cur, "now")?;
+        let changes = obj::changes(&ctx, &key, cur, &plan)?;
+        let out = obj::stamp(&key, cur, rev, plan)?;
+        Ok::<_, crate::error::ApiError>((changes, out.record))
+    };
+    let issuer = json!({"issuerURL":"https://id.example", "clientID":"app", "caBundle":platform});
+    let create = Op::Register {
+        key: key.clone(),
+        uid: "uid".into(),
+        cell: 0,
+        object: json!({"spec":{"clientCA":first,"oidc":[issuer]}}),
+    };
+    let (changes, original) = write(create, None, 1).unwrap();
+    assert_eq!(changes, [member(&first, true)]);
+
+    let patch = |patch| Op::PatchMerge { key: key.clone(), patch };
+    for invalid in [
+        json!({"spec":{"clientCA":platform}}),
+        json!({"spec":{"oidc":[{"issuerURL":"https://id.example", "clientID":"peer"}]}}),
+        json!({"metadata":{"labels":{"mortise.tenon.io/execution":"true"}}}),
+        json!({"spec":{"throughput":{"burst":1}}}),
+    ] {
+        assert_eq!(
+            obj::evaluate(&patch(invalid), &ctx, Some(&original), 2, "now").unwrap_err().code,
+            422
+        );
+    }
+    let rotate = patch(json!({"spec":{"clientCA":next}}));
+    let (changes, rotated) = write(rotate, Some(&original), 2).unwrap();
+    assert_eq!(changes, [member(&first, false), member(&next, true)]);
+    let delete = Op::Delete { key: key.clone(), uid: None, rv: None };
+    let (changes, deleting) = write(delete, Some(&rotated), 3).unwrap();
+    assert!(changes.is_empty());
+    let finalize = |pem| patch(json!({"metadata":{"finalizers":[]}, "spec":{"clientCA":pem}}));
+    assert_eq!(write(finalize(&platform), Some(&deleting), 4).unwrap_err().code, 422);
+    let (changes, gone) = write(finalize(&first), Some(&deleting), 4).unwrap();
+    assert!(gone.is_tombstone());
+    assert_eq!(changes, [member(&next, false)]);
 }
 
 #[test]
@@ -143,7 +238,7 @@ fn registry_invalidates_only_changed_issuers() {
 #[test]
 fn throughput_fields_and_validation() {
     let obj = |config: Value| json!({"spec":{"throughput":config}});
-    let t = Tenant::parse(&obj(json!({})), None).unwrap();
+    let t = Registration::parse(&obj(json!({}))).unwrap();
     let defaults = Throughput {
         weight: 1,
         max_reads_in_flight: None,
@@ -156,12 +251,12 @@ fn throughput_fields_and_validation() {
     let configured = obj(json!({
         "weight":64, "maxReadsInFlight":u32::MAX, "maxWritesInFlight":1, "storagePercent":100
     }));
-    let t = Tenant::parse(&configured, None).unwrap();
+    let t = Registration::parse(&configured).unwrap();
     assert_eq!(t.throughput.weight, 64);
     assert_eq!(t.throughput.max_reads_in_flight, Some(u32::MAX as usize));
     assert_eq!(t.throughput.max_writes_in_flight, Some(1));
     assert_eq!(t.throughput.storage_percent, 100);
-    assert!(t.bucket.is_none() && t.allow_request());
+    assert!(t.limit.is_none());
     for bad in [json!(null), json!([]), json!(1), json!({"unknown":1}), json!({"burst":1})] {
         assert!(Proxy::anchors(&obj(bad.clone())).is_err(), "{bad}");
     }
@@ -408,7 +503,7 @@ fn reissued_ca_keys_and_ambiguous_chains_are_rejected() {
     let tenant = Registry::build(std::iter::once(&other), &r);
     let mut cv = ClientAuth {
         registry: watch::channel(Arc::new(tenant)).1,
-        direct: Some(verifier(&certificates(&pem("root")).unwrap()).unwrap()),
+        direct: Some(authn::verifier(&certificates(&pem("root")).unwrap()).unwrap()),
         services: None,
         peer: None,
     };

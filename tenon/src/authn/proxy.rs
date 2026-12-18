@@ -1,12 +1,13 @@
 //! Tenant registration and optional, independent front-proxy and client trust domains.
 //! Subject names and key identifiers only select candidates; webpki verifies the path.
-use super::{Identity, TenantIssuer, enc, items, store, verifier};
+use super::{Identity, TenantIssuer, enc, https_uri, items, store};
 use hyper::HeaderMap;
 use ring::digest::{SHA256, digest};
 use rustls::pki_types::{CertificateDer, UnixTime};
+use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
-    DigitallySignedStruct, DistinguishedName, Error, SignatureScheme,
+    DigitallySignedStruct, DistinguishedName, Error, RootCertStore, SignatureScheme,
     client::danger::HandshakeSignatureValid, crypto, pki_types::pem::PemObject,
 };
 use serde_json::Value;
@@ -42,6 +43,23 @@ impl Default for Throughput {
     }
 }
 
+/// Registration data, independent of a node's clocks, balances and live verifiers.
+struct Registration {
+    cell: u32,
+    storage_mb: Option<u64>,
+    objects: Option<u64>,
+    throughput: Throughput,
+    limit: Option<RequestLimit>,
+    anchors: BTreeSet<String>,
+    credentials: Vec<CaBundle>,
+}
+
+#[derive(Clone, Copy)]
+struct RequestLimit {
+    rate: u64,
+    burst: u64,
+}
+
 pub struct Tenant {
     pub cell: u32,
     pub storage_mb: Option<u64>,
@@ -50,6 +68,7 @@ pub struct Tenant {
     bucket: Option<SharedBucket>,
     controllers: Arc<OnceLock<Mutex<Controllers>>>,
     revision: Option<String>,
+    anchors: BTreeSet<String>,
     credentials: Vec<Arc<Proxy>>,
     pub(super) oidc: Vec<Arc<TenantIssuer>>,
 }
@@ -133,10 +152,7 @@ impl Controllers {
     }
 }
 
-fn throughput(
-    spec: &Value,
-    old: Option<&Tenant>,
-) -> Result<(Throughput, Option<SharedBucket>), String> {
+fn throughput(spec: &Value) -> Result<(Throughput, Option<RequestLimit>), String> {
     let mut t = Throughput::default();
     let Some(config) = spec.get("throughput") else {
         return Ok((t, None));
@@ -170,17 +186,13 @@ fn throughput(
         return Ok((t, None));
     };
     let burst = burst.unwrap_or_else(|| rate.div_ceil(10));
-    // Start full on process startup, enabling a limit or changing rate/burst.
-    // Registry rebuilds and unrelated updates share the UID's existing balance.
-    let prior = old.and_then(|t| t.bucket.as_ref()).filter(|b| {
-        let b = b.lock().unwrap();
-        (b.rate, b.burst) == (rate, burst)
-    });
-    let bucket = match prior {
-        Some(b) => b.clone(),
-        None => Arc::new(Mutex::new(Bucket::new(rate, burst, Instant::now()))),
-    };
-    Ok((t, Some(bucket)))
+    Ok((t, Some(RequestLimit { rate, burst })))
+}
+
+struct CaBundle {
+    names: Option<Vec<String>>,
+    roots: Vec<CertificateDer<'static>>,
+    trust: RootCertStore,
 }
 
 /// One tenant authentication method. Connections retain this exact registration so
@@ -188,7 +200,6 @@ fn throughput(
 pub struct Proxy {
     pub uid: String,
     names: Option<Vec<String>>,
-    anchors: BTreeSet<String>,
     roots: Vec<CertificateDer<'static>>,
     verifier: Arc<dyn ClientCertVerifier>,
 }
@@ -210,11 +221,11 @@ fn extension(der: &[u8], id: u8) -> Option<&[u8]> {
 }
 
 pub fn anchor_ids(roots: &[CertificateDer<'static>]) -> Result<BTreeSet<String>, String> {
-    Ok(store(roots)?
-        .roots
-        .iter()
-        .map(|r| enc(digest(&SHA256, &r.subject_public_key_info).as_ref()))
-        .collect())
+    Ok(key_ids(&store(roots)?))
+}
+
+fn key_ids(trust: &RootCertStore) -> BTreeSet<String> {
+    trust.roots.iter().map(|r| enc(digest(&SHA256, &r.subject_public_key_info).as_ref())).collect()
 }
 
 fn front_proxy(spec: &Value) -> Result<(&str, Vec<String>), String> {
@@ -254,45 +265,41 @@ pub(super) fn certificates(pem: &str) -> Result<Vec<CertificateDer<'static>>, St
     Ok(roots)
 }
 
-impl Tenant {
-    pub(crate) fn validate(obj: &Value, reserved: &Reserved) -> Result<(), String> {
-        Self::parse(obj, None)?.check_reserved(reserved)
+impl CaBundle {
+    fn parse(pem: &str, names: Option<Vec<String>>) -> Result<Self, String> {
+        let roots = certificates(pem)?;
+        let trust = store(&roots)?;
+        Ok(Self { names, roots, trust })
     }
 
-    fn check_reserved(&self, reserved: &Reserved) -> Result<(), String> {
-        if self.credentials.iter().any(|p| !p.anchors.is_disjoint(&reserved.anchors)) {
+    fn publish(self, uid: &str) -> Result<Proxy, String> {
+        let verifier = WebPkiClientVerifier::builder(Arc::new(self.trust))
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Proxy { uid: uid.into(), names: self.names, roots: self.roots, verifier })
+    }
+}
+
+impl Reserved {
+    fn check(
+        &self,
+        anchors: &BTreeSet<String>,
+        has_audience: impl FnOnce(&str, &str) -> bool,
+    ) -> Result<(), String> {
+        if !anchors.is_disjoint(&self.anchors) {
             return Err("tenant CAs must be separate from platform and peer CAs".into());
         }
-        if let Some((issuer, client)) = &reserved.peer_oidc
-            && self.oidc.iter().any(|o| o.matches(issuer, client))
+        if let Some((issuer, client)) = &self.peer_oidc
+            && has_audience(issuer, client)
         {
             return Err("tenant OIDC audience must differ from the peer audience".into());
         }
         Ok(())
     }
+}
 
-    pub(crate) fn trusts(&self, issuer: &Arc<TenantIssuer>) -> bool {
-        self.oidc.iter().any(|o| Arc::ptr_eq(o, issuer))
-    }
-
-    pub(crate) fn trusts_proxy(&self, p: &Arc<Proxy>) -> bool {
-        self.credentials.iter().any(|current| Arc::ptr_eq(current, p))
-    }
-
-    pub(crate) fn allow_request(&self) -> bool {
-        self.bucket.as_ref().is_none_or(|b| b.lock().unwrap().take(Instant::now()))
-    }
-
-    pub(crate) fn allow_controller(&self, uid: &str) -> bool {
-        let now = Instant::now();
-        self.controllers
-            .get_or_init(|| Mutex::new(Controllers::new(self.bucket.as_ref(), now)))
-            .lock()
-            .unwrap()
-            .take(uid, now)
-    }
-
-    fn parse(obj: &Value, old: Option<&Self>) -> Result<Self, String> {
+impl Registration {
+    fn parse(obj: &Value) -> Result<Self, String> {
         if obj.get("spec").is_some_and(|v| !v.is_object()) {
             return Err("spec must be an object".into());
         }
@@ -322,28 +329,17 @@ impl Tenant {
                 }
             }
         }
-        let (throughput, bucket) = throughput(spec, old)?;
-        let controllers = old
-            .filter(|t| match (&t.bucket, &bucket) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            })
-            .map(|t| t.controllers.clone())
-            .unwrap_or_default();
-        let mut credentials: Vec<Arc<Proxy>> = Vec::new();
-        let mut add = |pem: &str, names: Option<Vec<String>>| -> Result<(), String> {
-            let roots = certificates(pem)?;
-            let prior = old
-                .and_then(|t| t.credentials.iter().find(|p| p.roots == roots && p.names == names));
-            let p = match prior {
-                Some(p) => p.clone(),
-                None => Arc::new(Proxy::from_roots(obj, roots, names)?),
-            };
-            if credentials.iter().any(|other| !p.anchors.is_disjoint(&other.anchors)) {
+        let (throughput, limit) = throughput(spec)?;
+        let mut anchors = BTreeSet::new();
+        let mut credentials = Vec::new();
+        let mut add = |pem: &str, names| -> Result<(), String> {
+            let bundle = CaBundle::parse(pem, names)?;
+            let mut ids = key_ids(&bundle.trust);
+            if !anchors.is_disjoint(&ids) {
                 return Err("spec.frontProxy and spec.clientCA must use distinct CA keys".into());
             }
-            credentials.push(p);
+            anchors.append(&mut ids);
+            credentials.push(bundle);
             Ok(())
         };
         if let Some(front) = spec.get("frontProxy") {
@@ -358,12 +354,138 @@ impl Tenant {
             storage_mb: spec["limits"]["storageMB"].as_u64(),
             objects: spec["limits"]["objects"].as_u64(),
             throughput,
-            bucket,
-            controllers,
-            revision: obj["metadata"]["resourceVersion"].as_str().map(str::to_owned),
+            limit,
+            anchors,
             credentials,
-            oidc: TenantIssuer::parse(spec, old.map_or(&[], |t| &t.oidc))?,
         })
+    }
+}
+
+/// Check the same issuer options as `TenantIssuer::parse` using borrowed fields.
+/// TLS clients, refresh locks and token caches belong to the published registry.
+fn validate_issuers(spec: &Value) -> Result<&[Value], String> {
+    let Some(config) = spec.get("oidc") else { return Ok(&[]) };
+    let entries = config
+        .as_array()
+        .filter(|a| a.len() <= 8)
+        .ok_or("spec.oidc must be an array of at most 8 issuers")?;
+    for (i, entry) in entries.iter().enumerate() {
+        for (name, v) in entry.as_object().ok_or("spec.oidc[] must be an object")? {
+            let value = v
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| format!("invalid spec.oidc[].{name}"))?;
+            match name.as_str() {
+                "issuerURL" => {
+                    if https_uri(value)?.query().is_some() {
+                        return Err("OIDC issuer URL cannot contain a query".into());
+                    }
+                }
+                "discoveryURL" => {
+                    https_uri(value)?;
+                }
+                "caBundle" => {
+                    store(&certificates(value)?)?;
+                }
+                "prefix" => {
+                    if value.len() > 63
+                        || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                    {
+                        return Err("use a distinct spec.oidc[].prefix for each issuer".into());
+                    }
+                }
+                "clientID" | "usernameClaim" | "groupsClaim" => {}
+                _ => return Err(format!("unknown spec.oidc[].{name}")),
+            }
+        }
+        entry.get("issuerURL").ok_or("spec.oidc[].issuerURL is required")?;
+        entry.get("clientID").ok_or("spec.oidc[].clientID is required")?;
+        if entries.len() != 1 && entry.get("prefix").is_none() {
+            return Err("use a distinct spec.oidc[].prefix for each issuer".into());
+        }
+        if entries[..i]
+            .iter()
+            .any(|o| o["issuerURL"] == entry["issuerURL"] || o["prefix"] == entry["prefix"])
+        {
+            return Err("spec.oidc requires unique issuer URLs and prefixes".into());
+        }
+    }
+    Ok(entries)
+}
+
+impl Tenant {
+    /// Validate the write and return its complete cross-tenant CA membership.
+    pub(crate) fn validate(obj: &Value, reserved: &Reserved) -> Result<BTreeSet<String>, String> {
+        let registration = Registration::parse(obj)?;
+        let issuers = validate_issuers(&obj["spec"])?;
+        reserved.check(&registration.anchors, |issuer, client| {
+            issuers.iter().any(|o| o["issuerURL"] == issuer && o["clientID"] == client)
+        })?;
+        Ok(registration.anchors)
+    }
+
+    fn publish(obj: &Value, uid: &str, old: Option<&Self>) -> Result<Self, String> {
+        let r = Registration::parse(obj)?;
+        let oidc = TenantIssuer::parse(&obj["spec"], old.map_or(&[], |t| &t.oidc))?;
+        let mut credentials = Vec::with_capacity(r.credentials.len());
+        for bundle in r.credentials {
+            let prior = old.and_then(|t| {
+                t.credentials.iter().find(|p| p.roots == bundle.roots && p.names == bundle.names)
+            });
+            credentials.push(match prior {
+                Some(p) => p.clone(),
+                None => Arc::new(bundle.publish(uid)?),
+            });
+        }
+        // A UID keeps both balances through policy edits and credential rotations.
+        // Only enabling, disabling or changing the effective limit resets them.
+        let same_limit = old.filter(|t| match (&t.bucket, r.limit) {
+            (Some(b), Some(limit)) => {
+                let b = b.lock().unwrap();
+                (b.rate, b.burst) == (limit.rate, limit.burst)
+            }
+            (None, None) => true,
+            _ => false,
+        });
+        let bucket = match same_limit {
+            Some(t) => t.bucket.clone(),
+            None => {
+                r.limit.map(|l| Arc::new(Mutex::new(Bucket::new(l.rate, l.burst, Instant::now()))))
+            }
+        };
+        Ok(Self {
+            cell: r.cell,
+            storage_mb: r.storage_mb,
+            objects: r.objects,
+            throughput: r.throughput,
+            bucket,
+            controllers: same_limit.map(|t| t.controllers.clone()).unwrap_or_default(),
+            revision: obj["metadata"]["resourceVersion"].as_str().map(str::to_owned),
+            anchors: r.anchors,
+            credentials,
+            oidc,
+        })
+    }
+
+    pub(crate) fn trusts(&self, issuer: &Arc<TenantIssuer>) -> bool {
+        self.oidc.iter().any(|o| Arc::ptr_eq(o, issuer))
+    }
+
+    pub(crate) fn trusts_proxy(&self, p: &Arc<Proxy>) -> bool {
+        self.credentials.iter().any(|current| Arc::ptr_eq(current, p))
+    }
+
+    pub(crate) fn allow_request(&self) -> bool {
+        self.bucket.as_ref().is_none_or(|b| b.lock().unwrap().take(Instant::now()))
+    }
+
+    pub(crate) fn allow_controller(&self, uid: &str) -> bool {
+        let now = Instant::now();
+        self.controllers
+            .get_or_init(|| Mutex::new(Controllers::new(self.bucket.as_ref(), now)))
+            .lock()
+            .unwrap()
+            .take(uid, now)
     }
 }
 
@@ -371,27 +493,13 @@ impl Proxy {
     /// Construct the front-proxy credential of a tenant.
     pub fn new(obj: &Value) -> Result<Self, String> {
         let (pem, names) = front_proxy(&obj["spec"]["frontProxy"])?;
-        Self::from_roots(obj, certificates(pem)?, Some(names))
-    }
-
-    fn from_roots(
-        obj: &Value,
-        roots: Vec<CertificateDer<'static>>,
-        names: Option<Vec<String>>,
-    ) -> Result<Self, String> {
-        Ok(Self {
-            uid: obj["metadata"]["uid"].as_str().unwrap_or_default().into(),
-            anchors: anchor_ids(&roots)?,
-            verifier: verifier(&roots)?,
-            roots,
-            names,
-        })
+        CaBundle::parse(pem, Some(names))?
+            .publish(obj["metadata"]["uid"].as_str().unwrap_or_default())
     }
 
     /// Validate the registration and return the keys for the cross-tenant unique index.
     pub fn anchors(obj: &Value) -> Result<BTreeSet<String>, String> {
-        let tenant = Tenant::parse(obj, None)?;
-        Ok(tenant.credentials.iter().flat_map(|p| p.anchors.iter().cloned()).collect())
+        Tenant::validate(obj, &Reserved::default())
     }
 
     pub fn is_direct(&self) -> bool {
@@ -521,8 +629,10 @@ impl Registry {
     pub fn check_reserved(&self, reserved: &Reserved) -> Result<(), String> {
         let mut seen = HashSet::new();
         for tenant in self.tenants.values() {
-            tenant.check_reserved(reserved)?;
-            if tenant.credentials.iter().flat_map(|p| &p.anchors).any(|key| !seen.insert(key)) {
+            reserved.check(&tenant.anchors, |issuer, client| {
+                tenant.oidc.iter().any(|o| o.matches(issuer, client))
+            })?;
+            if tenant.anchors.iter().any(|key| !seen.insert(key)) {
                 return Err("tenant CA keys must be unique across tenants".into());
             }
         }
@@ -539,7 +649,7 @@ impl Registry {
             let rv = o["metadata"]["resourceVersion"].as_str();
             let tenant = match prior.filter(|t| rv.is_some() && rv == t.revision.as_deref()) {
                 Some(t) => t.clone(),
-                None => match Tenant::parse(o, prior.map(Arc::as_ref)) {
+                None => match Tenant::publish(o, uid, prior.map(Arc::as_ref)) {
                     Ok(t) => Arc::new(t),
                     Err(_) => continue,
                 },

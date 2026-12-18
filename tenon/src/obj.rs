@@ -588,6 +588,50 @@ pub fn value_of(v: &[u8]) -> (u64, u64, bool) {
 /// An index membership change: member row key, join (else leave), unique index.
 pub type Chg = (ByteBuf, bool, bool);
 
+/// Validate the leader's actual images while deriving the unique memberships, before
+/// comparing the caller's expectations or preparing a lock. Stamping a prepared write
+/// only sets its revision and must not parse the registration again.
+fn tenant_changes(
+    ctx: &Ctx,
+    key: &Key,
+    old: Option<&Value>,
+    p: &Plan,
+    out: &mut Vec<Chg>,
+) -> Result<(), ApiError> {
+    let empty = crate::authn::Reserved::default();
+    let reserved = ctx.reserved.get().unwrap_or(&empty);
+    let validate = |o| crate::authn::Tenant::validate(o, reserved).map_err(ApiError::invalid);
+    let before = old.map(validate).transpose()?.unwrap_or_default();
+    // Setting deletionTimestamp and other metadata-only edits keep the same registration.
+    let unchanged = |o: &Value| {
+        old.is_some_and(|v| {
+            v.get("spec") == o.get("spec") && v["metadata"]["labels"] == o["metadata"]["labels"]
+        })
+    };
+    let after = match p {
+        Plan::Put(o, ..) if !unchanged(o) => validate(o)?,
+        Plan::Delete(o) => {
+            // Finalizer removal still validates the submitted image, but releases
+            // every stored key, even if that image also changed the CA bundle.
+            if let Some(o) = o
+                && !unchanged(o)
+            {
+                validate(o)?;
+            }
+            Default::default()
+        }
+        _ => return Ok(()),
+    };
+    for (ids, join) in [(before.difference(&after), false), (after.difference(&before), true)] {
+        for id in ids {
+            let mut k = value_key(BUILTIN_GROUP, "frontProxyCA", std::slice::from_ref(id))?;
+            k.extend_from_slice(format!("tenontenants//{}/", key.name).as_bytes());
+            out.push((k.into(), join, true));
+        }
+    }
+    Ok(())
+}
+
 /// The membership changes of key's write `p` on the current record: it leaves the values it no
 /// longer has and joins its new ones (only live objects are members). A new value that cannot be
 /// indexed fails 422 (never silently unindexed: that would bypass uniqueness).
@@ -600,21 +644,7 @@ pub fn changes(ctx: &Ctx, key: &Key, cur: Option<&Record>, p: &Plan) -> Result<V
     };
     let mut out = vec![];
     if key.typ() == TENANT_TYPE {
-        // The same atomic unique-index protocol as TRDs, one membership per CA public key.
-        let anchors = |o: Option<&Value>| -> Result<_, ApiError> {
-            o.map(crate::authn::Proxy::anchors)
-                .transpose()
-                .map(Option::unwrap_or_default)
-                .map_err(ApiError::invalid)
-        };
-        let (before, after) = (anchors(old)?, anchors(new)?);
-        for (set, join) in [(&before, false), (&after, true)] {
-            for id in set.difference(if join { &before } else { &after }) {
-                let mut k = value_key(BUILTIN_GROUP, "frontProxyCA", std::slice::from_ref(id))?;
-                k.extend_from_slice(format!("tenontenants//{}/", key.name).as_bytes());
-                out.push((k.into(), join, true));
-            }
-        }
+        tenant_changes(ctx, key, old, p, &mut out)?;
     }
     for ix in ctx.indexes.iter() {
         let before = old.and_then(|o| index_values(ix, o).ok().flatten());
@@ -1426,13 +1456,6 @@ impl Ctx {
 
     /// The label selector of the granting rule, if any.
     pub fn authorize(&self, req: &authz::Request) -> Result<Vec<(String, String)>, ApiError> {
-        if req.api_group == BUILTIN_GROUP
-            && req.resource == "tenontenants"
-            && let Some(new) = req.new
-            && let Some(reserved) = self.reserved.get()
-        {
-            crate::authn::Tenant::validate(new, reserved).map_err(ApiError::invalid)?;
-        }
         // An extension call checks labels against the stored parent. Its body
         // isn't a create of that parent (which can already have status).
         self.check_access(req.verb, req.new.filter(|_| !req.resource.contains('/')))?;
@@ -1909,7 +1932,6 @@ fn finish(
     }
     let typ = key.typ();
     let check = match typ.as_str() {
-        TENANT_TYPE => crate::authn::Proxy::anchors(&obj).map(drop),
         ROLE_TYPE => authz::validate_role(&obj),
         BINDING_TYPE => authz::validate_binding(&obj),
         _ => Ok(()),
