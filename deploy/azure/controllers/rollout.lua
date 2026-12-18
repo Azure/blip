@@ -127,50 +127,48 @@ end
 
 local function allocate(ctx, p, surplus)
   local role = p.spec.role
+  local restore = (p.obj.status or {}).restore
+  local limit = role == "blip" and ctx.plane.blipCapacity or 1000
+  -- A Tenon ordinal fixes its rack, and a Blip allocation fixes its stripe
+  -- ring. During a near-capacity roll the least populated *new* rack may
+  -- still be full of old machines. Choose only among free failure domains.
+  local free = {}
+  for n = 0, limit - 1 do
+    local name = role .. "-" .. n
+    if not ctx.used[name] and (not restore or name == restore.name) then
+      if role == "mortise" then
+        for z in pairs(p.zones) do free[z] = name end
+        break
+      end
+      local z = tostring(1+n%3)
+      if not restore or restore.zone == z then free[z] = free[z] or name end
+    end
+  end
   local zone, count
   for _, z in ipairs(p.spec.zones or zones) do
     local n = p.distribution[z] or 0
-    if not count or n < count then zone, count = z, n end
+    if free[z] and (not count or n < count) then zone, count = z, n end
   end
+  if not zone then ctx.blocked = role .. ": no free allocation in the allowed zones"; return end
   -- A single expiring voter needs a successor in its own failure domain.
   if role == "tenon" then
     for _, e in ipairs(p.entries) do
       local z = e.instance.spec.zone
-      if not e.current and e.vm and (e.vm.status or {}).voter and not p.successors[z] then
-        zone, count, p.successors[z] = z, p.distribution[z] or 0, true
+      if free[z] and not e.current and e.vm and (e.vm.status or {}).voter and not p.successors[z] then
+        zone, p.successors[z] = z, true
         break
       end
     end
   end
-  local restore = (p.obj.status or {}).restore
-  if restore and p.zones[restore.zone] then zone = restore.zone end
-  local limit = role == "blip" and ctx.plane.blipCapacity or 1000
-  if role == "blip" then
-    -- The network projection fixes the stripe ring of each allocation. Use
-    -- the least populated *free* ring, including when only surge is left.
-    zone, count = nil, nil
-    for n = 0, limit - 1 do
-      local z, name = tostring(1+n%3), role .. "-" .. n
-      local occupancy = p.distribution[z] or 0
-      if p.zones[z] and not ctx.used[name] and (not restore or name == restore.name)
-          and (not count or occupancy < count) then zone, count = z, occupancy end
-    end
-    if not zone then ctx.blocked = "blip: no free fabric allocation in the allowed zones"; return end
-  end
-  for n = 0, limit - 1 do
-    local name = role .. "-" .. n
-    if not ctx.used[name] and (not restore or name == restore.name) and (role == "mortise" or tostring(1+n%3) == zone) then
-      create("instances", {metadata = {name = name}, status = {sequence = reserve(ctx)}, spec = {role = role, pool = key(p.obj),
-        poolUID = p.obj.metadata.uid, template = p.template, zone = zone, revision = ctx.revision,
-        restore = restore, surge = role == "blip" and surplus and not restore or nil,
-        canary = p.old > 0 and p.updated == 0}})
-      if restore then patch("pools", key(p.obj), {status = {restore = null}}) end
-      ctx.used[name] = true
-      p.distribution[zone] = (p.distribution[zone] or 0) + 1
-      return true
-    end
-  end
-  ctx.blocked = role .. ": no free allocation in zone " .. zone
+  local name = free[zone]
+  create("instances", {metadata = {name = name}, status = {sequence = reserve(ctx)}, spec = {role = role, pool = key(p.obj),
+    poolUID = p.obj.metadata.uid, template = p.template, zone = zone, revision = ctx.revision,
+    restore = restore, surge = role == "blip" and surplus and not restore or nil,
+    canary = p.old > 0 and p.updated == 0}})
+  if restore then patch("pools", key(p.obj), {status = {restore = null}}) end
+  ctx.used[name] = true
+  p.distribution[zone] = (p.distribution[zone] or 0) + 1
+  return true
 end
 
 local function pin(entry)

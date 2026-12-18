@@ -4,10 +4,12 @@ function binding(i, vm)
   local s, status = i.spec, i.status or {}
   if not vm then return not status.bindingUID and not status.vmID end
   local spec, st = vm.spec, vm.status or {}
+  if st.phase then
+    if not status.sequence or status.bindingUID ~= vm.metadata.uid or status.vmID ~= st.vmID then return false end
+  elseif status.bindingUID or status.vmID or st.vmID then return false end
   return not vm.metadata.deletionTimestamp and spec.instanceUID == i.metadata.uid
     and spec.poolUID == s.poolUID and spec.pool == s.pool and spec.role == s.role and spec.zone == s.zone
     and spec.owner == s.owner and spec.size == s.template.size and spec.osDisk == s.template.osDisk
-    and status.vmID == st.vmID and (status.bindingUID == vm.metadata.uid or not status.bindingUID and not st.phase)
 end
 
 function bind(i)

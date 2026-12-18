@@ -295,7 +295,7 @@ local function report(vm)
   touch(vm)
 end
 
-local function fleet(tenon, mortise, hosts)
+local function fleet(tenon, mortise, hosts, ordinals)
   for w in pairs(db) do db[w] = {} end
   local release = add("releases", "live", {tenon="a", mortise="b", azurevm="c", blip="d"})
   cp = add("planes", "default", {release="live", blipCapacity=1000, strategy={maxParallel=16}})
@@ -303,7 +303,8 @@ local function fleet(tenon, mortise, hosts)
   for role, n in pairs({tenon=tenon, mortise=mortise, blip=hosts}) do
     local pool = add("pools", role, {role=role, replicas=n, size="size"})
     local artifacts = {[role]=release.spec[role], azurevm=role == "mortise" and "c" or nil}
-    for id = 0, n-1 do
+    for offset = 0, n-1 do
+      local id = role == "tenon" and ordinals and ordinals[offset] or offset
       local name, z = role.."-"..id, tostring(1+id%3)
       local i = add("instances", name, {pool=role, poolUID=pool.metadata.uid, role=role, zone=z,
         revision=release.metadata.uid, template={size="size", release=artifacts}})
@@ -346,10 +347,12 @@ for _, counts in ipairs({{508,3,3}, {500,16,484}, {996,64,999}}) do
 end
 
 local workers = db.pools.mortise
-workers.spec.replicas = 65
-run("default")
-assert(cp.status.phase == "Blocked" and not next(db.actions))
-workers.spec.replicas = 64
+for _, pool in pairs(db.pools) do
+  pool.spec.replicas = pool.spec.replicas + 1
+  run("default")
+  assert(cp.status.phase == "Blocked" and not next(db.actions))
+  pool.spec.replicas = pool.spec.replicas - 1
+end
 
 -- A gap longer than the last committed health grant restarts the join delay,
 -- even when reporters all come back before the controller restarts.
@@ -449,3 +452,41 @@ assert(#list("slots", "slots") == 16)
 for name in pairs(db.slots) do run(name) end
 run("default")
 assert(#list("actions", "actions") == 16 and #list("slots", "slots") == 16)
+
+-- An almost-full storage pool can have its first rack completely occupied
+-- by old instances. Start just one canary in a free rack, and revalidate it
+-- when it becomes the capacity that authorizes the first withdrawal.
+fleet(996, 64, 999, {[4]=996, [5]=999})
+local storage = db.pools.tenon
+storage.spec.size = "larger"
+run("default")
+local canary = "tenon-4"
+assert(db.instances[canary].spec.canary and db.instances[canary].spec.zone == "2")
+run(canary)
+run(canary)
+complete(db.actions[canary])
+run(canary)
+report(db.slots[canary])
+run(canary)
+clock = clock + 16
+renew_all()
+run("default")
+assert(not next(db.actions) and storage.status.updatedReplicas == 0 and storage.status.replicas == 997)
+clock = clock + 14
+prior = prepare("default")
+patch("slots", canary, {status={tenon={ready=false}}})
+assert(not prior.commit())
+run("default")
+assert(not next(db.actions) and storage.status.readyReplicas == 996)
+run(canary)
+report(db.slots[canary])
+run(canary)
+clock = clock + 1
+renew_all()
+clock = clock + 15
+renew_all()
+run("default")
+assert(not next(db.actions), "a lost health interval restarts the doubled canary delay")
+clock = clock + 14
+run("default")
+assert(#list("actions", "actions") == 1 and storage.status.updatedReplicas == 1)
