@@ -465,9 +465,6 @@ def main(directory, port, aggregate_port=None, proxy_port=None):
         return
 
     fixtures(directory)
-    reader = connect('reader')
-    request(reader, '/tenon/cells', status=403)
-    request(reader, widgets, h=cell, status=403)
     request(admin, tenants, registration('bad-cell', cell=3), status=422)
     request(admin, tenants, registration('bad-limit', limits={'objects': -1}), status=422)
     for bad in ({'weight': 65}, {'maxReadsInFlight': 0}, {'maxWritesInFlight': 2**32},
@@ -530,6 +527,9 @@ def main(directory, port, aggregate_port=None, proxy_port=None):
             request(client, prefix + widgets, h=h, status=403)
     request(admin, '/tenants/*' + widgets, status=403)
     request(admin, widgets, h={**scope(ids['alpha']), 'tenon-scope': 'platform'}, status=403)
+    reader = connect('reader')
+    request(reader, '/tenon/cells', status=403)
+    request(reader, widgets, h=cell, status=403)
     request(reader, prefix + '/apis', status=403)
     request(clients['alpha'], prefix + widgets, h=headers, status=403)
 
