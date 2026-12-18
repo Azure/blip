@@ -719,12 +719,10 @@ impl Api {
     fn check_namespace(&self, key: &Key) -> Result<(), ApiError> {
         match self.cache().read().unwrap().namespaces.get(&key.ns) {
             None if !key.ns.is_empty() => Err(ApiError::not_found("namespaces", &key.ns)),
-            Some(ns) if ns["metadata"].get("deletionTimestamp").is_some() => {
-                Err(ApiError::forbidden(format!(
-                    "{} \"{}\" is forbidden: unable to create new content in namespace {} because namespace {} is being terminated",
-                    key.plural, key.name, key.ns, key.ns
-                )))
-            }
+            Some(true) => Err(ApiError::forbidden(format!(
+                "{} \"{}\" is forbidden: unable to create new content in namespace {} because namespace {} is being terminated",
+                key.plural, key.name, key.ns, key.ns
+            ))),
             _ => Ok(()),
         }
     }

@@ -510,9 +510,14 @@ mod rbac {
     #[test]
     fn protected_labels() {
         let all = json!([{"apiGroups":["*"],"resources":["*"],"verbs":["*"]}]);
-        let owner = json!({"metadata":{"name":"owner"},"rules":[],"labelRules":[{"labelKeys":["tier","example.com/*"],"verbs":["set"]}]});
+        let owner = json!({"metadata":{"name":"owner"},"rules":[],"labelRules":[
+            {"labelKeys":["tier"],"verbs":["set"]}, {"labelKeys":["example.com/*"],"verbs":["*"]}
+        ]});
+        let unbound = json!({"metadata":{"name":"unbound"},"rules":[],"labelRules":[
+            {"labelKeys":["reserved"],"verbs":["set"]}
+        ]});
         let rb = Rbac::new(
-            &[role("all", all), owner],
+            &[role("all", all), owner, unbound],
             &[bind("all", "Group", "dev"), bind("owner", "User", "carol")],
         );
         let (alice, carol) = (alice(), id("carol", &["dev"]));
@@ -537,6 +542,7 @@ mod rbac {
         assert!(w(&alice, "create", None, o(json!({"example.org/a":"1"}))).is_ok());
         assert!(w(&alice, "delete", o(json!({"tier":"1"})), None).is_ok());
         assert!(w(&carol, "create", None, o(json!({"tier":"1","example.com/b":"x"}))).is_ok());
+        assert!(w(&carol, "create", None, o(json!({"reserved":"1"}))).is_err());
         assert!(w(&carol, "update", o(json!({"tier":"1"})), o(json!({}))).is_ok());
         // label rights alone grant no verbs
         assert!(w(&id("carol", &[]), "create", None, o(json!({"tier":"1"}))).is_err());

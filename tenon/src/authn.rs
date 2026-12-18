@@ -553,9 +553,7 @@ pub mod authz {
 
     struct Role {
         rules: Vec<Rule>,
-        /// Keys named by any label rule (protected for everyone).
-        protected: Vec<String>,
-        /// Keys this role may set.
+        /// Valid label rules grant only `set` or `*`, so every protected key is a grant.
         label_keys: Vec<String>,
     }
 
@@ -695,7 +693,7 @@ pub mod authz {
     }
 
     fn parse_role(r: &Value) -> Role {
-        let label_rules = || r["labelRules"].as_array().into_iter().flatten();
+        let label_rules = r["labelRules"].as_array().into_iter().flatten();
         let rules = r["rules"].as_array().into_iter().flatten();
         Role {
             rules: (rules.map(|x| Rule {
@@ -711,10 +709,7 @@ pub mod authz {
                     .collect(),
             }))
             .collect(),
-            protected: label_rules().flat_map(|lr| strs(lr, "labelKeys")).collect(),
-            label_keys: (label_rules().filter(|lr| has(&strs(lr, "verbs"), "set")))
-                .flat_map(|lr| strs(lr, "labelKeys"))
-                .collect(),
+            label_keys: label_rules.flat_map(|lr| strs(lr, "labelKeys")).collect(),
         }
     }
 
@@ -733,18 +728,21 @@ pub mod authz {
     }
 
     impl Rbac {
-        pub fn new(roles: &[Value], bindings: &[Value]) -> Rbac {
+        pub fn new<'a>(
+            roles: impl IntoIterator<Item = &'a Value>,
+            bindings: impl IntoIterator<Item = &'a Value>,
+        ) -> Rbac {
             let mut by_name: HashMap<String, Arc<Role>> = HashMap::new();
             let mut protected = Vec::new();
-            for r in roles.iter().filter(|r| validate_role(r).is_ok()) {
+            for r in roles.into_iter().filter(|r| validate_role(r).is_ok()) {
                 let role = parse_role(r);
-                protected.extend(role.protected.iter().cloned());
+                protected.extend(role.label_keys.iter().cloned());
                 let name = r["metadata"]["name"].as_str().unwrap_or_default();
                 by_name.insert(name.to_string(), Arc::new(role));
             }
             let mut by_user = Bindings::new();
             let mut by_group = Bindings::new();
-            for b in bindings.iter().filter(|b| validate_binding(b).is_ok()) {
+            for b in bindings.into_iter().filter(|b| validate_binding(b).is_ok()) {
                 let Some(role) = by_name.get(b["roleRef"]["name"].as_str().unwrap_or_default())
                 else {
                     continue;
@@ -819,7 +817,7 @@ pub mod authz {
                 _ => return Ok(grant.sel.clone()),
             };
             if !role.rules.iter().all(|b| rules().any(|a| covers(a, b)))
-                || !role.protected.iter().all(|k| may_set(k))
+                || !role.label_keys.iter().all(|k| may_set(k))
             {
                 return deny("cannot grant permissions it does not hold (escalation)".into());
             }

@@ -53,7 +53,7 @@ async fn early_metadata_is_adopted_and_a_reset_clears_stale_work() {
     publish(&cache, &root, &queue, 5, Some(&changes));
     assert!(!root.read().unwrap().tenants.contains_key("uid"));
     let space = child(&root, "uid");
-    assert!(space.read().unwrap().namespaces.contains_key("n"));
+    assert_eq!(space.read().unwrap().namespaces.get("n"), Some(&true));
     let job = tokio::time::timeout(Duration::from_secs(1), queue.next()).await.unwrap();
     publish(&Cache::default(), &root, &queue, 10, None);
     queue.complete(job, Some(Duration::ZERO));
@@ -395,7 +395,7 @@ async fn tenant_cleanup_resumes_in_its_cell() {
     let mut tasks = JoinSet::new();
     let (root, mut rx) = start(&mut tasks, &platform, 0, None, None).await;
     let (local, _) = start(&mut tasks, &store, 1, Some(root.clone()), None).await;
-    assert!(root.read().unwrap().terminating.contains_key(uid));
+    assert_eq!(root.read().unwrap().terminating.get(uid), Some(&1));
     assert!(!root.read().unwrap().tenants.contains_key(uid));
     assert!(local.read().unwrap().tenants.contains_key(uid));
     spawn_tenant_controller(

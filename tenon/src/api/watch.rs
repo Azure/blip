@@ -2143,12 +2143,14 @@ pub(super) mod cache {
         pub registry: Option<watch::Sender<Arc<Registry>>>,
         inflight: Option<crate::api::fair::Classes>,
         storage: node::StorageGates,
-        pub terminating: Arc<HashMap<String, Value>>,
+        /// Terminating tenant UID to serving cell, for cleanup after registry removal.
+        pub terminating: HashMap<String, u32>,
         pub registry_rev: u64,
         pub resources: Arc<Vec<Arc<Resource>>>,
         pub rbac: Arc<Rbac>,
         pub(super) rbac_changed: Arc<Notify>,
-        pub namespaces: Arc<HashMap<String, Value>>,
+        /// An entry means the namespace exists; true fences new content during deletion.
+        pub namespaces: HashMap<String, bool>,
         /// Revision of the newest change to these objects (a forward's `auth_rev`).
         pub rev: u64,
         // Only the platform owns the other cell roots and the tenant work queue.
@@ -2269,8 +2271,8 @@ pub(super) mod cache {
     fn attach(platform: &Shared, cell: u32, local: &Shared) {
         let mut root = platform.write().unwrap();
         root.cells.insert(cell, local.clone());
-        for (uid, o) in root.terminating.iter() {
-            if tenant_cell(o) == cell {
+        for (uid, &owner) in &root.terminating {
+            if owner == cell {
                 child(local, uid);
             }
         }
@@ -2315,11 +2317,10 @@ pub(super) mod cache {
                     .for_each(configure);
             }
         }
-        let Snapshot { cells, tenant_gc, terminating: ending, .. } = &mut *root;
+        let Snapshot { cells, tenant_gc, terminating: pending, .. } = &mut *root;
         let queues = tenant_gc.as_ref().unwrap();
         let queue =
             |uid: &str| &queues[xxhash_rust::xxh3::xxh3_64(uid.as_bytes()) as usize % queues.len()];
-        let pending = Arc::make_mut(ending);
         let mut updates = Vec::new();
         let mut change = |uid: &str, cell: u32, add: bool| {
             let local = if cell == 0 { Some(shared) } else { cells.get(&cell) };
@@ -2329,15 +2330,13 @@ pub(super) mod cache {
         };
         if let Some(changed) = changed {
             for (uid, name) in &changed.tenants {
-                let before = old
-                    .tenants
-                    .get(uid)
-                    .map(|t| t.cell)
-                    .or_else(|| pending.get(uid).map(tenant_cell));
+                let before =
+                    old.tenants.get(uid).map(|t| t.cell).or_else(|| pending.get(uid).copied());
                 let now = get(uid, name);
                 if let Some(o) = now.filter(|o| terminating(o)) {
-                    if pending.insert(uid.clone(), o.clone()).is_none() {
-                        change(uid, tenant_cell(o), true);
+                    let cell = tenant_cell(o);
+                    if pending.insert(uid.clone(), cell).is_none() {
+                        change(uid, cell, true);
                     }
                     queue(uid).track("", obj::TENANT_TYPE, o);
                 } else if pending.remove(uid).is_some() {
@@ -2356,7 +2355,7 @@ pub(super) mod cache {
             let prior = std::mem::take(pending);
             for o in each().filter(|o| terminating(o)) {
                 if let Some(uid) = o["metadata"]["uid"].as_str() {
-                    pending.insert(uid.to_owned(), o.clone());
+                    pending.insert(uid.to_owned(), tenant_cell(o));
                     queue(uid).track("", obj::TENANT_TYPE, o);
                 }
             }
@@ -2364,14 +2363,14 @@ pub(super) mod cache {
                 .tenants
                 .iter()
                 .map(|(u, t)| (u, t.cell))
-                .chain(prior.iter().map(|(u, o)| (u, tenant_cell(o))))
+                .chain(prior.iter().map(|(u, &cell)| (u, cell)))
             {
                 if !registry.tenants.contains_key(uid) && !pending.contains_key(uid) {
                     change(uid, cell, false);
                 }
             }
-            for (uid, o) in pending.iter() {
-                change(uid, tenant_cell(o), true);
+            for (uid, &cell) in pending.iter() {
+                change(uid, cell, true);
             }
         }
         root.registry_rev = rev;
@@ -2474,9 +2473,8 @@ pub(super) mod cache {
             }
         }
         let rbac = changed.is_none_or(|c| c.rbac).then(|| {
-            let roles: Vec<Value> = each(obj::ROLE_TYPE).map(|(_, o)| o.clone()).collect();
-            let bindings: Vec<Value> = each(obj::BINDING_TYPE).map(|(_, o)| o.clone()).collect();
-            Arc::new(Rbac::new(&roles, &bindings))
+            let objects = |t| each(t).map(|(_, o)| o);
+            Arc::new(Rbac::new(objects(obj::ROLE_TYPE), objects(obj::BINDING_TYPE)))
         });
         let mut cur = shared.write().unwrap();
         cur.rev = rev;
@@ -2506,28 +2504,25 @@ pub(super) mod cache {
                 queue.track(uid, obj::TRD_TYPE, o);
             }
         }
+        let namespaces = cache.get(obj::NAMESPACE_TYPE);
+        let track = |o: &Value| {
+            queue.track(uid, obj::NAMESPACE_TYPE, o);
+            o["metadata"].get("deletionTimestamp").is_some()
+        };
         if let Some(c) = changed {
             for name in &c.namespaces {
-                let ns = Arc::make_mut(&mut cur.namespaces);
-                if let Some((_, o)) = cache.get(obj::NAMESPACE_TYPE).and_then(|m| m.get(name)) {
-                    ns.insert(name.clone(), o.clone());
-                    queue.track(uid, obj::NAMESPACE_TYPE, o);
+                if let Some((_, o)) = namespaces.and_then(|m| m.get(name)) {
+                    cur.namespaces.insert(name.clone(), track(o));
                 } else {
-                    ns.remove(name);
+                    cur.namespaces.remove(name);
                 }
             }
         } else {
-            cur.namespaces = Arc::new(
-                cache
-                    .get(obj::NAMESPACE_TYPE)
-                    .into_iter()
-                    .flatten()
-                    .map(|(name, (_, o))| (name.clone(), o.clone()))
-                    .collect(),
-            );
-            for o in cur.namespaces.values() {
-                queue.track(uid, obj::NAMESPACE_TYPE, o);
-            }
+            cur.namespaces = namespaces
+                .into_iter()
+                .flatten()
+                .map(|(name, (_, o))| (name.clone(), track(o)))
+                .collect();
         }
     }
 
