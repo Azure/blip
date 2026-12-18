@@ -14,6 +14,17 @@ pub(super) enum State {
     Local(Dev),
 }
 
+impl State {
+    pub(super) fn destination(&self) -> Option<&Dev> {
+        match self {
+            Self::Fresh => None,
+            Self::Preparing(d) | Self::Copying(d, _) | Self::Finishing(d, _) | Self::Local(d) => {
+                Some(d)
+            }
+        }
+    }
+}
+
 fn fingerprint(d: &Dev) -> String {
     crate::hex(digest(&SHA256, d.record().as_bytes()).as_ref())
 }

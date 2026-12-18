@@ -3,6 +3,7 @@
 //! a Snapshot in the same format, it is an instant copy-on-write thin snapshot; into another
 //! format, it is rewritten with a key of its own, and usable while that happens.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -77,35 +78,12 @@ pub struct Volumes {
     pub snapshots: Arc<Informer<Snapshot>>,
 }
 
-fn readable_phase(host: &Value, complete_only: bool) -> bool {
-    host["phase"] == "Ready" || (!complete_only && host["phase"] == "Hydrating")
-}
-
-// Snapshot status and live views can outlast the disk backing a stripe.
-fn stripe_pool<'a>(host: &Value, pools: &'a [String], complete_only: bool) -> Option<&'a String> {
-    if !readable_phase(host, complete_only) {
-        return None;
-    }
-    pools.iter().find(|uid| host["shardPool"] == **uid)
-}
-
-fn stripe_backing(
-    thin: &Thin,
-    s: &Snapshot,
-    node: &str,
-    pools: &[String],
-    complete_only: bool,
-) -> Option<String> {
-    let pool = stripe_pool(&s.status["hosts"][node], pools, complete_only)?;
-    (!complete_only || crate::stripe::complete_reader(thin, s, node, pool)).then(|| pool.clone())
-}
-
 impl Reconciler for Volumes {
     type Obj = Volume;
     const LABEL: &'static str = "operation=\"volume\"";
 
     async fn reconcile(&self, v: &Volume) -> Result<Value, String> {
-        let (s, uid) = (&v.spec, v.metadata.uid.clone());
+        let s = &v.spec;
         if s.snapshot.is_empty() == (s.size_gib == 0) {
             return Err("spec needs exactly one of snapshot and sizeGiB".into());
         }
@@ -117,296 +95,21 @@ impl Reconciler for Volumes {
         if s.snapshot.is_empty() {
             format.check_size(s.size_gib)?;
         }
-        let key = (v.metadata.namespace.clone(), s.snapshot.clone());
-        let snap = self.snapshots.get(&key).filter(|s| s.matches_volume(v));
-        let complete_only = self.complete_only;
-        let missing_origin =
-            snap.is_none() && v.metadata.annotations.contains_key(snapshot::SNAPSHOT_UID);
-        let provisioned = !v.status["sizeGiB"].is_null();
-        let pools: Vec<_> = (self.pools.keys().into_iter())
-            .filter_map(|k| self.pools.get(&k))
-            .filter(|p| p.metadata.labels.get(crate::NODE) == Some(&self.node))
-            .filter(|p| p.metadata.deletion_timestamp.is_empty())
-            .filter(|p| p.status["phase"] == "Ready")
-            .filter(|p| self.thin.verified(&p.metadata.uid))
-            .map(|p| p.metadata.uid.clone())
-            .collect();
-        let stripe = snap
-            .as_ref()
-            .filter(|s| s.spec.striping.is_some())
-            .map(|s| {
-                let id = &s.metadata.uid;
-                let view = cache::view(&cache::id(id, &self.node));
-                // A new Snapshot must not inherit a live clone's dependency. Finish
-                // localizing first, including for an on-demand disk saved on release.
-                let demand = s.on_demand()
-                    && s.metadata.deletion_timestamp.is_empty()
-                    && !self
-                        .snapshots
-                        .keys()
-                        .into_iter()
-                        .filter(|k| k.0 == v.metadata.namespace)
-                        .filter_map(|k| self.snapshots.get(&k))
-                        .any(|child| crate::capture(&child) == v.metadata.name);
-                (s.clone(), path(&view), demand)
-            });
-        let parent_uid = snap.as_ref().map(|s| s.metadata.uid.clone());
-        let source = (!s.snapshot.is_empty()).then(|| {
-            let ancestors = snap
-                .as_ref()
-                .map(|s| snapshot::ancestors(s))
-                .unwrap_or_default();
-            let state = snap.map(|s| snapshot::state(&s.metadata.uid));
-            (state, [vec![s.snapshot.clone()], ancestors].concat())
-        });
-        let (size, what) = (s.size_gib, s.snapshot.clone());
-        let node = self.node.clone();
+        let (pools, snapshots) = (self.pools.clone(), self.snapshots.clone());
+        let (node, complete_only) = (self.node.clone(), self.complete_only);
+        let v = v.clone();
         blocking(&self.thin, move |thin| {
-            let pending = |m: String| Ok(json!({"phase": "Pending", "message": m}));
-            let up = |pool: &str| {
-                pools.iter().any(|uid| uid == pool) && Path::new(&pool::device(pool)).exists()
-            };
-            let (name, top) = (format!("volume-{uid}"), format!("blip-{uid}"));
-            let clone = format!("{name}.clone");
-            let current = state::load(thin, &name)?;
-            let metadata = match &current {
-                State::Fresh | State::Preparing(_) if provisioned || thin::mapped(&top)? => {
-                    return Err(format!("missing device {name}"));
-                }
-                State::Fresh => None,
-                State::Preparing(d)
-                | State::Local(d)
-                | State::Copying(d, _)
-                | State::Finishing(d, _)
-                    if !up(&d.pool) =>
-                {
-                    return pending("waiting for the disk pool".into());
-                }
-                State::Preparing(_) => {
-                    close_seed(&top)?;
-                    thin.delete(&clone)?;
-                    thin.delete(&format!("{name}.new"))?;
-                    None
-                }
-                State::Local(d) | State::Copying(d, _) | State::Finishing(d, _)
-                    if d.format != format =>
-                {
-                    return Err("format cannot change".into());
-                }
-                State::Copying(_, c) => Some(c),
-                State::Finishing(d, c) => {
-                    finish(thin, &name, &top, d, c)?;
-                    None
-                }
-                State::Local(_) => None,
-            };
-            // Same-format striped clones keep the parent's key so unchanged
-            // raw chunks remain comparable even after a dm-clone rewrite.
-            let start = |source: Dev, parent: Option<(&str, Parent)>| {
-                let mut d = Dev {
-                    pool: source.pool.clone(),
-                    gib: source.gib,
-                    format: format.clone(),
-                    key: crypt::key(&format),
-                    ..Dev::default()
-                };
-                if let Some((id, p)) = &parent {
-                    d.info = format!("stripe:{id}");
-                    d.key = p.dev.key.clone();
-                } else if let Some(id) = &parent_uid {
-                    d.info = format!("parent:{id}");
-                }
-                let c = Dev {
-                    id: 0,
-                    gib: 1,
-                    ..source
-                };
-                let partial = match (&parent, &stripe) {
-                    (Some((_, p)), Some((s, view, true)))
-                        if s.status["hosts"][&node]["shardPool"] == d.pool
-                            && s.status["encrypted"] == false
-                            && s.status["integrity"] == "" =>
-                    {
-                        Some((p, view.as_str()))
-                    }
-                    _ => None,
-                };
-                start_clone(thin, &name, &top, &d, &c, partial)
-            };
-            // A rewrite materializes even the holes. Include space for tags
-            // and the journal, and keep the clone metadata with its destination.
-            // This is a placement check, not a reservation against other writers.
-            let destination = |gib, rewrite| -> Result<_, String> {
-                format.check_size(gib)?;
-                let mib = if rewrite { format.raw(gib) >> 11 } else { 1 };
-                Ok(thin.pick_with_space(&pools, mib))
-            };
-            let mut source_pool = None;
-            // Made once; later changes to the Snapshot do not affect it.
-            'make: {
-                if matches!(current, State::Local(_) | State::Finishing(..)) {
-                    break 'make;
-                }
-                if missing_origin {
-                    return Err(format!("pinned Snapshot {what} is gone"));
-                }
-                let mut demand = false;
-                let (from, message) = match &source {
-                    None => {
-                        let zero = needs_zeroing(&format, size, &current)?;
-                        if metadata.is_none() {
-                            let Some(pool) = destination(size, zero)? else {
-                                return pending("waiting for disk pool space".into());
-                            };
-                            let mut d = Dev {
-                                pool,
-                                gib: size,
-                                key: "-".into(),
-                                ..Dev::default()
-                            };
-                            if !zero {
-                                state::create_local(thin, &name, &d, None, None)?;
-                                break 'make;
-                            }
-                            d.info = "zeros".into();
-                            start(d, None)?;
-                        }
-                        let from = format!("{top}-src");
-                        crypt::open(&[(from.clone(), format!("0 {} zero", size << 21))], true)?;
-                        (from, "writing zeros".to_string())
-                    }
-                    Some(_) if stripe.is_some() => {
-                        let (s, view, lazy) = stripe.as_ref().unwrap();
-                        if complete_only {
-                            s.check_complete_reader()?;
-                        }
-                        let id = &s.metadata.uid;
-                        let info = format!("stripe-{id}");
-                        if let Some(c) = metadata
-                            && c.info != info
-                        {
-                            return Err("striped Snapshot cannot change".into());
-                        }
-                        source_pool = stripe_backing(thin, s, &node, &pools, complete_only);
-                        if source_pool.is_none()
-                            || !Path::new(view).exists()
-                            || (!s.metadata.deletion_timestamp.is_empty() && metadata.is_none())
-                        {
-                            return pending(format!("waiting for striped snapshot {what}"));
-                        }
-                        if metadata.is_none() {
-                            let gib = s.status["sizeGiB"].as_u64().ok_or("missing stripe size")?;
-                            let parent = Parent::open(thin, id, &node, gib, &format);
-                            if let Some(p) = &parent
-                                && p.full()
-                            {
-                                p.fork(thin, &name, format!("stripe:{id}"))?;
-                                break 'make;
-                            }
-                            let Some(pool) = destination(gib, !*lazy)? else {
-                                return pending("waiting for disk pool space".into());
-                            };
-                            // The shared view already decodes the source.
-                            start(
-                                Dev {
-                                    pool,
-                                    gib,
-                                    key: "-".into(),
-                                    info,
-                                    ..Dev::default()
-                                },
-                                parent.map(|p| (id.as_str(), p)),
-                            )?;
-                        }
-                        demand = *lazy;
-                        (view.clone(), format!("copying striped snapshot {what}"))
-                    }
-                    Some((state, ancestors)) => {
-                        if metadata.is_some_and(|c| c.info.starts_with("stripe-")) {
-                            return Err("striped Snapshot is gone".into());
-                        }
-                        let waiting =
-                            || pending(format!("waiting for snapshot {what} on this host"));
-                        let Some(state) = state else { return waiting() };
-                        let Some(d) = thin.checked(state)? else {
-                            return waiting();
-                        };
-                        // E.g. after a reboot, until the pool is back.
-                        if !up(&d.pool) {
-                            return pending("waiting for the disk pool".into());
-                        }
-                        if metadata.is_some_and(|c| {
-                            c.info != *state || c.format != d.format || c.key != d.key
-                        }) {
-                            return Err("clone source cannot change".into());
-                        }
-                        if metadata.is_none() && d.format == format {
-                            let mut ancestors = ancestors.clone();
-                            ancestors.truncate(ANCESTORS);
-                            let info = format!(
-                                "parent:{} {}",
-                                parent_uid.as_ref().unwrap(),
-                                ancestors.join(" ")
-                            );
-                            state::create_local(
-                                thin,
-                                &name,
-                                &Dev { info, ..d },
-                                Some(state),
-                                None,
-                            )?;
-                            break 'make;
-                        }
-                        source_pool = Some(d.pool.clone());
-                        if metadata.is_none() {
-                            let Some(pool) = destination(d.gib, true)? else {
-                                return pending("waiting for disk pool space".into());
-                            };
-                            snapshot::start_rewrite(thin, state, d, |d| {
-                                start(
-                                    Dev {
-                                        pool,
-                                        info: state.clone(),
-                                        ..d
-                                    },
-                                    None,
-                                )
-                            })?;
-                        }
-                        let from = format!("{top}-src-raw");
-                        thin.activate(&from, state)?;
-                        (from, format!("copying snapshot {what}"))
-                    }
-                };
-                let src = if stripe.is_some() { from } else { path(&from) };
-                let start = std::time::Instant::now();
-                let (copied, d) = hydrate(thin, &name, &uid, &src, demand)?;
-                tenon_client::metrics::observe(
-                    "blip_volume_hydrate_duration_seconds",
-                    "",
-                    start.elapsed(),
-                );
-                if copied < 100 {
-                    if !writable_ready(thin, &d.pool, source_pool.as_deref()) {
-                        return pending("waiting for the disk pool".into());
-                    }
-                    let mut st = status(&d, "Copying", copied, &message);
-                    if let Some((s, ..)) = &stripe {
-                        st["snapshotUID"] = s.metadata.uid.clone().into();
-                        st["demand"] = demand.into();
-                    }
-                    return Ok(st);
-                }
+            Disk {
+                thin,
+                pools: &pools,
+                snapshots: &snapshots,
+                node: &node,
+                complete_only,
+                name: format!("volume-{}", v.metadata.uid),
+                top: format!("blip-{}", v.metadata.uid),
+                format,
             }
-            let d = state::capture(thin, &name)?.ok_or(format!("incomplete device {name}"))?;
-            if !up(&d.pool) {
-                return pending("waiting for the disk pool".into());
-            }
-            thin.activate_volume(&d, &top)?;
-            if !writable_ready(thin, &d.pool, None) {
-                return pending("waiting for the disk pool".into());
-            }
-            Ok(status(&d, "Ready", 100, ""))
+            .reconcile(&v)
         })
         .await
     }
@@ -432,10 +135,417 @@ impl Reconciler for Volumes {
     }
 }
 
+const WAIT_POOL: &str = "waiting for the disk pool";
+const WAIT_SPACE: &str = "waiting for disk pool space";
+
+fn pending(message: impl AsRef<str>) -> Value {
+    json!({"phase": "Pending", "message": message.as_ref()})
+}
+
+/// One blocking reconcile. The informer handles are live, but no watch or
+/// capacity lock is held during device operations.
+struct Disk<'a> {
+    thin: &'a Thin,
+    pools: &'a Informer<DiskPool>,
+    snapshots: &'a Informer<Snapshot>,
+    node: &'a str,
+    complete_only: bool,
+    name: String,
+    top: String,
+    format: Format,
+}
+
+impl Disk<'_> {
+    fn reconcile(&self, v: &Volume) -> Result<Value, String> {
+        let current = state::load(self.thin, &self.name)?;
+        if matches!(current, State::Fresh | State::Preparing(_))
+            && (!v.status["sizeGiB"].is_null() || thin::mapped(&self.top)?)
+        {
+            return Err(format!("missing device {}", self.name));
+        }
+        if let Some(d) = current.destination() {
+            if !self.up(&d.pool)? {
+                return Ok(pending(WAIT_POOL));
+            }
+            if !matches!(current, State::Preparing(_)) && d.format != self.format {
+                return Err("format cannot change".into());
+            }
+        }
+        // After the flush barrier the source can already be gone. Neither
+        // promotion nor ordinary activation needs a Snapshot lookup.
+        match current {
+            State::Local(d) => self.activate(&d),
+            State::Finishing(d, c) => self.finish(&d, &c),
+            State::Copying(d, c) => self.provision(v, Some((&d, &c))),
+            State::Fresh => self.provision(v, None),
+            State::Preparing(_) => {
+                close_seed(&self.top)?;
+                self.thin.delete(&format!("{}.clone", self.name))?;
+                self.thin.delete(&format!("{}.new", self.name))?;
+                self.provision(v, None)
+            }
+        }
+    }
+
+    fn activate(&self, d: &Dev) -> Result<Value, String> {
+        self.thin.activate_volume(d, &self.top)?;
+        if !writable_ready(self.thin, &d.pool, None) {
+            return Ok(pending(WAIT_POOL));
+        }
+        Ok(status(d, "Ready", 100, ""))
+    }
+
+    // Re-read after publication or promotion. A staged destination or a
+    // surviving metadata record is never enough to publish Ready.
+    fn published(&self) -> Result<Value, String> {
+        let d = state::capture(self.thin, &self.name)?
+            .ok_or_else(|| format!("incomplete device {}", self.name))?;
+        if !self.up(&d.pool)? {
+            return Ok(pending(WAIT_POOL));
+        }
+        self.activate(&d)
+    }
+
+    fn ready_pools(&self) -> Vec<String> {
+        let mut keys = HashMap::new();
+        let mut pools = Vec::new();
+        for key in self.pools.keys() {
+            if let Some(p) = self.pools.get(&key) {
+                keys.insert(p.metadata.uid.clone(), key);
+                if ready_here(&p, self.node) {
+                    pools.push(p.metadata.uid.clone());
+                }
+            }
+        }
+        std::mem::swap(&mut *self.thin.pool_keys.lock().unwrap(), &mut keys);
+        pools
+    }
+
+    // The hint saves an inventory scan for an existing disk, never a UID,
+    // assignment, readiness or probe check. Names can be reused.
+    fn ready_pool(&self, uid: &str) -> bool {
+        if !self.thin.verified(uid) {
+            return false;
+        }
+        let key = self.thin.pool_keys.lock().unwrap().get(uid).cloned();
+        match key {
+            Some(key) => self
+                .pools
+                .get(&key)
+                .is_some_and(|p| p.metadata.uid == uid && ready_here(&p, self.node)),
+            None => self.ready_pools().iter().any(|p| p == uid),
+        }
+    }
+
+    fn up(&self, uid: &str) -> Result<bool, String> {
+        Ok(self.ready_pool(uid)
+            && Path::new(&pool::device(uid))
+                .try_exists()
+                .map_err(|e| format!("pool {uid}: {e}"))?)
+    }
+
+    // A rewrite materializes even the holes. Include space for tags and the
+    // journal. This is a placement check, not a reservation against other writers.
+    fn destination(&self, gib: u64, rewrite: bool) -> Result<Option<Dev>, String> {
+        self.format.check_size(gib)?;
+        let mib = if rewrite {
+            self.format.raw(gib) >> 11
+        } else {
+            1
+        };
+        Ok(self
+            .thin
+            .pick_with_space(&self.ready_pools(), mib)
+            .map(|pool| Dev {
+                pool,
+                gib,
+                format: self.format.clone(),
+                key: crypt::key(&self.format),
+                ..Dev::default()
+            }))
+    }
+
+    fn provision(&self, v: &Volume, copying: Option<(&Dev, &Dev)>) -> Result<Value, String> {
+        let what = &v.spec.snapshot;
+        let snap = if what.is_empty() {
+            None
+        } else {
+            self.snapshots
+                .get(&(v.metadata.namespace.clone(), what.clone()))
+                .filter(|s| s.matches_volume(v))
+        };
+        if snap.is_none() && v.metadata.annotations.contains_key(snapshot::SNAPSHOT_UID) {
+            return Err(format!("pinned Snapshot {what} is gone"));
+        }
+        if what.is_empty() {
+            return self.blank(v.spec.size_gib, copying);
+        }
+        if let Some(s) = snap.as_deref().filter(|s| s.spec.striping.is_some()) {
+            return self.striped(v, s, copying);
+        }
+        if copying.is_some_and(|(_, c)| c.info.starts_with("stripe-")) {
+            return Err("striped Snapshot is gone".into());
+        }
+        let Some(s) = snap else {
+            return Ok(wait_snapshot(what));
+        };
+        self.mirrored(&s, copying)
+    }
+
+    fn mirrored(&self, s: &Snapshot, copying: Option<(&Dev, &Dev)>) -> Result<Value, String> {
+        let what = &s.metadata.name;
+        let origin = snapshot::state(&s.metadata.uid);
+        let Some(source) = self.thin.checked(&origin)? else {
+            return Ok(wait_snapshot(what));
+        };
+        if !self.up(&source.pool)? {
+            return Ok(pending(WAIT_POOL));
+        }
+        if let Some((d, c)) = copying {
+            if c.info != origin
+                || c.format != source.format
+                || c.key != source.key
+                || d.gib != source.gib
+            {
+                return Err("clone source cannot change".into());
+            }
+        } else if source.format == self.format {
+            let d = Dev {
+                info: fork_info(s),
+                ..source
+            };
+            state::create_local(self.thin, &self.name, &d, Some(&origin), None)?;
+            return self.published();
+        } else {
+            let Some(mut d) = self.destination(source.gib, true)? else {
+                return Ok(pending(WAIT_SPACE));
+            };
+            d.info = format!("parent:{}", s.metadata.uid);
+            // Only the publication of the dependency must serialize with the
+            // Snapshot finalizer, not placement, activation or hydration.
+            snapshot::start_rewrite(self.thin, &origin, source.clone(), |src| {
+                let c = Dev {
+                    id: 0,
+                    pool: d.pool.clone(),
+                    gib: 1,
+                    info: origin.clone(),
+                    ..src
+                };
+                start_clone(self.thin, &self.name, &self.top, &d, &c, None)
+            })?;
+        }
+        let from = format!("{}-src-raw", self.top);
+        self.thin.activate_checked(&from, &origin, &source)?;
+        self.copy(
+            copying,
+            &path(&from),
+            Some(&source.pool),
+            false,
+            &format!("copying snapshot {what}"),
+        )
+    }
+
+    fn blank(&self, size: u64, copying: Option<(&Dev, &Dev)>) -> Result<Value, String> {
+        let zero = needs_zeroing(&self.format, size, copying)?;
+        if copying.is_none() {
+            let Some(d) = self.destination(size, zero)? else {
+                return Ok(pending(WAIT_SPACE));
+            };
+            if !zero {
+                state::create_local(self.thin, &self.name, &d, None, None)?;
+                return self.published();
+            }
+            let c = metadata(&d, "zeros".into());
+            start_clone(self.thin, &self.name, &self.top, &d, &c, None)?;
+        }
+        let from = format!("{}-src", self.top);
+        crypt::open(&[(from.clone(), format!("0 {} zero", size << 21))], true)?;
+        self.copy(copying, &path(&from), None, false, "writing zeros")
+    }
+
+    fn striped(
+        &self,
+        v: &Volume,
+        s: &Snapshot,
+        copying: Option<(&Dev, &Dev)>,
+    ) -> Result<Value, String> {
+        if self.complete_only {
+            s.check_complete_reader()?;
+        }
+        let id = &s.metadata.uid;
+        let info = format!("stripe-{id}");
+        if copying.is_some_and(|(_, c)| c.info != info) {
+            return Err("striped Snapshot cannot change".into());
+        }
+        let what = &v.spec.snapshot;
+        let waiting = || pending(format!("waiting for striped snapshot {what}"));
+        let host = &s.status["hosts"][self.node];
+        let Some(pool) = stripe_pool(host, self.complete_only, |uid| self.ready_pool(uid)) else {
+            return Ok(waiting());
+        };
+        let view = cache::view(&cache::id(id, self.node));
+        let deleting = !s.metadata.deletion_timestamp.is_empty();
+        if (deleting && copying.is_none())
+            || !thin::mapped(&view)?
+            || (self.complete_only
+                && !crate::stripe::complete_reader(self.thin, s, self.node, pool))
+        {
+            return Ok(waiting());
+        }
+        let view = path(&view);
+        // A capture must not inherit a live clone's dependency. Only an
+        // on-demand clone that actually needs the view has to look for one.
+        let demand = || {
+            s.on_demand()
+                && !deleting
+                && !self
+                    .snapshots
+                    .keys()
+                    .into_iter()
+                    .filter(|k| k.0 == v.metadata.namespace)
+                    .filter_map(|k| self.snapshots.get(&k))
+                    .any(|child| crate::capture(&child) == v.metadata.name)
+        };
+        let lazy = if copying.is_some() {
+            demand()
+        } else {
+            let gib = s.status["sizeGiB"].as_u64().ok_or("missing stripe size")?;
+            let parent = Parent::open(self.thin, id, self.node, gib, &self.format);
+            if let Some(p) = &parent
+                && p.full()
+            {
+                p.fork(self.thin, &self.name, format!("stripe:{id}"))?;
+                return self.published();
+            }
+            let lazy = demand();
+            let Some(mut d) = self.destination(gib, !lazy)? else {
+                return Ok(pending(WAIT_SPACE));
+            };
+            // Same-format clones keep the parent's key so raw chunks remain comparable.
+            if let Some(p) = &parent {
+                d.info = format!("stripe:{id}");
+                d.key = p.dev.key.clone();
+            } else {
+                d.info = format!("parent:{id}");
+            }
+            let partial = parent
+                .as_ref()
+                .filter(|_| {
+                    lazy && pool == d.pool
+                        && s.status["encrypted"] == false
+                        && s.status["integrity"] == ""
+                })
+                .map(|p| (p, view.as_str()));
+            // The shared view already decodes the source.
+            let c = metadata(&d, info);
+            start_clone(self.thin, &self.name, &self.top, &d, &c, partial)?;
+            lazy
+        };
+        self.copy(
+            copying,
+            &view,
+            Some(pool),
+            lazy,
+            &format!("copying striped snapshot {what}"),
+        )
+    }
+
+    fn copy(
+        &self,
+        copying: Option<(&Dev, &Dev)>,
+        from: &str,
+        source_pool: Option<&str>,
+        demand: bool,
+        message: &str,
+    ) -> Result<Value, String> {
+        // A fresh clone must cross the same sealed publication boundary as a
+        // recovered clone. Never hydrate directly from the requested records.
+        let published;
+        let (d, c) = match copying {
+            Some(pair) => pair,
+            None => {
+                published = state::load(self.thin, &self.name)?;
+                let State::Copying(d, c) = &published else {
+                    return Err(format!("no device {}", self.name));
+                };
+                (d, c)
+            }
+        };
+        let start = std::time::Instant::now();
+        let copied = self.hydrate(d, c, from, demand)?;
+        tenon_client::metrics::observe("blip_volume_hydrate_duration_seconds", "", start.elapsed());
+        if copied == 100 {
+            state::flushed(self.thin, &self.name, d, c)?;
+            return self.finish(d, c);
+        }
+        if !writable_ready(self.thin, &d.pool, source_pool) {
+            return Ok(pending(WAIT_POOL));
+        }
+        let mut st = status(d, "Copying", copied, message);
+        if let Some(uid) = c.info.strip_prefix("stripe-") {
+            st["snapshotUID"] = uid.into();
+            st["demand"] = demand.into();
+        }
+        Ok(st)
+    }
+}
+
+fn wait_snapshot(what: &str) -> Value {
+    pending(format!("waiting for snapshot {what} on this host"))
+}
+
+fn ready_here(p: &DiskPool, node: &str) -> bool {
+    p.metadata
+        .labels
+        .get(crate::NODE)
+        .is_some_and(|n| n == node)
+        && p.metadata.deletion_timestamp.is_empty()
+        && p.status["phase"] == "Ready"
+}
+
+// Snapshot status and live views can outlast the disk backing a stripe.
+fn stripe_pool(
+    host: &Value,
+    complete_only: bool,
+    ready: impl FnOnce(&str) -> bool,
+) -> Option<&str> {
+    if host["phase"] != "Ready" && (complete_only || host["phase"] != "Hydrating") {
+        return None;
+    }
+    host["shardPool"].as_str().filter(|uid| ready(uid))
+}
+
+fn fork_info(s: &Snapshot) -> String {
+    let mut info = format!("parent:{} {}", s.metadata.uid, s.metadata.name);
+    for name in s.status["ancestors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .take(ANCESTORS - 1)
+    {
+        info.push(' ');
+        info.push_str(name);
+    }
+    info
+}
+
+// The metadata device stays on the destination pool. Blanks and shared
+// stripe views are already plaintext when they reach dm-clone.
+fn metadata(d: &Dev, info: String) -> Dev {
+    Dev {
+        pool: d.pool.clone(),
+        gib: 1,
+        key: "-".into(),
+        info,
+        ..Dev::default()
+    }
+}
+
 // Only plain thin holes read as plaintext zeros. Write zeros through the
 // destination stack to produce ciphertext and/or initialize integrity tags.
-fn needs_zeroing(format: &Format, gib: u64, state: &State) -> Result<bool, String> {
-    if let State::Copying(d, c) = state
+fn needs_zeroing(format: &Format, gib: u64, copying: Option<(&Dev, &Dev)>) -> Result<bool, String> {
+    if let Some((d, c)) = copying
         && (format.plain() || d.gib != gib || c.info != "zeros" || !c.format.plain())
     {
         return Err("clone source cannot change".into());
@@ -457,6 +567,10 @@ fn status(d: &Dev, phase: &str, copied: u64, message: &str) -> Value {
         "phase": phase, "copied": copied, "message": message, "sizeGiB": d.gib,
         "encrypted": f.encrypted, "integrity": f.integrity, "ancestors": ancestors,
     });
+    if phase == "Ready" {
+        // Status is merge-patched: omission would retain a previous true.
+        st["demand"] = Value::Null;
+    }
     if let Some(uid) = d.info.strip_prefix("stripe:") {
         st["snapshotUID"] = uid.into();
     }
@@ -580,58 +694,53 @@ fn seed_status(status: &str, sectors: u64, done: u64) -> bool {
         ])
 }
 
-/// Rewrites `from` into the device recorded as `name` with dm-clone, at `blip-<uid>` all
-/// along: what is not rewritten yet is read from `from`, decoded with the source's key and
-/// encoded with the Volume's. Returns the percentage done.
-fn hydrate(
-    thin: &Thin,
-    name: &str,
-    uid: &str,
-    from: &str,
-    demand: bool,
-) -> Result<(u64, Dev), String> {
-    let none = || format!("no device {name}");
-    let clone = format!("{name}.clone");
-    let State::Copying(d, c) = state::load(thin, name)? else {
-        return Err(none());
-    };
-    let top = format!("blip-{uid}");
-    let meta = format!("{top}-meta");
-    thin.activate(&meta, &clone)?;
-    let (int, view) = (format!("{top}-src-int"), format!("{top}-src"));
-    let view = crypt::layers(&c.format, &c.key, d.gib, from, &int, &view);
-    crypt::open(&view, true)?;
-    let src = view.last().map_or(from.to_string(), |(n, _)| path(n));
-    let dst = d.stack(&top, &format!("{top}-dst"));
-    // crypt::open reuses surviving layers by name. After restart, bind the
-    // bottom mapping to the sealed destination before trusting clone progress.
-    let bottom = &dst.first().ok_or_else(none)?.0;
-    if thin::mapped(bottom)? {
-        d.check_mapping(bottom)?;
+impl Disk<'_> {
+    /// Rewrites `from` with dm-clone, at `blip-<uid>` all along: what is not
+    /// rewritten yet is decoded with the source's key and encoded with the Volume's.
+    fn hydrate(&self, d: &Dev, c: &Dev, from: &str, demand: bool) -> Result<u64, String> {
+        let (thin, name, top) = (self.thin, &self.name, self.top.as_str());
+        let none = || format!("no device {name}");
+        let clone = format!("{name}.clone");
+        let meta = format!("{top}-meta");
+        thin.activate_checked(&meta, &clone, c)?;
+        let (int, view) = (format!("{top}-src-int"), format!("{top}-src"));
+        let view = crypt::layers(&c.format, &c.key, d.gib, from, &int, &view);
+        crypt::open(&view, true)?;
+        let src = view.last().map_or(from.to_string(), |(n, _)| path(n));
+        let dst = d.stack(top, &format!("{top}-dst"));
+        // crypt::open reuses surviving layers by name. After restart, bind the
+        // bottom mapping to the sealed destination before trusting clone progress.
+        let bottom = &dst.first().ok_or_else(none)?.0;
+        if thin::mapped(bottom)? {
+            d.check_mapping(bottom)?;
+        }
+        crypt::open(&dst, false)?;
+        let into = dst.last().ok_or_else(none)?;
+        let src = device_number(&src)?;
+        clone_device(top, &meta, &into.0, &src, d.gib << 21, demand)
     }
-    crypt::open(&dst, false)?;
-    let into = dst.last().ok_or_else(none)?;
-    let src = device_number(&src)?;
-    let copied = clone_device(&top, &meta, &into.0, &src, d.gib << 21, demand)?;
-    if copied == 100 {
-        state::flushed(thin, name, &d, &c)?;
-        finish(thin, name, &top, &d, &c)?;
-    }
-    Ok((copied, d))
-}
 
-// Replayable after a crash on either side of the table switch. The source
-// need no longer exist once the destination has been flushed.
-fn finish(thin: &Thin, name: &str, top: &str, d: &Dev, c: &Dev) -> Result<(), String> {
-    if thin::mapped(top)? {
-        let stack = d.stack(top, top);
-        promote(top, &stack.last().unwrap().1)?;
+    // Replayable after a crash on either side of the table switch. The source
+    // need no longer exist once the destination has been flushed.
+    fn finish(&self, d: &Dev, c: &Dev) -> Result<Value, String> {
+        let (thin, name, top) = (self.thin, &self.name, self.top.as_str());
+        if thin::mapped(top)? {
+            let stack = d.stack(top, top);
+            promote(top, &stack.last().unwrap().1)?;
+        }
+        for suffix in ["-dst", "-meta", "-src", "-src-int", "-src-raw"] {
+            thin::deactivate(&format!("{top}{suffix}"))?;
+        }
+        state::complete(thin, name, d, c)?;
+        thin.delete(&format!("{name}.clone"))?;
+        let mut st = self.published()?;
+        if st["phase"] == "Ready"
+            && let Some(uid) = c.info.strip_prefix("stripe-")
+        {
+            st["snapshotUID"] = uid.into();
+        }
+        Ok(st)
     }
-    for suffix in ["-dst", "-meta", "-src", "-src-int", "-src-raw"] {
-        thin::deactivate(&format!("{top}{suffix}"))?;
-    }
-    state::complete(thin, name, d, c)?;
-    thin.delete(&format!("{name}.clone"))
 }
 
 fn promote(top: &str, table: &str) -> Result<(), String> {

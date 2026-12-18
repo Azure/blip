@@ -69,6 +69,31 @@ fn interrupted_clone_requires_sealed_unpublished_destination() {
 }
 
 #[test]
+fn recovered_clone_cannot_activate_or_flush_a_replaced_bitmap() {
+    let dir = tempfile::tempdir().unwrap();
+    let thin = Thin::open(dir.path().into()).unwrap();
+    let c = device(8, "snapshot-source");
+    fs::write(
+        dir.path().join("volume-v.new"),
+        device(7, "parent:source").record(),
+    )
+    .unwrap();
+    prepare(&thin, NAME, &device(0, &c.info)).unwrap();
+    fs::write(dir.path().join(META), c.record()).unwrap();
+    publish_clone(&thin, NAME).unwrap();
+    let State::Copying(d, c) = load(&thin, NAME).unwrap() else {
+        panic!("missing clone")
+    };
+    fs::write(dir.path().join(META), device(9, &c.info).record()).unwrap();
+    assert_eq!(
+        thin.activate_checked("meta", META, &c).unwrap_err(),
+        "device volume-v.clone changed"
+    );
+    assert!(flushed(&thin, NAME, &d, &c).is_err());
+    assert!(capture(&thin, NAME).is_err());
+}
+
+#[test]
 fn restart_at_each_clone_boundary_with_record_loss() {
     let dir = tempfile::tempdir().unwrap();
     let reopen = || Thin::open(dir.path().into()).unwrap();

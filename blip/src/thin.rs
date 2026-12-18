@@ -129,6 +129,8 @@ pub struct Thin {
     // Only the exclusive directory owner can remember IDs between reservations.
     next_id: Mutex<Option<HashMap<String, Cursor>>>,
     pub(crate) capacity: Mutex<crate::pool::Capacity>,
+    // Lookup hints only. A recorded pool UID must match the live DiskPool at that key.
+    pub(crate) pool_keys: Mutex<HashMap<String, tenon_client::Key>>,
 }
 
 const LIMIT: u32 = 1 << 24;
@@ -263,6 +265,7 @@ impl Thin {
             directory,
             next_id: Mutex::default(),
             capacity: Mutex::default(),
+            pool_keys: Mutex::default(),
         })
     }
 
@@ -604,9 +607,15 @@ impl Thin {
     /// Activates the device recorded as `name` at `path(dm)`.
     pub fn activate(&self, dm: &str, name: &str) -> Result<(), String> {
         let d = self.checked(name)?.ok_or(format!("no device {name}"))?;
+        self.activate_checked(dm, name, &d)
+    }
+
+    // Bind activation to the exact record the caller checked, including a
+    // clone bitmap authenticated by the destination's seal.
+    pub(crate) fn activate_checked(&self, dm: &str, name: &str, d: &Dev) -> Result<(), String> {
         let lock = record_lock(name);
         let _record = lock.lock().unwrap();
-        self.revalidate(name, &d)?;
+        self.revalidate(name, d)?;
         if mapped(dm)? {
             return d.resume_mapping(&self.directory, dm);
         }
