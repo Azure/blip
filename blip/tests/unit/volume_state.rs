@@ -40,8 +40,7 @@ fn interrupted_clone_requires_sealed_unpublished_destination() {
         let meta = dir.path().join(META);
         let d = device(7, "");
         let c = device(8, source);
-        fs::write(&new, d.record()).unwrap();
-        prepare(&reopen(), NAME, &device(0, source)).unwrap();
+        fs::write(&new, preparing(NAME, &device(0, source))(&d)).unwrap();
         assert_eq!(load(&reopen(), NAME).unwrap(), State::Fresh);
         fs::write(&meta, device(8, "other").record()).unwrap();
         assert!(load(&reopen(), NAME).is_err());
@@ -75,10 +74,9 @@ fn recovered_clone_cannot_activate_or_flush_a_replaced_bitmap() {
     let c = device(8, "snapshot-source");
     fs::write(
         dir.path().join("volume-v.new"),
-        device(7, "parent:source").record(),
+        preparing(NAME, &device(0, &c.info))(&device(7, "parent:source")),
     )
     .unwrap();
-    prepare(&thin, NAME, &device(0, &c.info)).unwrap();
     fs::write(dir.path().join(META), c.record()).unwrap();
     publish_clone(&thin, NAME).unwrap();
     let State::Copying(d, c) = load(&thin, NAME).unwrap() else {
@@ -106,7 +104,11 @@ fn restart_at_each_clone_boundary_with_record_loss() {
     fs::rename(&dst, dir.path().join("volume-v.new")).unwrap();
     fs::write(&meta, c.record()).unwrap();
     assert!(load(&reopen(), NAME).is_err());
-    prepare(&reopen(), NAME, &device(0, &c.info)).unwrap();
+    fs::write(
+        dir.path().join("volume-v.new"),
+        preparing(NAME, &device(0, &c.info))(&d),
+    )
+    .unwrap();
     publish_clone(&reopen(), NAME).unwrap();
     assert!(complete(&reopen(), NAME, &d, &c).is_err());
     for phase in 0..3 {

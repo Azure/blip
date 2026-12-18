@@ -554,14 +554,10 @@ fn start_clone(
     partial: Option<(&Parent, &str)>,
 ) -> Result<(), String> {
     let (new, clone) = (format!("{name}.new"), format!("{name}.clone"));
-    let prepare = || {
-        state::prepare(thin, name, c)?;
-        thin.create(&clone, c, None)
-    };
     if let Some((p, view)) = partial
-        && let Some(have) = p.stage_partial(thin, &new, d)?
+        && let Some(have) = p.stage_partial(thin, &new, d, state::preparing(name, c))?
     {
-        prepare()?;
+        thin.create(&clone, c, None)?;
         let seeded = seed_clone(thin, name, top, view, have);
         close_seed(top)?;
         match seeded {
@@ -571,8 +567,8 @@ fn start_clone(
         // Never reuse a failed attempt's bitmap with a fresh disk.
         thin.delete(&clone)?;
     }
-    thin.create(&new, d, None)?;
-    prepare()?;
+    thin.create_with(&new, d, None, None, state::preparing(name, c))?;
+    thin.create(&clone, c, None)?;
     state::publish_clone(thin, name)
 }
 

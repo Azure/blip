@@ -1148,6 +1148,7 @@ impl Parent {
         thin: &Thin,
         new: &str,
         dst: &Dev,
+        record: impl FnOnce(&Dev) -> String,
     ) -> Result<Option<&[u8]>, String> {
         if !dst.format.plain()
             || dst.format != self.dev.format
@@ -1162,7 +1163,7 @@ impl Parent {
             id: self.dev.id,
             ..dst.clone()
         };
-        thin.create_from(new, &d, Some(&self.name), Some(&self.dm))?;
+        thin.create_with(new, &d, Some(&self.name), Some(&self.dm), record)?;
         // An interrupted shard write may have left unmarked mappings. A
         // guest discard can skip hydration too, so require holes there.
         let child = thin.checked(new)?.ok_or("missing volume fork")?;

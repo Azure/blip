@@ -96,6 +96,39 @@ async fn durable_volume_state_precedes_origin_and_placement() {
 }
 
 #[test]
+fn interrupted_clone_create_already_has_its_seal_but_no_publication() {
+    if !thin::tests::fake_dm() {
+        return;
+    }
+    let thin = Thin::open("state".into()).unwrap();
+    thin.lock().unwrap();
+    fs::write("state/snapshot-base", "p 1 1 - - ").unwrap();
+    let mut d = thin.checked("snapshot-base").unwrap().unwrap();
+    let c = metadata(&d, "stripe-base".into());
+    // The helper dies after committing create_thin for destination ID 2.
+    assert!(start_clone(&thin, "volume-v", "blip-v", &d, &c, None).is_err());
+    assert!(Path::new("created").exists());
+    d.id = 2;
+    assert_eq!(
+        fs::read_to_string("state/volume-v.new").unwrap(),
+        state::preparing("volume-v", &c)(&d)
+    );
+    assert_eq!(state::load(&thin, "volume-v").unwrap(), State::Fresh);
+
+    // A retry can choose another pool; only the actual bitmap ID is valid.
+    d.pool = "busy".into();
+    fs::write("release", "").unwrap();
+    let mut c = metadata(&d, "stripe-base".into());
+    start_clone(&thin, "volume-v", "blip-v", &d, &c, None).unwrap();
+    d.id = 0;
+    c.id = 1;
+    assert_eq!(
+        state::load(&thin, "volume-v").unwrap(),
+        State::Copying(d, c)
+    );
+}
+
+#[test]
 fn live_stripe_requires_the_original_uid_and_allowed_reader_mode() {
     let dir = tempfile::tempdir().unwrap();
     let host = controller(dir.path());

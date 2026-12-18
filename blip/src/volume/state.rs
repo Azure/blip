@@ -104,14 +104,12 @@ fn replace(thin: &Thin, name: &str, record: &str) -> Result<(), String> {
     thin.sync_dir().map_err(err)
 }
 
-/// Publication consumes .new by rename. Only its sealed presence proves a
-/// stranded .clone was never exposed, even if the host lost its mappings.
-pub(super) fn prepare(thin: &Thin, name: &str, c: &Dev) -> Result<(), String> {
-    let new = format!("{name}.new");
-    let d = thin
-        .checked(&new)?
-        .ok_or_else(|| format!("missing {new}"))?;
-    replace(thin, &new, &seal(name, "preparing", &d, &fingerprint(c)))
+/// Seal the initial .new reservation with its assigned destination ID.
+/// Only its presence proves a stranded .clone was never exposed. Publication
+/// binds the subsequently allocated metadata ID and consumes .new by rename.
+pub(super) fn preparing<'a>(name: &'a str, c: &Dev) -> impl FnOnce(&Dev) -> String + use<'a> {
+    let identity = fingerprint(c);
+    move |d| seal(name, "preparing", d, &identity)
 }
 
 pub(crate) fn local_record(name: &str, d: &Dev) -> String {
