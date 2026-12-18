@@ -125,6 +125,8 @@ def image(config, crane, upload):
 
 
 def grant_drain(k, hosts):
+    if not hosts:
+        return
     # Delegation checks the registration UID, not its name or labels. Never
     # give the Azure executor an unqualified `use` grant (customer tenants).
     fabric.require(len(set(hosts.values())) == len(hosts), 'duplicate Azure Blip host UID')
@@ -144,10 +146,9 @@ def grant_drain(k, hosts):
         grants.append(fabric.resource('TenonRole', key, rules=rules))
         grants.append(fabric.resource('TenonRoleBinding', key, roleRef={'name': key}, subjects=subjects))
 
-    # kubectl throttles named reads beyond its burst of ten per resource.
-    # Each host needs one role and one binding. Keep four batches in flight,
-    # as in host registration, to cover the round trips within a batch.
-    batch = 2 * 10
+    # Spread small fleets over all four workers. kubectl throttles named
+    # reads beyond ten per resource; each host needs a role and a binding.
+    batch = 2 * min(10, (len(hosts) + 3) // 4)
 
     def grant(start):
         controller = fabric.get(k, 'tenonrolebindings', 'azurevm-controller')

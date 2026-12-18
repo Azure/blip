@@ -310,11 +310,11 @@ class FleetTest(unittest.TestCase):
                 key = obj['kind'] + '/' + obj['metadata']['name']
                 self.assertNotIn(key, live)
                 live[key] = obj
-                if interrupt and key == 'TenonRole/azure-drain-blip-10':
+                if interrupt and key == 'TenonRole/azure-drain-blip-15':
                     raise RuntimeError('interrupted')
 
         run = self.enterContext(patch.object(fabric, 'kubectl', side_effect=kubectl))
-        for count, batches in [(1, 1), (100, 10), (1000, 100)]:
+        for count, batches in [(0, 0), (1, 1), (4, 4), (100, 10), (1000, 100)]:
             with self.subTest(count=count):
                 hosts = {f'blip-{n}': f'uid-{n}' for n in range(count)}
                 live.clear()
@@ -329,31 +329,32 @@ class FleetTest(unittest.TestCase):
                 run.reset_mock()
                 fleet.grant_drain([], hosts)
                 self.assertEqual(run.call_count, 2 * batches)
-                with self.assertRaisesRegex(ValueError, 'refusing to change'):
-                    fleet.grant_drain([], {name: 'replacement'})
+                if hosts:
+                    with self.assertRaisesRegex(ValueError, 'refusing to change'):
+                        fleet.grant_drain([], {'blip-0': 'replacement'})
         live.clear()
         interrupt = True
         hosts = {f'blip-{n}': f'uid-{n}' for n in range(20)}
         with self.assertRaisesRegex(RuntimeError, 'interrupted'):
             fleet.grant_drain([], hosts)
-        self.assertEqual(len(live), 21)
+        self.assertEqual(len(live), 31)
         run.reset_mock()
         fleet.grant_drain([], hosts)
         self.assertEqual(len(live), 40)
-        self.assertEqual(run.call_count, 6)
+        self.assertEqual(run.call_count, 10)
 
     def test_drain_grants_stop_on_controller_change(self):
-        hosts = {f'blip-{n}': f'uid-{n}' for n in range(20)}
+        hosts = {'blip-0': 'uid-0', 'blip-1': 'uid-1'}
         binding = dict(roleRef={'name': 'azurevm-controller'}, subjects=[dict(kind='User', name='azurevm:executor')])
         with patch.object(fabric, 'get', side_effect=[binding, dict(binding, subjects=[])]), \
                 patch.object(fabric, 'ensure') as ensure:
             with self.assertRaisesRegex(ValueError, 'duplicate'):
-                fleet.grant_drain([], hosts | {'blip-19': 'uid-0'})
+                fleet.grant_drain([], hosts | {'blip-1': 'uid-0'})
             ensure.assert_not_called()
             with self.assertRaisesRegex(ValueError, 'controller binding'):
                 fleet.grant_drain([], hosts)
             ensure.assert_called_once()
-            self.assertEqual(len(ensure.call_args.args[1]), 20)
+            self.assertEqual(len(ensure.call_args.args[1]), 2)
 
     def test_install_before_pool_launch(self):
         with self.assertRaisesRegex(ValueError, 'three active'):
