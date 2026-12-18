@@ -3,7 +3,7 @@
 //! completion file is per chunk; the control plane tracks whole slots and
 //! a bounded, temporary list of reusable extents during incremental saves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::{FileExt, FileTypeExt};
@@ -87,6 +87,19 @@ impl Snapshot {
             && self.matches_volume(v)
     }
 
+    fn consumed_by(&self, thin: &Thin, v: &crate::volume::Volume) -> Result<bool, String> {
+        if !self.matches_volume(v) || v.status["phase"] == "Ready" {
+            return Ok(false);
+        }
+        // A Volume that never attached must not hold up deletion. Its UID
+        // patch may lag the clone, so only genuine absence rules that out.
+        Ok(self.metadata.deletion_timestamp.is_empty()
+            || v.status["snapshotUID"] == self.metadata.uid
+            || thin
+                .checked(&format!("volume-{}.clone", v.metadata.uid))?
+                .is_some_and(|c| c.info == format!("stripe-{}", self.metadata.uid)))
+    }
+
     pub fn on_demand(&self) -> bool {
         self.spec
             .striping
@@ -104,6 +117,19 @@ struct Slot {
 }
 
 impl Slot {
+    fn ring(layout: &Value) -> Result<Vec<Self>, String> {
+        let slots = Vec::<Self>::deserialize(&layout["slots"]).map_err(|e| e.to_string())?;
+        let mut seen = HashSet::with_capacity(slots.len());
+        if slots.len() < 3
+            || slots
+                .iter()
+                .any(|p| p.node.is_empty() || !seen.insert(&p.node))
+        {
+            return Err("striping needs at least three distinct hosts".into());
+        }
+        Ok(slots)
+    }
+
     fn stored(&self, entry: &Value) -> bool {
         !self.offline
             && entry["shard"] == self.generation
@@ -148,13 +174,12 @@ pub(crate) fn export_id(uid: &str, node: &str, kind: &str) -> String {
 // nor a copy still being built on a spare proves coverage without this node.
 pub(crate) fn covered_elsewhere(s: &Snapshot, node: &str) -> bool {
     let layout = &s.status["striping"];
-    let Ok(slots) = Vec::<Slot>::deserialize(&layout["slots"]) else {
+    let Ok(slots) = Slot::ring(layout) else {
         return false;
     };
     let stored = |i: usize| slots[i].stored(&s.status["hosts"][&slots[i].node]);
     s.spec.striping.is_some()
         && matches!(layout["phase"].as_str(), Some("Ready" | "Degraded"))
-        && slots.len() >= 3
         && slots.iter().all(|p| p.node != node || p.offline)
         && (0..slots.len()).all(|i| stored(i) || stored((i + 1) % slots.len()))
 }
@@ -1560,24 +1585,19 @@ impl Snapshots {
         Ok(None)
     }
 
-    pub(crate) fn consumers(&self, s: &Snapshot) -> bool {
-        self.volumes
+    fn consumers(&self, s: &Snapshot) -> Result<bool, String> {
+        for v in self
+            .volumes
             .keys()
             .into_iter()
             .filter(|k| k.0 == s.metadata.namespace)
             .filter_map(|k| self.volumes.get(&k))
-            .any(|v| {
-                if !s.matches_volume(&v) || v.status["phase"] == "Ready" {
-                    return false;
-                }
-                // A Volume that never attached must not hold up deletion.
-                s.metadata.deletion_timestamp.is_empty()
-                    || v.status["snapshotUID"] == s.metadata.uid
-                    || self
-                        .thin
-                        .get(&format!("volume-{}.clone", v.metadata.uid))
-                        .is_some_and(|c| c.info == format!("stripe-{}", s.metadata.uid))
-            })
+        {
+            if s.consumed_by(&self.thin, &v)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(crate) fn striped(
@@ -1608,16 +1628,8 @@ impl Snapshots {
         {
             return Err("striped Snapshot source host cannot change".into());
         }
-        let slots = Vec::<Slot>::deserialize(&layout["slots"]).map_err(|e| e.to_string())?;
+        let slots = Slot::ring(layout)?;
         let width = slots.len();
-        if width < 3
-            || slots
-                .iter()
-                .enumerate()
-                .any(|(i, p)| slots[..i].iter().any(|q| q.node == p.node))
-        {
-            return Err("striping needs at least three distinct hosts".into());
-        }
         let index = slots.iter().position(|p| p.node == *node);
         let stored = |p: &Slot| p.stored(&st["hosts"][&p.node]);
         // Even an uncovered ring must re-inspect returning shards and repair
@@ -1626,7 +1638,7 @@ impl Snapshots {
         let durable = ready || matches!(layout["phase"].as_str(), Some("Degraded" | "Unavailable"));
         let consumer = (s.metadata.deletion_timestamp.is_empty()
             && layout["automatic"][node] != true)
-            || self.consumers(s);
+            || self.consumers(s)?;
         // A complete-only host can store and repair an OnDemand shard, but must not
         // turn a consumer request for one into speculative background reads.
         let consumer = consumer && !(self.complete_only && s.on_demand());
@@ -2107,7 +2119,7 @@ impl Snapshots {
                     && e["reading"] == true
                     && (bridge || m.finalizers.contains(&format!("{}{n}", crate::HOSTS)))
             });
-        let status = if self.consumers(s) || exporting {
+        let status = if self.consumers(s)? || exporting {
             // Finalization replaces ordinary reconcile. Keep serving attached
             // Volumes (including after a restart) until their dependencies drain.
             self.reconcile(s).await?

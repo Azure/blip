@@ -106,6 +106,54 @@ fn only_complete_chunks_in_a_valid_parent_seed_delta_skip_comparison() {
 }
 
 #[test]
+fn deleting_snapshot_requires_readable_clone_evidence_before_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let thin = Thin::open(dir.path().into()).unwrap();
+    let mut s = Snapshot::default();
+    s.metadata.name = "base".into();
+    s.metadata.uid = "save".into();
+    s.metadata.deletion_timestamp = "now".into();
+    let mut v = crate::volume::Volume::default();
+    v.metadata.uid = "disk".into();
+    v.spec.snapshot = "base".into();
+    v.status = json!({"phase":"Copying"});
+    let clone = dir.path().join("volume-disk.clone");
+    assert!(!s.consumed_by(&thin, &v).unwrap());
+    fs::write(&clone, "p 4 1 - - stripe-save").unwrap();
+    assert!(s.consumed_by(&thin, &v).unwrap());
+    fs::write(&clone, "p 4 1 - - stripe-other").unwrap();
+    assert!(!s.consumed_by(&thin, &v).unwrap());
+    fs::write(&clone, "p 4 1").unwrap();
+    assert!(
+        s.consumed_by(&thin, &v)
+            .unwrap_err()
+            .contains("volume-disk.clone")
+    );
+    fs::remove_file(&clone).unwrap();
+    std::os::unix::fs::symlink("missing", &clone).unwrap();
+    assert!(s.consumed_by(&thin, &v).is_err());
+    v.status["snapshotUID"] = "save".into();
+    assert!(s.consumed_by(&thin, &v).unwrap());
+}
+
+#[test]
+fn duplicate_slot_cannot_authorize_retirement_even_with_matching_acknowledgements() {
+    let mut s = Snapshot::default();
+    s.spec.striping = Some(Striping::default());
+    s.status = json!({"striping":{"phase":"Degraded","slots":[
+        {"node":"a","generation":1,"offline":true},
+        {"node":"b","generation":1},
+        {"node":"c","generation":1}
+    ]},"hosts":{
+        "b":{"phase":"Stored","shardPool":"b","shard":1},
+        "c":{"phase":"Stored","shardPool":"c","shard":1}
+    }});
+    assert!(covered_elsewhere(&s, "a"));
+    s.status["striping"]["slots"][2]["node"] = "b".into();
+    assert!(!covered_elsewhere(&s, "a"));
+}
+
+#[test]
 fn ready_clone_retains_its_exact_parent_only_until_deletion() {
     let mut parent = Snapshot::default();
     parent.metadata.name = "base".into();
