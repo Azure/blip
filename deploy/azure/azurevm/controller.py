@@ -99,14 +99,15 @@ def items(tls, collection):
         path = collection + '?' + urlencode({'continue': token})
 
 
-def heartbeat(tls, local, instance, sha, stop):
+def heartbeat(tls, local, instance, sha, stop, fleet=None):
     path = VMS + '/' + local
     while not stop.is_set():
         try:
             vm = request(tls, path)
             if vm and (vm.get('status') or {}).get('vmID') == instance:
-                status(tls, path, vm, executor={'sha': sha, 'vmID': instance, 'at': int(time.time())})
-                metrics.heartbeat = int(time.time())
+                beat = dict(sha=sha, vmID=instance, at=int(time.time()), metrics=bool(fleet and fleet.available()))
+                status(tls, path, vm, executor=beat)
+                metrics.heartbeat = beat['at']
         except Exception:
             logging.exception('AzureVM heartbeat failed')
         stop.wait(10)
@@ -138,31 +139,47 @@ def sample_node(tls, vm):
                 status(tls, path, current, tenon=report)
 
 
-def measurements(tls, local):
+def probe(tls, local, instance, workers, fleet):
+    at = time.time()
+    vms = list(items(tls, VMS))
+    now = time.time()
+    peers = {}
+    for vm in vms:
+        meta, st = vm['metadata'], vm.get('status') or {}
+        beat = st.get('executor') or {}
+        if (not meta.get('deletionTimestamp') and st.get('vmID') and beat.get('vmID') == st['vmID']
+                and now - 25 < beat.get('at', 0) <= now + 2):
+            peers[meta['name']] = beat
+    live = local in peers and peers[local]['vmID'] == instance
+    if fleet:
+        fleet.observe(at, vms, local if live else None, peers)
+    if not live:
+        return
+    executors = sorted(peers)
+    probes = [workers.submit(sample_node, tls, vm) for vm in vms if vm['spec']['role'] == 'tenon'
+              and executors[node.slot_id(vm['metadata']['name'])[1] % len(executors)] == local]
+    for future in probes:
+        try:
+            future.result()
+        except Conflict:
+            pass  # slot changed, discard this measurement
+        except Exception:
+            logging.exception('Tenon capacity probe failed')
+
+
+def measurements(tls, local, instance, fleet):
     # Continuously probe readiness, even with autoscaling disabled. A failed
     # executor drops out of the sharding set after its heartbeat expires.
     with ThreadPoolExecutor(8) as workers:
         while True:
             try:
-                vms = list(items(tls, VMS))
-                executors = sorted(vm['metadata']['name'] for vm in vms
-                                   if ((vm.get('status') or {}).get('executor') or {}).get('at', 0) > time.time() - 25)
-                if local in executors:
-                    probes = [workers.submit(sample_node, tls, vm) for vm in vms if vm['spec']['role'] == 'tenon'
-                              and executors[node.slot_id(vm['metadata']['name'])[1] % len(executors)] == local]
-                    for probe in probes:
-                        try:
-                            probe.result()
-                        except Conflict:
-                            pass  # slot changed, discard this measurement
-                        except Exception:
-                            logging.exception('Tenon capacity probe failed')
+                probe(tls, local, instance, workers, fleet)
             except Exception:
                 logging.exception('Capacity inventory failed')
             time.sleep(10)
 
 
-def sync(tls, config, pool, active):
+def sync(tls, config, pool, active, fleet=None):
     for name, job in list(active.items()):
         if job.done():
             del active[name]
@@ -172,10 +189,14 @@ def sync(tls, config, pool, active):
                 logging.exception('AzureOperation %s failed', name)
     if len(active) >= WORKERS:
         return
+    at, pending = time.time(), 0
     for op in items(tls, ACTIONS):
         name = op['metadata']['name']
         report = op.get('status') or {}
-        if (name in active or op['metadata'].get('deletionTimestamp') or report.get('result')
+        if report.get('result'):
+            continue
+        pending += 1
+        if (name in active or op['metadata'].get('deletionTimestamp')
                 or report.get('until', 0) > time.time()):
             continue
         req = op['spec']['request']
@@ -185,7 +206,11 @@ def sync(tls, config, pool, active):
             continue
         active[name] = pool.submit(execute, tls, config, op)
         if len(active) >= WORKERS:
-            break
+            if fleet:
+                fleet.pending = None, None  # A partial listing cannot supply the fleet pending count.
+            return
+    if fleet:
+        fleet.pending = at, pending
 
 
 def bindings(tls, name, action):
@@ -275,11 +300,12 @@ def main(recovery=None):
     tls = ssl.create_default_context(cafile='/etc/azurevm/ca.crt')
     tls.load_cert_chain('/etc/azurevm/client.crt', '/etc/azurevm/client.key')
     if not recovery:
-        metrics.serve(partial(items, tls), Path('/etc/blip-metrics/agent.yml').exists)
+        fleet = metrics.serve(partial(items, tls), Path('/etc/blip-metrics/agent.yml').exists)
         local = config['local']
         config['executor_sha'] = node.bundle()[0]
-        Thread(target=heartbeat, args=(tls, local, config['vmID'], config['executor_sha'], Event()), daemon=True).start()
-        Thread(target=measurements, args=(tls, local), daemon=True).start()
+        identity = tls, local, config['vmID']
+        Thread(target=heartbeat, args=(*identity, config['executor_sha'], Event(), fleet), daemon=True).start()
+        Thread(target=measurements, args=(*identity, fleet), daemon=True).start()
     active = {}
     with ThreadPoolExecutor(WORKERS) as pool:
         while True:
@@ -297,7 +323,7 @@ def main(recovery=None):
                     if op.get('status', {}).get('until', 0) <= time.time():
                         execute(tls, config, op)
                 else:
-                    sync(tls, config, pool, active)
+                    sync(tls, config, pool, active, fleet)
             except Exception:
                 logging.exception('AzureVM sync failed')
             time.sleep(1 if recovery else 3)

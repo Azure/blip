@@ -1,17 +1,19 @@
-"""Operation attempts are local; each executor also caches a complete fleet snapshot."""
+"""Local executor metrics and redundant publication of completed fleet samples."""
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import logging
 import math
 import os
 import re
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 import time
 
 from . import guest, monitoring
 
 
 API = '/apis/azure.tenon.io/v1alpha1/'
+PUBLISHERS = 2
+FRESH_FOR = 30
 BOUNDS = (0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1200, 3600, float('inf'))
 OPERATIONS = ('Enroll', 'Transfer', 'Drain', 'Retire', 'Release', 'Other')
 lock = Lock()
@@ -19,7 +21,6 @@ attempts = {(op, result): 0 for op in OPERATIONS for result in ('ok', 'retry')}
 bins = {op: [0] * len(BOUNDS) for op in OPERATIONS}
 seconds = dict.fromkeys(OPERATIONS, 0.)
 heartbeat = 0
-snapshot = ''
 
 
 def record(op, ok, duration):
@@ -65,7 +66,9 @@ def capacity(role, policy, state):
         yield gauge('history_continuous', int(bool(state['history'].get('continuous'))))
 
 
-def inventory(items):
+def inventory(items, *, vms=None, at=None, pending=None):
+    if at is None:
+        at = time.time()
     lines = []
     for pool in items('/apis/deploy.tenon.io/v1alpha1/componentpools'):
         spec, status = pool['spec'], pool.get('status') or {}
@@ -75,9 +78,12 @@ def inventory(items):
             lines.append(f'blip_azure_pool_{name}_replicas{{pool="{role}"}} {int(value)}')
         if spec.get('autoscaling'):
             lines.extend(capacity(role, spec['autoscaling'], status.get('autoscaling') or {}))
-    for vm in items(API + 'azurevms'):
+    if vms is None:
+        vms = items(API + 'azurevms')
+    for vm in vms:
         slot = vm['metadata']['name']
-        if not slot.partition('-')[2].isdigit() or slot.partition('-')[0] not in ('tenon', 'mortise', 'blip'):
+        role, _, ordinal = slot.partition('-')
+        if not ordinal.isdigit() or role not in ('tenon', 'mortise', 'blip'):
             continue
         status = vm.get('status') or {}
         running = status.get('running') or guest.components(slot)
@@ -88,16 +94,80 @@ def inventory(items):
             lines.append(f'blip_azure_machine_info{{slot="{slot}",machine="{machine}"}} 1')
         if status.get('expires'):
             lines.append(f'blip_azure_certificate_expiry_timestamp_seconds{{slot="{slot}"}} {int(status["expires"])}')
-    pending = sum(1 for op in items(API + 'azureoperations') if not (op.get('status') or {}).get('result'))
+    if pending is None:
+        pending = sum(1 for op in items(API + 'azureoperations') if not (op.get('status') or {}).get('result'))
     lines.append(f'blip_azure_operations_pending {pending}')
     for plane in items(API + 'azurecontrolplanes'):
         status = plane.get('status') or {}
         lines.append(f'blip_azure_rollout_ready {int(status.get("phase") == "Ready")}')
-    lines.append(f'blip_azure_inventory_timestamp_seconds {int(time.time())}')
+    lines.append(f'blip_azure_inventory_timestamp_seconds {int(at)}')
     return '\n'.join(lines) + '\n'
 
 
-def render():
+def fresh(at, seconds=FRESH_FOR):
+    return at is not None and -2 <= time.time() - at < seconds
+
+
+class Fleet:
+    """One latest probe sample, never a queue of full inventories.
+
+    The probe thread hands off only completed lists. A slow metrics read must
+    not delay readiness probes, executor heartbeats or a scrape.
+    """
+    def __init__(self, items, enrolled):
+        self.items, self.enrolled = items, enrolled
+        self.changed = Event()
+        self.sample = None, None
+        self.pending = None, None
+        self.report = None, ''
+        self.retry = 0
+
+    def observe(self, at, vms, local, peers):
+        # Use the same live, instance-pinned peer set as the probes. Only
+        # enrolled executors with a working collector advertise availability.
+        candidates = sorted(name for name, beat in peers.items() if beat.get('metrics'))
+        self.sample = at, vms if local in candidates[:PUBLISHERS] else None
+        self.changed.set()
+
+    def available(self):
+        return fresh(self.report[0])
+
+    def snapshot(self):
+        at, text = self.report
+        return text if self.sample[1] is not None and fresh(at) else ''
+
+    def collect(self):
+        at, vms = self.sample
+        if not fresh(at) or at < self.retry or not self.enrolled():
+            return None, ''
+        if vms is None:
+            return at, ''  # healthy standby, no fleet reads or series
+        # The work loop can stop mid-page when all workers are busy. Use
+        # only its complete counts; fall back to a list when saturated.
+        counted, pending = self.pending
+        if fresh(counted, 10):
+            at = min(at, counted)
+        else:
+            pending = None
+        return at, inventory(self.items, vms=vms, at=at, pending=pending)
+
+    def refresh(self):
+        try:
+            self.report = self.collect()
+        except Exception:
+            self.report = None, ''
+            # Let a standby take over even if our heartbeat still works.
+            self.retry = time.time() + FRESH_FOR
+            logging.exception('Fleet metrics refresh failed')
+
+    def run(self):
+        while True:
+            self.changed.wait()
+            self.changed.clear()
+            self.refresh()
+
+
+def render(fleet=None):
     lines = [f'blip_azure_executor_heartbeat_timestamp_seconds {heartbeat}',
              '# TYPE blip_azure_operations_total counter']
     with lock:
@@ -111,7 +181,7 @@ def render():
                 lines.append(f'{name}_bucket{{operation="{op}",le="{le}"}} {count}')
             lines.append(f'{name}_sum{{operation="{op}"}} {seconds[op]}')
             lines.append(f'{name}_count{{operation="{op}"}} {counts[-1]}')
-    return '\n'.join(lines) + '\n' + snapshot
+    return '\n'.join(lines) + '\n' + (fleet.snapshot() if fleet else '')
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -124,7 +194,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != '/metrics':
             self.send_error(404)
             return
-        data = render().encode()
+        data = render(self.server.fleet).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'text/plain; version=0.0.4')
         self.send_header('Content-Length', str(len(data)))
@@ -133,21 +203,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve(items, enrolled=lambda: True):
-    def refresh():
-        global snapshot
-        while True:
-            try:
-                snapshot = inventory(items) if enrolled() else ''
-            except Exception:
-                snapshot = ''
-                logging.exception('Fleet metrics refresh failed')
-            time.sleep(15)
-
     port = int(os.environ.get('BLIP_METRICS_PORT', monitoring.PORTS['azurevm']))
     try:
         server = HTTPServer(('127.0.0.1', port), Handler)
     except OSError:
         logging.exception('Cannot listen for metrics on port %d', port)
         return
-    Thread(target=refresh, daemon=True).start()
+    server.fleet = Fleet(items, enrolled)
+    Thread(target=server.fleet.run, daemon=True).start()
     Thread(target=server.serve_forever, daemon=True).start()
+    return server.fleet
