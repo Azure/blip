@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import tenon_azure as cli
 from azurevm import cloud, metrics, monitoring, node
-from monitoring import setup
+from monitoring import collectors, leader, setup
 
 
 class MonitoringTest(unittest.TestCase):
@@ -87,6 +87,64 @@ class MonitoringTest(unittest.TestCase):
         self.assertNotIn('blip_azure_pool_forecast', render())
         del pool['spec']['autoscaling']
         self.assertNotIn('blip_azure_pool_recommended', render())
+
+    def test_private_discovery_follows_voters_and_rejects_stale_or_foreign_addresses(self):
+        config = dict(self.config, central=True, storage_id='accounts/test')
+        slot = 'tenon-4'
+        ip = node.private_ip(slot)
+        vm = dict(metadata=dict(name=slot), spec=dict(zone='2'),
+                  status=dict(privateIP=ip, vmID='new', running=dict(node='a', coordinator='a')))
+        jobs = {t['labels']['job']: t['targets'] for t in metrics.targets([vm])}
+        self.assertEqual(jobs, {'tenon-node': [ip + ':9411'], 'tenon-coordinator': [ip + ':9412'], 'host': [ip + ':9100']})
+        vm['status']['running'].pop('coordinator')
+        self.assertEqual(len(list(metrics.targets([vm]))), 2)
+        vm['status']['privateIP'] = '169.254.169.254'
+        self.assertEqual(list(metrics.targets([vm])), [])
+        vm['status']['privateIP'] = ip
+        vm['metadata']['deletionTimestamp'] = 'now'
+        self.assertEqual(list(metrics.targets([vm])), [])
+        install = monitoring.install(config, slot)
+        self.assertIn('BLIP_METRICS_ADDRESS=' + ip, install)
+        self.assertNotIn('blip-agent', install)
+        self.assertNotIn(self.monitor['client_id'], install)
+        self.assertNotIn('service="agent"', metrics.inventory(lambda _: [], vms=[vm], central=True))
+        for role in ('tenon', 'mortise', 'blip'):
+            body = node.vm_body(config, role + '-0', 'Standard_D32ds_v6', {}, 'nic')
+            self.assertFalse(node.has_identity(self.monitor, body))
+        script = collectors.install(config, 'metrics-0', '1', str(uuid4()))
+        subprocess.run(['bash', '-n'], check=True, text=True, input=script)
+        self.assertIn('http://10.42.0.5:9415/targets', script)
+        self.assertIn(self.monitor['client_id'], script)
+
+    def test_mshv_image_and_single_disk_limit_are_blip_only(self):
+        cfg = dict(self.config, osDisk=node.LOCAL, assets={'mshv-kernel_sha': 'f'*64, 'pdata_tools_sha': 'a'*64})
+        for role in ('tenon', 'mortise', 'blip'):
+            vm = node.vm_body(cfg, role + '-0', 'Standard_D32ds_v6', {}, 'nic')
+            storage = vm['properties']['storageProfile']
+            self.assertEqual(storage['osDisk']['diskSizeGB'], 440)
+            self.assertEqual(storage['imageReference']['sku'], 'azure-linux-3-kernel-mshv' if role == 'blip' else 'sku')
+        with self.assertRaises(ValueError):
+            node.local_size('Standard_D32ds_v6', 409)
+        with patch.object(cloud, 'binary_url', return_value='https://example.org'):
+            run = Mock(return_value='reboot')
+            with self.assertRaisesRegex(RuntimeError, 'reboot'):
+                node.install_mshv(cfg, run)
+            run.assert_called_once()
+            subprocess.run(['bash', '-n'], check=True, text=True, input=run.call_args.args[0])
+
+    def test_collector_standby_and_lost_lease_stop_the_writer(self):
+        busy = leader.HTTPError('lease', 409, 'LeaseAlreadyPresent', {}, None)
+        with patch.object(leader, 'lease', side_effect=[busy, None, OSError('renewal failure')]) as request, \
+                patch.object(leader.subprocess, 'Popen') as spawn, patch.object(leader.logging, 'exception'), \
+                patch.object(leader.time, 'sleep', side_effect=[None, StopIteration]):
+            writer = spawn.return_value
+            writer.wait.side_effect = [subprocess.TimeoutExpired('prometheus', 12), 0]
+            with self.assertRaises(StopIteration):
+                leader.supervise('lease', 'client', ['prometheus'])
+            self.assertEqual([c.args[2] for c in request.call_args_list], ['acquire', 'acquire', 'renew'])
+            self.assertEqual(request.call_args_list[1].args[3], request.call_args_list[2].args[3])
+            spawn.assert_called_once_with(['prometheus'])
+            writer.terminate.assert_called_once()
 
     def test_ephemeral_vm_has_no_managed_attachments(self):
         for slot, size in [('tenon-1', 'Standard_D4ds_v6'), ('mortise-3', 'Standard_D4ds_v6'), ('blip-0', 'Standard_D8ds_v6')]:

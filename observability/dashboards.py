@@ -76,7 +76,7 @@ def make(key, config):
         resource('account', 'microsoft.storage/storageaccounts', "deployment == '$deployment'")
         resource('machine', 'microsoft.compute/virtualmachines', "deployment == '$deployment'")
     else:
-        variable('deployment', 'label_values(up{job="agent"},deployment)', True)
+        variable('deployment', 'label_values(up{job="host"},deployment)', True)
     if not fleet and key not in ('overview', 'sandboxes', 'scheduling'):
         variable('role', f'label_values(up{DEPLOY},role)')
         variable('zone', f'label_values(up{DEPLOY},zone)')
@@ -328,13 +328,14 @@ def make(key, config):
         panel('Scrape age', f'time() - timestamp(up{HOST})', 's', '{{instance}} · {{job}}', limit=90)
         panel('Scrape duration', 'scrape_duration_seconds' + HOST, 's', '{{instance}} · {{job}}')
         panel('Samples per scrape', f'sum by (job) (scrape_samples_post_metric_relabeling{HOST})', legend='{{job}}')
-        panel('Active series per agent', 'prometheus_agent_active_series' + HOST, legend='{{instance}}',
-              note='Series tracked in the local agent WAL, including recently inactive targets.')
-        panel('Remote write backlog', 'prometheus_remote_storage_samples_pending' + HOST, legend='{{instance}}')
+        collector = deployment('job="agent"')
+        panel('Active series per collector', 'prometheus_agent_active_series' + collector, legend='{{instance}}',
+              note='Series tracked in the collector WAL, including recently inactive targets.')
+        panel('Remote write backlog', 'prometheus_remote_storage_samples_pending' + collector, legend='{{instance}}')
         for s in ('samples_total', 'samples_failed_total', 'samples_dropped_total', 'samples_retried_total'):
-            panel('Write · ' + s.replace('_total', '').replace('_', ' '), rate('prometheus_remote_storage_' + s, HOST, 'instance'), 'ops', '{{instance}}')
-        panel('Agent memory', 'process_resident_memory_bytes' + host('job="agent"'), 'bytes', '{{instance}}')
-        panel('Agent CPU cores', rate('process_cpu_seconds_total', host('job="agent"'), 'instance'), 'short', '{{instance}}')
+            panel('Write · ' + s.replace('_total', '').replace('_', ' '), rate('prometheus_remote_storage_' + s, collector, 'instance'), 'ops', '{{instance}}')
+        panel('Collector memory', 'process_resident_memory_bytes' + collector, 'bytes', '{{instance}}')
+        panel('Collector CPU cores', rate('process_cpu_seconds_total', collector, 'instance'), 'short', '{{instance}}')
     return dict(uid='blip-' + key, title=f'{list(TITLES).index(key)+1:02} · {TITLES[key]}', tags=['blip'],
                 schemaVersion=39, timezone='browser', time={'from': 'now-1h', 'to': 'now'}, refresh='30s',
                 templating=dict(list=variables), links=[link(k) for k in TITLES if k != key], panels=panels)

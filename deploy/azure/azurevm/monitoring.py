@@ -1,4 +1,4 @@
-"""Local scrape targets and managed Prometheus publishing for one AzureVM slot."""
+"""Prometheus targets and private listeners, with legacy per-VM publishing."""
 
 import json
 import re
@@ -15,7 +15,11 @@ BINARIES = {
 
 
 def settings(path):
-    return validate(json.loads(path.read_text()))
+    data = json.loads(path.read_text())
+    result = validate(data)
+    if data.get('central') is True:
+        result.update(central=True, principal_id=str(UUID(data['principal_id'])))
+    return result
 
 
 def desired(config):
@@ -58,15 +62,13 @@ def agent(config, slot):
                        'scrape_configs': jobs, 'remote_write': [write]}, indent=2)
 
 
-def install(config, slot):
-    # Keep the same ports across release activations.
-    if 'monitoring' not in config:
-        return ''
+def download(*names):
     script = '''set +x
 install -d -m 0755 /opt/tenon/metrics /etc/blip-metrics
 cd /opt/tenon/metrics
 '''
-    for binary, (version, digest) in BINARIES.items():
+    for binary in names:
+        version, digest = BINARIES[binary]
         path = f'{binary}-{version}.linux-amd64'
         script += f'''if [ ! -x {binary}-{version} ]; then
     curl --proto '=https' -fsSL --retry 3 https://github.com/prometheus/{binary}/releases/download/v{version}/{path}.tar.gz -o {binary}.tgz
@@ -78,21 +80,33 @@ cd /opt/tenon/metrics
 fi
 ln -sfn {binary}-{version} {binary}
 '''
+    return script
+
+
+def install(config, slot):
+    # Keep the same ports across release activations.
+    if 'monitoring' not in config:
+        return ''
+    central = config.get('central')
+    address = guest.node.private_ip(slot) if central else '127.0.0.1'
+    script = download('node_exporter') if central else download(*BINARIES)
     for component in guest.components(slot, config.get('genesis'), config.get('voter')):
         folder = f'/etc/systemd/system/{guest.UNITS[component]}.service.d'
         script += f'''mkdir -p {folder}
 cat > {folder}/metrics.conf <<'EOF'
 [Service]
 Environment=BLIP_METRICS_PORT={PORTS[component]}
+Environment=BLIP_METRICS_ADDRESS={address}
 EOF
 '''
-    script += f'''cat > /etc/blip-metrics/agent.yml <<'EOF'
+    if not central:
+        script += f'''cat > /etc/blip-metrics/agent.yml <<'EOF'
 {agent(config, slot)}
 EOF
 chmod 644 /etc/blip-metrics/agent.yml
 '''
     for name, command in {
-        'host': ('node_exporter --web.listen-address=127.0.0.1:9100 --collector.disable-defaults '
+        'host': (f'node_exporter --web.listen-address={address}:9100 --collector.disable-defaults '
                  '--collector.cpu --collector.meminfo --collector.diskstats --collector.loadavg '
                  '--collector.netdev --collector.filesystem --collector.stat --collector.time '
                  '--collector.netdev.device-include=^eth[0-9]+$ '
@@ -101,6 +115,8 @@ chmod 644 /etc/blip-metrics/agent.yml
         'agent': ('prometheus --agent --config.file=/etc/blip-metrics/agent.yml --web.listen-address=127.0.0.1:9095 '
                   '--storage.agent.path=/var/lib/blip-agent --storage.agent.retention.max-time=2h'),
     }.items():
+        if central and name == 'agent':
+            continue
         script += f'''cat > /etc/systemd/system/blip-{name}.service <<'EOF'
 [Unit]
 Description=Blip metrics {name}
@@ -115,10 +131,12 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
 '''
-    return script + '''systemctl daemon-reload
-systemctl enable blip-host blip-agent
-systemctl restart blip-host blip-agent
-curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:9100/metrics >/dev/null
-curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:9095/-/ready >/dev/null
-cd /
+    units = 'blip-host' if central else 'blip-host blip-agent'
+    script += f'''systemctl daemon-reload
+systemctl enable {units}
+systemctl restart {units}
+curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://{address}:9100/metrics >/dev/null
 '''
+    if not central:
+        script += 'curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:9095/-/ready >/dev/null\n'
+    return script + 'cd /\n'

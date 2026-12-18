@@ -57,7 +57,7 @@ class FleetTest(unittest.TestCase):
         replies = [live, {'metadata': {'uid': 'boot'}}, {'metadata': {'uid': 'one'}, 'spec': {'from': 'bootstrap'}},
                    dict(live, status={'phase': 'Ready', 'currentRelease': 'first', 'currentUID': 'one'})]
         with patch.object(cli.fabric, 'kubectl', side_effect=map(json.dumps, replies)) as run:
-            cli.rollout([], None, Mock(vault='demo', dry_run=False, timeout=1))
+            cli.rollout([], None, Mock(vault='demo', dry_run=False, timeout=1, refresh_mshv_kernel=False))
         self.assertEqual([call.args[1] for call in run.call_args_list], ['get'] * 4)
 
     def test_release_rejects_wider_custom_role(self):
@@ -322,13 +322,14 @@ class FleetTest(unittest.TestCase):
                 fleet.grant_drain([], hosts)
                 self.assertEqual(len(live), 2 * count)
                 # Controller check + inventory per batch, create + readback for missing grants.
-                self.assertEqual(run.call_count, 4 * batches)
+                # Mock.call_count uses a non-atomic increment across the four workers.
+                self.assertEqual(len(run.call_args_list), 4 * batches)
                 for name, uid in hosts.items():
                     role = live['TenonRole/azure-drain-' + name]
                     self.assertEqual([r['resourceNames'] for r in role['rules'] if 'use' in r['verbs']], [[uid]])
                 run.reset_mock()
                 fleet.grant_drain([], hosts)
-                self.assertEqual(run.call_count, 2 * batches)
+                self.assertEqual(len(run.call_args_list), 2 * batches)
                 if hosts:
                     with self.assertRaisesRegex(ValueError, 'refusing to change'):
                         fleet.grant_drain([], {'blip-0': 'replacement'})
@@ -341,7 +342,7 @@ class FleetTest(unittest.TestCase):
         run.reset_mock()
         fleet.grant_drain([], hosts)
         self.assertEqual(len(live), 40)
-        self.assertEqual(run.call_count, 10)
+        self.assertEqual(len(run.call_args_list), 10)
 
     def test_drain_grants_stop_on_controller_change(self):
         hosts = {'blip-0': 'uid-0', 'blip-1': 'uid-1'}

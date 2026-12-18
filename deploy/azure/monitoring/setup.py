@@ -40,7 +40,8 @@ def destination(workspace, identity, read):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--config', type=Path, default=HERE.parents[2] / '.deploy.env', help='default: repo-root .deploy.env')
-    p.add_argument('--group', help='monitoring resource group (MON_RG)')
+    p.add_argument('--group', help='monitoring resource group (defaults to MON_RG or the fleet group)')
+    p.add_argument('--central', action='store_true', help='configure private VNet scraping by two dedicated collectors at bootstrap')
     p.add_argument('--name', help='workspace and Grafana name (MON_NAME)')
     p.add_argument('--fleet-group', help='existing Blip resource group (RESOURCE_GROUP)')
     p.add_argument('--location', help='Azure region (LOCATION)')
@@ -52,15 +53,14 @@ def main():
     args = p.parse_args()
     settings = deployment_settings(args.config)
     subscription = settings['SUBSCRIPTION']
-    for field, key in [('group', 'MON_RG'), ('name', 'MON_NAME'), ('fleet_group', 'RESOURCE_GROUP'), ('location', 'LOCATION')]:
+    for field, key in [('name', 'MON_NAME'), ('fleet_group', 'RESOURCE_GROUP'), ('location', 'LOCATION')]:
         value = getattr(args, field) or settings.get(key)
         if not value:
             p.error(f'set {key} in {args.config} or pass --{field.replace("_", "-")}')
         setattr(args, field, value)
     if args.grafana and not args.existing:
         p.error('--grafana requires --existing')
-    if args.group.lower() == args.fleet_group.lower():
-        p.error('use a separate monitoring resource group')
+    args.group = args.group or settings.get('MON_RG') or args.fleet_group
 
     def az(*command):
         raw = subprocess.check_output(['az', *command, '--subscription', subscription, '--only-show-errors', '-o', 'json'])
@@ -100,6 +100,8 @@ def main():
     grafana = get(base + 'Microsoft.Dashboard/grafana/' + (args.grafana or args.name), '2025-08-01')
     identity = get(base + 'Microsoft.ManagedIdentity/userAssignedIdentities/' + args.name + '-metrics', '2023-01-31')
     config = destination(amw, identity, get)
+    if args.central:
+        config.update(central=True, principal_id=identity['properties']['principalId'])
     principal = grafana['identity']['principalId']
     grant(amw['properties']['defaultIngestionSettings']['dataCollectionRuleResourceId'],
           'Monitoring Metrics Publisher', identity['properties']['principalId'])

@@ -257,7 +257,7 @@ def enroll(config, req, role, resources, fence, blip):
     if req.get('osDisk') == node.LOCAL:
         result['osDisk'] = node.LOCAL
     if req.get('monitoring'):
-        if not node.has_identity(config['monitoring'], vm):
+        if not config.get('central') and not node.has_identity(config['monitoring'], vm):
             raise RuntimeError('missing monitoring identity')
         result['monitoring'] = req['monitoring']
     output = cloud.run_command(vm_id, fence(instance) + guest.observe(name, temporary))

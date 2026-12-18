@@ -95,6 +95,40 @@ checksum-pinned Ubuntu kernel, modules, guest initramfs and hypervisor ahead
 of the first release. A configured `BASE_IMAGE` is built locally. The first
 release pins the exported images and boot assets for later enrollments.
 
+For a 32-vCPU deployment set `NODE_SIZE`, `MORTISE_SIZE` and `BLIP_SIZE` to
+`Standard_D32ds_v6`. The ephemeral OS uses **one** of four 440 GiB devices.
+Tenon uses eight storage workers and eight placement cores on this size.
+
+### Azure Linux 3 MSHV hosts
+
+Set `BLIP_HYPERVISOR=mshv` before bootstrap. Only Blip uses the pinned Gen2
+Azure Linux 3 MSHV image. Tenon and Mortise stay on Ubuntu. The default is
+`kvm`. To prepare the MSHV assets ahead of first release:
+
+```sh
+make -C deploy/azure guest-assets HYPERVISOR=mshv
+```
+
+The stock MSHV kernel lacks NVMe/TCP authentication, dm-clone, integrity,
+cache drivers and nftables ARP support. `build-mshv-kernel.sh` rebuilds the checksummed distribution
+sources with those drivers; `build-thin-tools.sh` builds the missing thin
+tools. The release pins both blobs and the MSHV-only Cloud Hypervisor.
+The executor installs the host kernel before enrolling each new Blip VM,
+selects it in the Dom0 boot entry, schedules a reboot and retries the same
+enrollment. It checks the boot ID, running kernel, `/dev/mshv`, storage and
+hypervisor features before starting Blip. A failed boot requires investigation;
+the installer will not repeatedly reboot onto a bad kernel. The guest kernel,
+initramfs and guest root images are independent of this host OS selection.
+
+For subsequent host kernel upgrades on an MSHV fleet, update the build script,
+including the local version suffix. Preview `make release REFRESH_MSHV_KERNEL=1 DRY_RUN=1`
+then run `make release REFRESH_MSHV_KERNEL=1` with the same inputs. This updates
+the host kernel pin while retaining guest assets and uses normal surge and drain
+checks. Ordinary releases retain the current kernel pin.
+
+For centralized scraping, follow [monitoring setup](../../observability/README.md)
+**before** bootstrap. Budget two additional `Standard_D2ds_v6` collectors.
+
 ### Recover a blocked operation
 
 If an executor bug prevents an in-flight operation from finishing, a normal

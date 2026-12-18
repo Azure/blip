@@ -74,7 +74,10 @@ def configure(settings, node_size):
             or cidr.num_addresses >> (capacity - 1).bit_length() < parked + 3):
         raise ValueError('MORTISE_CIDR must fit all guests and be private and disjoint from host networks')
     cmdline = settings.pop('guest_cmdline', 'console=ttyS0 quiet blip.root=root rootfstype=ext4 rw panic=0')
-    guest = dict(tag=tag, cidr=str(cidr), shards=shards, parked=parked, cmdline=cmdline,
+    hypervisor = settings.pop('blip_hypervisor', 'kvm')
+    if hypervisor not in ('kvm', 'mshv'):
+        raise ValueError('BLIP_HYPERVISOR must be kvm or mshv')
+    guest = dict(tag=tag, cidr=str(cidr), shards=shards, parked=parked, cmdline=cmdline, hypervisor=hypervisor,
                  resources=dict(cpus=cpus, memoryMiB=memory))
     if base:
         guest['base'] = base
@@ -82,9 +85,12 @@ def configure(settings, node_size):
                 udev=(BLIP / '59-blip.rules').read_text())
 
 
-def assets(local, tag):
+def assets(local, tag, hypervisor='kvm'):
     paths = {'kernel': local / 'kernel/vmlinuz', 'initramfs': local / 'guest.cpio',
              'cloud-hypervisor': local / 'cloud-hypervisor'}
+    if hypervisor == 'mshv':
+        paths.update({'cloud-hypervisor': local / 'cloud-hypervisor-mshv',
+                      'mshv-kernel': local / 'mshv/kernel.tgz', 'pdata_tools': local / 'mshv/pdata_tools'})
     crane = shutil.which('crane')
     if crane:
         paths['crane'] = Path(crane).resolve()

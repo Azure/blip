@@ -14,7 +14,7 @@ RuntimeDirectoryPreserve=yes
 # Running VMMs and their sockets outlive a Blip restart.
 KillMode=process
 ExecStartPre=/usr/sbin/modprobe -a dm-crypt dm-integrity tun wireguard nf_tables nft_ct nft_fib_inet nft_masq
-ExecStartPre=/usr/bin/test -c /dev/kvm
+ExecStartPre=/usr/bin/test -c /dev/{hypervisor}
 ExecStartPre=/usr/bin/test -c /dev/net/tun
 ExecStartPre=/usr/bin/test -c /dev/loop-control
 ExecStart=/opt/tenon/active/blip --node {name} --config /etc/blip/tenon.toml \

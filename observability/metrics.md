@@ -1,7 +1,7 @@
 # Reading the metrics
 
-The agent adds `deployment` (vault), `region`, `zone`, `role` (slot pool),
-`instance` (logical slot) and `job` (local service). Each Mortise worker runs
+The collector adds `deployment` (vault), `region`, `zone`, `role` (slot pool),
+`instance` (logical slot) and `job` (service). Each Mortise worker runs
 both `job="mortise"` and `job="azurevm"`. Filter by job to include processes
 on temporary bootstrap machines. `machine` identifies a physical Azure VM only on the fleet
 mapping metric. Sandbox, tenant, user, disk and request identifiers are not
@@ -65,7 +65,9 @@ fractions use completed observations for that stage. ACP completions divided by
 requests is a flow ratio and can exceed one as a backlog clears.
 
 `blip_azure_expected_target` enumerates every service expected on a slot,
-including the agent and host exporter. Monitoring Health compares this fleet
+including the host exporter. Central collection reports one active writer with
+`role="collector",job="agent"`; only legacy slots expect their own agent.
+Monitoring Health compares this fleet
 view with successful `up` samples newer than 90 seconds. Both sides ignore
 host filters. Check inventory age first: missing or stale inventory (60 seconds
 or older) can leave the missing-target panel empty even during an outage. Scrape duration,

@@ -300,8 +300,11 @@ def main(recovery=None):
     tls = ssl.create_default_context(cafile='/etc/azurevm/ca.crt')
     tls.load_cert_chain('/etc/azurevm/client.crt', '/etc/azurevm/client.key')
     if not recovery:
-        fleet = metrics.serve(partial(items, tls), Path('/etc/blip-metrics/agent.yml').exists)
         local = config['local']
+        if config.get('central'):
+            fleet = metrics.serve(partial(items, tls), address=node.private_ip(local))
+        else:
+            fleet = metrics.serve(partial(items, tls), Path('/etc/blip-metrics/agent.yml').exists)
         config['executor_sha'] = node.bundle()[0]
         identity = tls, local, config['vmID']
         Thread(target=heartbeat, args=(*identity, config['executor_sha'], Event(), fleet), daemon=True).start()

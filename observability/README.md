@@ -20,14 +20,15 @@ replica deduplication and the meaning of missing series.
 Run from the repository root with the [Azure prerequisites](../deploy/azure/README.md)
 and Azure CLI Bicep support. Use the fleet's repo-root `.deploy.env` with
 `EXPECTED_TENANT`, `SUBSCRIPTION`, `RESOURCE_GROUP`, `LOCATION` and `VAULT`.
-Add a separate monitoring group (`MON_RG`) and available workspace/Grafana
-name (`MON_NAME`). The fleet group must exist.
+Set an available workspace/Grafana name (`MON_NAME`, up to 23 characters).
+`MON_RG` defaults to the fleet group. The fleet group must exist; if using
+`CREATE_GROUP=true`, create it with the `tenon-deploy=<vault>` group tag.
 Use an account that can deploy resources and assign roles in both groups and
 on the workspace's default data collection rule.
 
 ```sh
 cfg="$HOME/blip-monitoring.json"
-python3 deploy/azure/monitoring/setup.py
+python3 deploy/azure/monitoring/setup.py --central --output "$cfg"
 ```
 
 Setup checks the tenant before making changes, passes the configured subscription
@@ -56,6 +57,32 @@ and data source settings. No credentials are required in the file.
 
 ## Connect the fleet
 
+### Centralized collection for new fleets
+
+Use `--central` above and set `MONITORING` to the absolute JSON path before
+`make bootstrap`. Two dedicated, private Ubuntu collector VMs in zones 1 and 2
+share a publisher identity. A renewable 60-second lease on the dedicated
+`collector-election` container elects one writer. If renewal fails it stops
+Prometheus. The standby retries every five seconds. Each has its own bounded
+WAL. Check `systemctl status blip-collector` on both VMs; only the active one
+has a Prometheus process. The `agent` job reports the active collector.
+
+The executor serves Prometheus HTTP service discovery at the internal load
+balancer `10.42.0.5:9415/targets`. It uses fresh Tenon inventories, including
+voter transfers, and derives the target IP from the allocated slot. Components
+and Node Exporter bind only their private host IP. NSG rules allow only the
+two collectors (`10.42.0.6` and `.7`) to scrape, plus Azure health probes on
+9415. No public metrics ports or per-host Prometheus agent are required.
+A stale inventory returns 503 instead of withdrawing all targets.
+
+The collectors are fleet resources and are removed with `down`. The workspace,
+Grafana and publisher have their own lifecycle, even in a shared group. Leave
+their resources free of the `tenon-deploy` tag. Azure manages the workspace's
+ingestion rule and endpoint in a provider-managed resource group.
+
+### Legacy per-host collection
+
+Omit `--central` for loopback collection with a local agent per VM.
 For a new deployment, set `MONITORING=/absolute/path/to/config.json` in
 `.deploy.env` before `make bootstrap`. Setup grants the executor identity
 Managed Identity Operator on the publisher. For an existing deployment grant

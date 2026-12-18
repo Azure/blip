@@ -182,10 +182,19 @@ pub fn serve(collect: impl Fn(&mut String) + Send + 'static) -> io::Result<()> {
         return Ok(());
     };
     let port = port.parse::<u16>().map_err(io::Error::other)?;
-    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+    let address = match std::env::var("BLIP_METRICS_ADDRESS") {
+        Ok(value) => value.parse::<Ipv4Addr>().map_err(io::Error::other)?,
+        Err(_) => Ipv4Addr::LOCALHOST,
+    };
+    if !address.is_loopback() && !address.is_private() {
+        return Err(io::Error::other(
+            "metrics require a loopback or private IPv4 address",
+        ));
+    }
+    let listener = match TcpListener::bind((address, port)) {
         Ok(listener) => listener,
         Err(e) => {
-            eprintln!("metrics listener on 127.0.0.1:{port}: {e}");
+            eprintln!("metrics listener on {address}:{port}: {e}");
             return Ok(());
         }
     };

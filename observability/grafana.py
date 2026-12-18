@@ -131,9 +131,13 @@ def verify(config, deployment, minutes, workload=False, local=False, kubeconfig=
             if expected != actual:
                 failures.append(f'{field} replicas: Tenon {expected}, Grafana {actual}')
         slots = {vm['metadata']['name'] for vm in items('azurevms')}
-        reporting = {labels['instance'] for labels, _ in instant('up{deployment="$deployment",job="agent"} == 1')}
+        reporting = {labels['instance'] for labels, _ in instant('up{deployment="$deployment",job="host"} == 1')}
         if slots != reporting:
-            failures.append(f'VM inventory vs agents: missing {slots - reporting}, unexpected {reporting - slots}')
+            failures.append(f'VM inventory vs hosts: missing {slots - reporting}, unexpected {reporting - slots}')
+        if config.get('central'):
+            active = instant('time() - timestamp(up{deployment="$deployment",job="agent",role="collector"} == 1) < 45')
+            if len(active) != 1:
+                failures.append(f'expected one active collector, got {len(active)}')
     for key in dashboards.TITLES:
         board = api(config, 'dashboards/uid/blip-' + key)['dashboard']
         expected = dashboards.make(key, config)

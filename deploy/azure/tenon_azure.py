@@ -23,6 +23,7 @@ import fleet
 from azurevm import certs, cloud, monitoring, node, operations
 from blip.deploy import fabric
 from deployment_config import deployment_settings, flag
+from monitoring import collectors
 
 
 HERE = Path(__file__).resolve().parent
@@ -59,10 +60,13 @@ def network(config, cidrs):
     config['pool'] = lb + '/backendAddressPools/api'
     config['egress_pool'] = lb + '/backendAddressPools/egress'
     config['subnet'] = vnet + '/subnets/tenon'
-    ensure_resource(config, nsg, cloud.NETWORK, properties={'securityRules': [{'name': 'api', 'properties': {
+    rules = [{'name': 'api', 'properties': {
         'direction': 'Inbound', 'access': 'Allow', 'priority': 1000, 'protocol': 'Tcp',
         'sourceAddressPrefixes': cidrs, 'sourcePortRange': '*', 'destinationAddressPrefix': '*',
-        'destinationPortRange': '6443'}}]})
+        'destinationPortRange': '6443'}}]
+    if config.get('central'):
+        rules.extend(collectors.rules())
+    ensure_resource(config, nsg, cloud.NETWORK, properties={'securityRules': rules})
     ensure_resource(config, vnet, cloud.NETWORK, properties={
         'addressSpace': {'addressPrefixes': ['10.42.0.0/20']}, 'subnets': [{'name': 'tenon', 'properties': {
             'addressPrefix': '10.42.0.0/20', 'networkSecurityGroup': {'id': nsg}}}]})
@@ -91,20 +95,28 @@ def network(config, cidrs):
             'frontendIPConfigurations': [frontend], 'backendAddressPool': {'id': config['egress_pool']},
             'protocol': 'All', 'allocatedOutboundPorts': 0}}]})
     log(f"API endpoint https://{config['public_ip']}:6443")
-    if 'guest' in config:
+    if 'guest' in config or config.get('central'):
         internal = lb + '-extensions'
-        config['extension_pool'] = internal + '/backendAddressPools/mortise'
-        ports = {'edge': 14604, 'workers': 14605}
+        ports, pools = {}, []
+        if 'guest' in config:
+            config['extension_pool'] = internal + '/backendAddressPools/mortise'
+            pools.append({'name': 'mortise'})
+            ports.update(edge=14604, workers=14605)
+        if config.get('central'):
+            config['discovery_pool'] = internal + '/backendAddressPools/discovery'
+            pools.append({'name': 'discovery'})
+            ports['discovery'] = monitoring.PORTS['azurevm']
         ensure_resource(config, internal, cloud.NETWORK, sku={'name': 'Standard'}, properties={
             'frontendIPConfigurations': [{'name': 'private', 'properties': {
                 'privateIPAllocationMethod': 'Static', 'privateIPAddress': node.EXTENSION_IP,
                 'subnet': {'id': config['subnet']}}}],
-            'backendAddressPools': [{'name': 'mortise'}],
+            'backendAddressPools': pools,
             'probes': [{'name': k, 'properties': {'protocol': 'Tcp', 'port': p, 'intervalInSeconds': 5,
                                                   'numberOfProbes': 2}} for k, p in ports.items()],
             'loadBalancingRules': [{'name': k, 'properties': {
                 'frontendIPConfiguration': {'id': internal + '/frontendIPConfigurations/private'},
-                'backendAddressPool': {'id': config['extension_pool']}, 'probe': {'id': internal + '/probes/' + k},
+                'backendAddressPool': {'id': config['discovery_pool' if k == 'discovery' else 'extension_pool']},
+                'probe': {'id': internal + '/probes/' + k},
                 'protocol': 'Tcp', 'frontendPort': p, 'backendPort': p, 'idleTimeoutInMinutes': 30,
                 'enableTcpReset': True}} for k, p in ports.items()]})
 
@@ -402,9 +414,12 @@ def up(args, account):
     config = dict(rg_id=args.rg_id, vault=args.vault, location=args.location, defer_grants=args.defer_grants,
                   vault_id=args.rg_id + '/providers/Microsoft.KeyVault/vaults/' + args.vault,
                   image='Canonical:ubuntu-24_04-lts:server:latest', groups=args.groups, cells=args.cells,
-                  cores=1, size=args.node_size, osDisk=node.LOCAL, cidrs=args.allowed_cidr, **args.fleet)
+                  cores=8 if args.node_size == 'Standard_D32ds_v6' else 1,
+                  size=args.node_size, osDisk=node.LOCAL, cidrs=args.allowed_cidr, **args.fleet)
     if args.monitoring:
         config['monitoring'] = monitoring.settings(args.monitoring)
+        if config['monitoring'].get('central'):
+            config['central'] = True
     if args.create_group:
         ensure_group(config, args.resource_group)
     if vault(config, caller, account):
@@ -423,6 +438,8 @@ def up(args, account):
         cloud.grant(config, container, caller, 'ba92f5b4-2d11-453d-a403-e96b0029c9fe', kind)
     boot = trust(config, args.pending)
     identity(config)
+    if config.get('central'):
+        collectors.provision(config)
     log('Starting temporary control plane')
     with ThreadPoolExecutor(len(node.VOTERS)) as pool:
         futures = [pool.submit(node.ensure_node, dict(config, genesis=True), n, args.node_size, f'seed-{n}') for n in range(len(node.VOTERS))]
@@ -545,6 +562,8 @@ def check_guest_pins(assets):
     if not {'kernel_sha', 'initramfs_sha', 'cloud-hypervisor_sha'} <= assets.keys() or not (
             'mortise-rootfs_sha' in assets or 'crane_sha' in assets):
         raise RuntimeError('missing current Blip guest assets')
+    if ('mshv-kernel_sha' in assets) != ('pdata_tools_sha' in assets):
+        raise RuntimeError('incomplete Azure Linux MSHV host assets')
     for key, value in assets.items():
         if key.endswith('_sha'):
             node.digest(value)
@@ -556,8 +575,9 @@ def prepare_guests(config, env, options, dry_run):
     if config.get('execution_image'):
         check_guest_pins(config['assets'])
         return
-    subprocess.run(['make', '-C', HERE, 'guest-assets'], check=True)
-    paths = fleet.assets(HERE / '.local', guest['tag'])
+    hypervisor = guest.get('hypervisor', 'kvm')
+    subprocess.run(['make', '-C', HERE, 'HYPERVISOR=' + hypervisor, 'guest-assets'], check=True)
+    paths = fleet.assets(HERE / '.local', guest['tag'], hypervisor)
     assets = config.setdefault('assets', {})
 
     def upload(name, path):
@@ -626,6 +646,11 @@ def unchanged_plane(k, start):
     return latest
 
 
+def mshv_kernel():
+    subprocess.run(['make', '-C', HERE, '.local/mshv/kernel.tgz'], check=True)
+    return HERE / '.local/mshv/kernel.tgz'
+
+
 def rollout(k, delegated, args):
     # Point reads only: the release role doesn't need list/watch on platform resources.
     start = control_plane(k)
@@ -637,6 +662,9 @@ def rollout(k, delegated, args):
     log(f"{args.vault}: current release {current}")
     initial = current == 'bootstrap'
     active = start['spec']['release']
+    refresh_kernel = args.refresh_mshv_kernel
+    if refresh_kernel and (initial or 'mshv-kernel_sha' not in old['spec'].get('assets', {})):
+        raise ValueError('--refresh-mshv-kernel requires an existing MSHV release')
     if initial and active != current:
         selected = fabric.get(k, 'componentrelease', active)
         if (not selected or selected['spec'].get('from') != current
@@ -659,6 +687,10 @@ def rollout(k, delegated, args):
     # is still pending. Leave the bootstrap executable pins in the secret.
     if 'guest' in config:
         prepare_guests(config, env, options, args.dry_run)
+    if refresh_kernel:
+        # Host kernel maintenance must not rebuild or change tenant guest pins.
+        kernel = mshv_kernel()
+        config['assets']['mshv-kernel_sha'] = file_digest(kernel)
 
     inputs = release_spec(digests, config.get('assets'))
     # Include the compatibility edge: the same bits may be rolled back to from a different source.
@@ -683,6 +715,12 @@ def rollout(k, delegated, args):
     else:
         if active != current or start['status'].get('targetUID'):
             raise RuntimeError(f'missing selected release {name}')
+        if refresh_kernel and inputs['assets']['mshv-kernel_sha'] != old['spec']['assets']['mshv-kernel_sha']:
+            sha = inputs['assets']['mshv-kernel_sha']
+            if args.dry_run:
+                log(f'Would upload mshv-kernel ({sha[:12]})')
+            else:
+                upload_workspace_blob('mshv-kernel', kernel, env, *options, expected=sha)
         upload_artifacts(files, digests, old['spec'], env, *options, dry_run=args.dry_run)
         log(f'Publishing {name} compatible from {current}')
         candidate = resource('ComponentRelease', name, **spec)
@@ -912,6 +950,7 @@ def parse_args():
     ship = commands.add_parser('release', help='build, publish and roll out a compatible release')
     ship.add_argument('--timeout', type=timeout_seconds, default='45m')
     ship.add_argument('--dry-run', action='store_true', help='build and validate Tenon writes without uploading or activating')
+    ship.add_argument('--refresh-mshv-kernel', action='store_true', help='roll a rebuilt Azure Linux host kernel on MSHV fleets')
     ship.add_argument('--recover-operation', dest='operation', type=uuid.UUID, help='run a temporary worker for a failed operation UID')
     ship.add_argument('--expected-executor', type=node.digest, help='installed executor SHA-256 for recovery')
     grant_release_cmd = commands.add_parser('grant-release', help='grant a trusted managed identity release and client CA signing access')
@@ -958,7 +997,7 @@ def parse_args():
     if not re.fullmatch(r'[a-z][a-z0-9-]{1,22}[a-z0-9]', args.vault) or '--' in args.vault:
         parser.error('expected a lowercase Key Vault name')
     if args.command == 'release' and (args.operation or args.expected_executor):
-        if not args.operation or not args.expected_executor or args.dry_run:
+        if not args.operation or not args.expected_executor or args.dry_run or args.refresh_mshv_kernel:
             parser.error('recovery requires --recover-operation and --expected-executor, without --dry-run')
     return args
 

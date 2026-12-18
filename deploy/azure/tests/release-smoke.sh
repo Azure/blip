@@ -32,7 +32,7 @@ plane['status'] = dict(phase='Ready', currentRelease='previous', currentUID=rele
 api.kubectl(k, 'create', objects=[plane])
 start = api.get(k, 'azurecontrolplane', 'default')
 with patch.object(cli, 'az', side_effect=AssertionError('unexpected cloud access')):
-    cli.rollout(k, delegated, SimpleNamespace(vault='local', dry_run=True))
+    cli.rollout(k, delegated, SimpleNamespace(vault='local', dry_run=True, refresh_mshv_kernel=False))
 assert api.listing(k, 'componentreleases') == releases
 assert api.get(k, 'azurecontrolplane', 'default') == start
 print('Release candidate and selection validated; both server dry runs left the fixture unchanged.')

@@ -22,7 +22,7 @@ bootstrap: venv controllers
 
 release: WAIT = 45m
 release: venv controllers workload-controllers
-	$(cli) release --config "$(CONFIG)" --timeout "$(WAIT)" $(if $(DRY_RUN),--dry-run)
+	$(cli) release --config "$(CONFIG)" --timeout "$(WAIT)" $(if $(DRY_RUN),--dry-run) $(if $(REFRESH_MSHV_KERNEL),--refresh-mshv-kernel)
 
 workload-controllers:
 	$(MAKE) -C ../../blip controllers
@@ -58,15 +58,31 @@ modules_sha := 724188657b98fa17f6d7119d19bacdc51128865e01434a7578255f8a92d0fee8
 		mkdir -p modules; cp -r "$$mods/." modules/; \
 		sha256sum linux-*-$(kernel)_*.deb vmlinuz modules/modules.builtin modules/kernel/net/vmw_vsock/*.ko* > $(kernel).tmp; mv $(kernel).tmp $(kernel).ready'
 
-.local/cloud-hypervisor: ../../blip/build-mshv.sh
+HYPERVISOR ?= kvm
+ifeq ($(HYPERVISOR),mshv)
+hypervisor := .local/cloud-hypervisor-mshv
+guest-assets: .local/mshv/kernel.tgz .local/mshv/pdata_tools
+else ifeq ($(HYPERVISOR),kvm)
+hypervisor := .local/cloud-hypervisor
+else
+$(error expected HYPERVISOR=kvm or mshv)
+endif
+
+.local/mshv/kernel.tgz: build-mshv-kernel.sh
+	bash $<
+
+.local/mshv/pdata_tools: build-thin-tools.sh
+	bash $<
+
+$(hypervisor): ../../blip/build-mshv.sh
 	mkdir -p .local
-	../../blip/build-mshv.sh $@ kvm
+	../../blip/build-mshv.sh $@ $(HYPERVISOR)
 
 guest-assets: export MODULES := $(CURDIR)/.local/kernel/modules
-guest-assets: .local/kernel/$(kernel).ready .local/cloud-hypervisor
+guest-assets: .local/kernel/$(kernel).ready $(hypervisor)
 	cd .local/kernel && sha256sum -c $(kernel).ready
 	install -m 0644 "$$(../../blip/shim/build.sh --vsock)" .local/guest.cpio
-	sha256sum .local/kernel/vmlinuz .local/cloud-hypervisor .local/guest.cpio
+	sha256sum .local/kernel/vmlinuz $(hypervisor) .local/guest.cpio
 
 # Build each service with its own features. A combined build enables Mortise's
 # allocator background threads in Tenon and changes the control-only artifacts.

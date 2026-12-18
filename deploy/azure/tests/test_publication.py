@@ -25,7 +25,7 @@ class PublicationTest(unittest.TestCase):
         self.config = {name + '_sha': sha256(name.encode()).hexdigest() for name in ('tenon', 'mortise')}
         self.config['azurevm_sha'] = node.bundle()[0]
         self.args = SimpleNamespace(vault='demo-kv', rg_id='/subscriptions/sub/resourceGroups/demo', dry_run=False,
-                                    timeout=1)
+                                     timeout=1, refresh_mshv_kernel=False)
         self.plane = {'metadata': {'uid': 'plane', 'resourceVersion': '8'},
                       'spec': {'release': 'old', 'blipCapacity': 0},
                       'status': {'currentRelease': 'old', 'currentUID': 'old-uid', 'phase': 'Ready'}}
@@ -153,6 +153,25 @@ class PublicationTest(unittest.TestCase):
         self.install.assert_not_called()
         self.apply.assert_not_called()
         self.pools.assert_not_called()
+
+    def test_mshv_refresh_only_changes_the_host_kernel_pin(self):
+        self.args.refresh_mshv_kernel = True
+        old = self.current(blip=True)
+        with self.assertRaisesRegex(ValueError, 'existing MSHV'):
+            self.publish()
+        old['assets'].update({'mshv-kernel_sha': '1'*64, 'pdata_tools_sha': '2'*64})
+        pins = old['assets'].copy()
+        kernel = self.bin / 'kernel.tgz'
+        kernel.write_bytes(b'new host kernel')
+        self.enterContext(patch.object(cli, 'mshv_kernel', return_value=kernel))
+        self.args.dry_run = True
+        self.publish()
+        self.assertFalse(self.uploaded)
+        self.args.dry_run = False
+        spec = self.publish()
+        self.assertEqual(spec['assets'], pins | {'mshv-kernel_sha': cli.file_digest(kernel)})
+        self.assertEqual(self.uploaded, ['mshv-kernel'])
+        self.assertEqual(old['assets'], pins)
 
     def test_upgrade_67dba3f_preserves_guest_and_executable_pins_and_updates_workloads_once(self):
         self.workloads()

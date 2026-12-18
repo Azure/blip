@@ -1,6 +1,7 @@
 """Local executor metrics and redundant publication of completed fleet samples."""
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
 import logging
 import math
 import os
@@ -66,7 +67,26 @@ def capacity(role, policy, state):
         yield gauge('history_continuous', int(bool(state['history'].get('continuous'))))
 
 
-def inventory(items, *, vms=None, at=None, pending=None):
+def targets(vms):
+    """Prometheus HTTP SD. Derive IPs and ports; never follow an arbitrary status address."""
+    for vm in vms:
+        meta, status = vm['metadata'], vm.get('status') or {}
+        slot, zone = meta['name'], vm['spec']['zone']
+        if meta.get('deletionTimestamp') or not status.get('vmID') or zone not in ('1', '2', '3'):
+            continue
+        address = guest.node.private_ip(slot)
+        if status.get('privateIP') != address:
+            continue
+        services = {'host': 9100}
+        for c in status.get('running') or guest.components(slot):
+            if c in guest.UNITS:
+                services[guest.UNITS[c]] = monitoring.PORTS[c]
+        for job, port in services.items():
+            yield dict(targets=[f'{address}:{port}'], labels=dict(instance=slot, job=job, zone=zone,
+                                                                   role=slot.split('-')[0]))
+
+
+def inventory(items, *, vms=None, at=None, pending=None, central=False):
     if at is None:
         at = time.time()
     lines = []
@@ -87,7 +107,8 @@ def inventory(items, *, vms=None, at=None, pending=None):
             continue
         status = vm.get('status') or {}
         running = status.get('running') or guest.components(slot)
-        for service in ['host', 'agent', *(guest.UNITS[c] for c in running if c in guest.UNITS)]:
+        services = ['host'] if central else ['host', 'agent']
+        for service in [*services, *(guest.UNITS[c] for c in running if c in guest.UNITS)]:
             lines.append(f'blip_azure_expected_target{{slot="{slot}",service="{service}"}} 1')
         machine = status.get('machine', '')
         if machine and re.fullmatch(r'[a-zA-Z0-9_.-]{1,64}', machine):
@@ -114,8 +135,10 @@ class Fleet:
     The probe thread hands off only completed lists. A slow metrics read must
     not delay readiness probes, executor heartbeats or a scrape.
     """
-    def __init__(self, items, enrolled):
+    def __init__(self, items, enrolled, central=False):
         self.items, self.enrolled = items, enrolled
+        self.central = central
+        self.discovery = None, []
         self.changed = Event()
         self.sample = None, None
         self.pending = None, None
@@ -123,6 +146,8 @@ class Fleet:
         self.retry = 0
 
     def observe(self, at, vms, local, peers):
+        if self.central:
+            self.discovery = at, vms
         # Use the same live, instance-pinned peer set as the probes. Only
         # enrolled executors with a working collector advertise availability.
         candidates = sorted(name for name, beat in peers.items() if beat.get('metrics'))
@@ -149,7 +174,7 @@ class Fleet:
             at = min(at, counted)
         else:
             pending = None
-        return at, inventory(self.items, vms=vms, at=at, pending=pending)
+        return at, inventory(self.items, vms=vms, at=at, pending=pending, central=self.central)
 
     def refresh(self):
         try:
@@ -191,25 +216,35 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path != '/metrics':
+        fleet = self.server.fleet
+        if self.path == '/targets' and fleet.central:
+            at, vms = fleet.discovery
+            if not fresh(at):
+                self.send_error(503)
+                return
+            data = json.dumps(list(targets(vms))).encode()
+            content = 'application/json'
+        elif self.path == '/metrics':
+            data = render(fleet).encode()
+            content = 'text/plain; version=0.0.4'
+        else:
             self.send_error(404)
             return
-        data = render(self.server.fleet).encode()
         self.send_response(200)
-        self.send_header('Content-Type', 'text/plain; version=0.0.4')
+        self.send_header('Content-Type', content)
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
         self.wfile.write(data)
 
 
-def serve(items, enrolled=lambda: True):
+def serve(items, enrolled=lambda: True, *, address='127.0.0.1'):
     port = int(os.environ.get('BLIP_METRICS_PORT', monitoring.PORTS['azurevm']))
     try:
-        server = HTTPServer(('127.0.0.1', port), Handler)
+        server = HTTPServer((address, port), Handler)
     except OSError:
         logging.exception('Cannot listen for metrics on port %d', port)
         return
-    server.fleet = Fleet(items, enrolled)
+    server.fleet = Fleet(items, enrolled, central=address != '127.0.0.1')
     Thread(target=server.fleet.run, daemon=True).start()
     Thread(target=server.serve_forever, daemon=True).start()
     return server.fleet

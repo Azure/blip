@@ -1,5 +1,5 @@
 #!/bin/bash
-# Host-local only. Use before deploying Blip on a dedicated Ubuntu node.
+# Host-local only. Use before deploying Blip on a dedicated node.
 set -euo pipefail
 die() { echo "$*" >&2; exit 1; }
 export BLIP_READ_MODE=${BLIP_READ_MODE-demand}
@@ -11,17 +11,22 @@ kernel=$(uname -r)
 [[ $# == 3 && $1 == install && $2 == "$(hostname)" && $3 == "$kernel" ]] ||
   die 'usage: host.sh install EXPECTED_HOSTNAME EXPECTED_KERNEL'
 [[ $EUID == 0 && $(uname -m) =~ ^(x86_64|aarch64)$ ]] || die 'run as root on the intended amd64 or arm64 node'
-grep -Fxq 'VERSION_ID="24.04"' /etc/os-release || die 'requires Ubuntu 24.04'
-grep -Fxq 'ID=ubuntu' /etc/os-release || die 'requires Ubuntu 24.04'
 [[ -S /run/udev/control && -d /lib/modules/$kernel ]] || die 'requires host udev and modules'
 here=$(cd "$(dirname "$0")" && pwd)
-export DEBIAN_FRONTEND=noninteractive
-apt-get update
-packages=(ca-certificates curl dmsetup thin-provisioning-tools util-linux kmod udev nvme-cli)
-if apt-cache show "linux-modules-extra-$kernel" >/dev/null 2>&1; then
-  packages+=("linux-modules-extra-$kernel")
-fi
-apt-get install -y --no-install-recommends "${packages[@]}"
+case $(. /etc/os-release; echo "$ID:$VERSION_ID") in
+  ubuntu:24.04)
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    packages=(ca-certificates curl dmsetup thin-provisioning-tools util-linux kmod udev nvme-cli)
+    if apt-cache show "linux-modules-extra-$kernel" >/dev/null 2>&1; then
+      packages+=("linux-modules-extra-$kernel")
+    fi
+    apt-get install -y --no-install-recommends "${packages[@]}" ;;
+  azurelinux:3.0)
+    # The MSHV installer supplies thin tools and installs the RPMs before reboot.
+    [[ -c /dev/mshv ]] || die 'requires the MSHV host image' ;;
+  *) die 'requires Ubuntu 24.04 or Azure Linux 3' ;;
+esac
 modules=(loop dm-thin-pool dm-clone dm-flakey configfs nvmet-tcp nvme-tcp)
 if [[ $BLIP_READ_MODE == demand ]]; then
   modules+=(dm-switch dm-multipath dm-round-robin dm-cache dm-cache-smq)
