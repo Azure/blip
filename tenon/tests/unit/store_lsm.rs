@@ -846,6 +846,83 @@ fn discarded_deletes_yield_and_resume() {
     assert_eq!(lsm.get(&key(100)).unwrap(), Some(vec![1]));
 }
 
+/// Pause each merge after a step inline, or hold its completed worker result before install.
+/// A flush appends to the frozen L0 prefix; two L0 merges then prepend runs above the same
+/// tier merge. The operand chain, filter horizon and run clocks must all survive the overlap.
+#[test]
+fn frozen_merges_survive_flush_and_repeated_prepends() -> io::Result<()> {
+    fn pause(l: &mut Lsm, slot: usize) -> io::Result<Option<Done>> {
+        if l.worker.is_some() {
+            l.hand_over()?;
+            let done = l.worker.as_ref().unwrap().rx.recv().unwrap();
+            assert_eq!(done.0, slot);
+            Ok(Some(done))
+        } else {
+            l.advance()?;
+            assert!(l.jobs[slot].is_some(), "merge should span several steps");
+            Ok(None)
+        }
+    }
+    for bg in [false, true] {
+        let disk = SimDisk::new(6);
+        let mut opts = small();
+        opts.l0_files = 1;
+        let mut l = open(Box::new(disk.clone()), opts.clone(), bg)?;
+        let flush = |l: &mut Lsm, batch| -> io::Result<()> {
+            l.write_lazy(vec![], batch)?;
+            l.barrier()
+        };
+        flush(&mut l, vec![Mutation::Put(key(50), vec![1]), Mutation::Put(key(51), vec![MARK])])?;
+        assert!(l.start_l0());
+        l.run()?;
+        let batch = |n| {
+            (0..32)
+                .map(|i| Mutation::Put(key(i), vec![n; 32]))
+                .chain([Mutation::Merge(key(50), vec![n])])
+                .collect()
+        };
+        flush(&mut l, batch(2))?;
+        assert!(l.start_l0());
+        l.run()?;
+        let frozen = l.clock;
+        assert!(l.start_compact());
+        let tier = pause(&mut l, TIERED)?;
+        l.set_horizon(1);
+        flush(&mut l, batch(3))?;
+        assert!(l.start_l0());
+        let l0 = pause(&mut l, L0)?;
+        flush(&mut l, vec![Mutation::Merge(key(50), vec![4])])?;
+        if let Some(done) = l0 {
+            l.install_done(done)?;
+        } else {
+            while l.jobs[L0].is_some() {
+                l.advance()?;
+            }
+        }
+        let first = l.clock;
+        assert_eq!(l.level_files()[0], 1, "late flush consumed by the first merge");
+        assert!(l.start_l0());
+        if let Some(done) = tier {
+            l.hand_over()?;
+            l.collect(Duration::MAX)?;
+            l.install_done(done)?;
+        }
+        l.run()?;
+        assert_eq!(l.get(&key(50))?, Some(vec![1, 2, 3, 4]));
+        assert_eq!(l.get(&key(51))?, None);
+        let manifest = disk.read_at(MANIFEST, 0, disk.size(MANIFEST)? as usize)?;
+        let (_, _, clock, clocks) = decode_manifest(&manifest).unwrap();
+        assert!(clock > first && first > frozen);
+        assert_eq!(clocks, [clock, first, frozen]);
+        drop(l);
+        disk.crash();
+        let l = Lsm::open(Box::new(disk), opts)?;
+        assert_eq!(l.get(&key(50))?, Some(vec![1, 2, 3, 4]));
+        assert_eq!(l.get(&key(51))?, Some(vec![MARK]), "tier used a later horizon");
+    }
+    Ok(())
+}
+
 /// A compaction step resumes in the input file holding its last key: reopening the consumed
 /// files every step would make a merge O(files²) in reads.
 #[test]
