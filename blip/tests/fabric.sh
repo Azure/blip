@@ -199,18 +199,12 @@ ldd /sbin/mkfs.ext4 /usr/bin/python3 /usr/lib/"$py"/lib-dynload/*.so | awk '$3 ~
   sort -u | xargs cp -L --parents -t "$tmp/root"
 install -m 755 blip/deploy/agent/blip-init "$tmp/root/bin/blip-init"
 install -m 755 blip/tests/acp.py "$tmp/root/bin/opencode"
-for m in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
-  ko="$MODULES/kernel/net/vmw_vsock/$m.ko"
-  if [[ -e $ko.zst ]]; then zstd -qdc "$ko.zst" >"$tmp/root/lib/$m.ko"; fi
-  if [[ -e $ko ]]; then cp "$ko" "$tmp/root/lib/$m.ko"; fi
-done
+bash blip/shim/vsock.sh "$MODULES" "$tmp/root"
 cat >"$tmp/root/sbin/init" <<'EOF'
 #!/bin/busybox sh
 set -e
 /bin/busybox --install -s /bin
-for m in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
-  if [ -e "/lib/$m.ko" ]; then insmod "/lib/$m.ko"; fi
-done
+while read -r module; do insmod "/$module"; done </modules.load
 mkdir -p /dev/pts
 mount -t devpts devpts /dev/pts
 ip link set lo up

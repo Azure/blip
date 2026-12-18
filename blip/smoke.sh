@@ -1323,11 +1323,7 @@ EOF
     cp "${BUSYBOX:-$(command -v busybox)}" "$tmp/initrd/bin/busybox"
     ln -s busybox "$tmp/initrd/bin/sh"
 
-    for m in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
-      ko="$MODULES/kernel/net/vmw_vsock/$m.ko"
-      if [ -e "$ko.zst" ]; then zstd -qdc "$ko.zst" >"$tmp/initrd/lib/$m.ko"; fi
-      if [ -e "$ko" ]; then cp "$ko" "$tmp/initrd/lib/$m.ko"; fi
-    done
+    bash shim/vsock.sh "$MODULES" "$tmp/initrd"
     cat >"$tmp/initrd/init" <<'EOF'
 #!/bin/sh
 export PATH=/bin
@@ -1336,9 +1332,7 @@ mkdir -p /proc /sys
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
-for m in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
-  if [ -e "/lib/$m.ko" ]; then insmod "/lib/$m.ko"; fi
-done
+while read -r module; do insmod "/$module"; done </modules.load
 # Print the claims only, never the bearer token.
 token payments | cut -d. -f2 | tr '_-' '/+' | sed 's/$/==/' | base64 -d
 echo

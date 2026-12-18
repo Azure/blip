@@ -11,19 +11,7 @@ cp target/release/blip-shim "$dir/init"
 output=shim.cpio
 if [[ ${1:-} == --vsock ]]; then
   output=guest.cpio
-  # Load drivers in dependency order before handing off to the real root.
-  mkdir "$dir/modules"
-  touch "$dir/modules.load"
-  for name in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
-    ko="$modules/kernel/net/vmw_vsock/$name.ko"
-    dst="$dir/modules/$name.ko"
-    if [[ -f $ko.zst ]]; then zstd -qdc "$ko.zst" >"$dst"
-    elif [[ -f $ko.xz ]]; then xz -dc "$ko.xz" >"$dst"
-    elif [[ -f $ko ]]; then cp "$ko" "$dst"
-    elif grep -q "/$name.ko$" "$modules/modules.builtin"; then continue
-    else echo "missing $ko" >&2; exit 1; fi
-    echo "modules/$name.ko" >>"$dir/modules.load"
-  done
+  bash vsock.sh "$modules" "$dir"
 fi
 (
   cd "$dir"

@@ -18,7 +18,7 @@ lint: shellcheck
 
 shellcheck: ## Lint the host, fabric and network scripts
 	shellcheck -ax -P .. smoke.sh tests/handoff.sh tests/fabric.sh tests/fabric-access.sh tests/mesh.sh tests/agent-control.sh tests/latency.sh
-	shellcheck -ax deploy/storage/*.sh deploy/agent/build.sh shim/build.sh
+	shellcheck -ax deploy/storage/*.sh deploy/agent/build.sh shim/*.sh
 
 test-tools: ## Test the Lua controllers
 	lua5.4 tests/host-status.lua
