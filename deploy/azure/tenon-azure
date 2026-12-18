@@ -371,8 +371,9 @@ def install_api(config, boot, admins):
                            stdout=sys.stderr, check=True)
 
         platform = (HERE / 'manifests/platform.yaml').read_text()
-        users = '\n'.join(f'- {{kind: User, name: "entra:{oid}"}}' for oid in sorted(admins))
-        apply(platform.replace('@SUBJECTS@', users).replace('@CONTROLLER@', 'azurevm:executor'))
+        binding = fabric.resource('TenonRoleBinding', 'tenon-admin', roleRef={'name': 'tenon-admin'},
+                                  subjects=[dict(kind='User', name='entra:' + oid) for oid in sorted(admins)])
+        apply(platform + '\n---\n' + json.dumps(binding))
         for path in ('tenon/deploy/keepalive.yaml', 'mortise/deploy/trd.yaml', 'mortise/deploy/rbac.yaml'):
             apply((REPO / path).read_text())
         rollout_api(config, apply)

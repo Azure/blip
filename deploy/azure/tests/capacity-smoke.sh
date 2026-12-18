@@ -37,7 +37,7 @@ if curl -fsS --cacert "$tmp/ca.crt" --cert "$tmp/rejected.crt" --key "$tmp/rejec
 fi
 apply() { kubectl apply --validate=false "$@" >/dev/null; }
 apply -f ../../tenon/deploy/keepalive.yaml -f ../../mortise/deploy/trd.yaml -f ../../mortise/deploy/rbac.yaml
-sed -e 's/@SUBJECTS@/- {kind: User, name: admin}/' -e 's/@CONTROLLER@/azurevm:executor/' manifests/platform.yaml | apply -f -
+apply -f manifests/platform.yaml
 tenon_leaf "$tmp" executor '/CN=azurevm:executor' services 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
 capacity() {
   curl -fsS --cacert "$tmp/ca.crt" --cert "$tmp/executor.crt" --key "$tmp/executor.key" "https://$addr/tenon/admin/capacity"

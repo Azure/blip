@@ -13,8 +13,7 @@ export KUBECONFIG="$tmp/kubeconfig"
 tenon_kubeconfig "$tmp" "127.0.0.1:$port" "$KUBECONFIG"
 kubectl create --validate=false -f ../../tenon/deploy/keepalive.yaml -f ../../mortise/deploy/trd.yaml \
   -f ../../mortise/deploy/rbac.yaml -f manifests/trd.yaml
-sed -e 's/@SUBJECTS@/- {kind: User, name: admin}/' -e 's/@CONTROLLER@/azurevm:executor/' \
-  manifests/platform.yaml | kubectl create --validate=false -f -
+kubectl create --validate=false -f manifests/platform.yaml
 kubectl create --validate=false -f manifests/rollout.yaml
 
 # Model the first observation after a controller restart on a full, healthy fleet.

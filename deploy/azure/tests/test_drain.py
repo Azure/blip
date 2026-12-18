@@ -398,9 +398,9 @@ class DrainTest(unittest.TestCase):
     def test_delegation_is_uid_scoped_and_only_the_local_pool_can_be_recreated(self):
         with patch.object(sys, 'path', [str(AZURE.parents[1]), *sys.path]):
             from blip.deploy import fabric
-        principal = 'entra:' + str(uuid4())
-        text = (AZURE / 'manifests/platform.yaml').read_text().replace('@SUBJECTS@', '- {kind: User, name: admin}')
-        installed = {obj['kind']: obj for obj in yaml.safe_load_all(text.replace('@CONTROLLER@', principal))
+        principal = 'azurevm:executor'
+        text = (AZURE / 'manifests/platform.yaml').read_text()
+        installed = {obj['kind']: obj for obj in yaml.safe_load_all(text)
                      if obj['metadata']['name'] == ROLE}
         binding = installed['TenonRoleBinding']
         with patch.object(fabric, 'get', return_value=binding), patch.object(fabric, 'ensure') as ensure:

@@ -233,17 +233,24 @@ def tenant_access(vault, name, directory, user, *, revoke=False):
 
 
 def _aggregate(target, cluster, compute):
+    import yaml
+
     groups = ['tenon.io/v1', 'mortise.tenon.io/v1alpha1']
     if compute:
         groups.append(fabric.COMPUTE)
-    manifest, service = (MANIFESTS / 'aggregation.yaml').read_text().rsplit('---\n', 1)
+    manifest = {obj['kind']: obj for obj in yaml.safe_load_all((MANIFESTS / 'aggregation.yaml').read_text())}
+    ip = urlsplit(cluster['server']).hostname
+    manifest['Endpoints']['subsets'][0]['addresses'] = [{'ip': ip}]
+    manifest['EndpointSlice']['endpoints'][0]['addresses'] = [ip]
+    template = manifest.pop('APIService')
     services = []
     for gv in groups:
         group, version = gv.split('/')
-        manifest += '---\n' + service.replace('@GROUP@', group).replace('@VERSION@', version)
-        services.append(f'apiservice/{version}.{group}')
-    manifest = manifest.replace('@IP@', urlsplit(cluster['server']).hostname)
-    _kubectl(target, 'apply', '-f', '-', stdin=manifest.replace('@CA@', cluster['certificate-authority-data']))
+        name = f'{version}.{group}'
+        spec = dict(template['spec'], group=group, version=version, caBundle=cluster['certificate-authority-data'])
+        manifest[name] = dict(template, metadata={'name': name}, spec=spec)
+        services.append('apiservice/' + name)
+    _kubectl(target, 'apply', '-f', '-', stdin=yaml.safe_dump_all(manifest.values(), sort_keys=False))
     _kubectl(target, 'wait', '--for=condition=Available', '--timeout=120s', *services)
     for gv in groups:
         discovery = json.loads(_kubectl(target, 'get', '--raw', '/apis/' + gv))

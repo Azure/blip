@@ -92,11 +92,7 @@ def trds():
         data = path.read_bytes()
         if data.startswith(CONTROLLER_HEADER):  # Orphaned bundle, no longer a source.
             continue
-        # Azure templates contain placeholders in other YAML documents.
-        for text in re.split(r'^---[ \t]*(?:#.*)?$', data.decode(), flags=re.M):
-            if 'TenonResourceDefinition' not in text:
-                continue
-            doc = yaml.safe_load(text)
+        for doc in yaml.safe_load_all(data):
             if doc and doc.get('kind') == 'TenonResourceDefinition':
                 yield path, doc
 

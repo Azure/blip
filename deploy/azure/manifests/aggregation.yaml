@@ -12,8 +12,7 @@ apiVersion: v1
 kind: Endpoints
 metadata: {name: tenon-api, namespace: tenon}
 subsets:
-- addresses: [{ip: @IP@}]
-  ports: [{name: https, port: 6443, protocol: TCP}]
+- ports: [{name: https, port: 6443, protocol: TCP}]
 ---
 apiVersion: discovery.k8s.io/v1
 kind: EndpointSlice
@@ -26,16 +25,11 @@ metadata:
 addressType: IPv4
 ports: [{name: https, port: 6443, protocol: TCP}]
 endpoints:
-- addresses: [@IP@]
-  conditions: {ready: true}
+- conditions: {ready: true}
 ---
 apiVersion: apiregistration.k8s.io/v1
 kind: APIService
-metadata: {name: @VERSION@.@GROUP@}
 spec:
-  group: @GROUP@
-  version: @VERSION@
   groupPriorityMinimum: 1000
   versionPriority: 15
-  caBundle: @CA@
   service: {name: tenon-api, namespace: tenon, port: 443}

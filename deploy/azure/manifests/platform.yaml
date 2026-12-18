@@ -7,13 +7,6 @@ labelRules:
 - {labelKeys: ["hosts.compute.tenon.io/*", "blip.tenon.io/infrastructure", "mortise.tenon.io/*"], verbs: [set]}
 ---
 apiVersion: tenon.io/v1
-kind: TenonRoleBinding
-metadata: {name: tenon-admin}
-roleRef: {name: tenon-admin}
-subjects:
-@SUBJECTS@
----
-apiVersion: tenon.io/v1
 kind: TenonResourceDefinition
 metadata: {name: componentpools.deploy.tenon.io}
 spec:
@@ -215,7 +208,7 @@ kind: TenonRoleBinding
 metadata: {name: azurevm-controller}
 roleRef: {name: azurevm-controller}
 subjects:
-- {kind: User, name: "@CONTROLLER@"}
+- {kind: User, name: "azurevm:executor"}
 ---
 apiVersion: tenon.io/v1
 kind: TenonRole
