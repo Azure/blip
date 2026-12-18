@@ -180,18 +180,25 @@ const SEEN_FOR: u64 = 10;
 const SEEN_MAX: usize = 4096;
 
 impl Oidc {
-    /// Constructing a verifier is local: validating a registration must never
-    /// start a refresh task, do DNS lookups or contact the issuer.
-    fn new(f: OidcFlags, roots: impl Into<Arc<RootCertStore>>) -> Result<Self, String> {
-        if f.client_id.trim().is_empty() {
+    fn validate(issuer: &str, client_id: &str, discovery_url: Option<&str>) -> Result<(), String> {
+        if client_id.trim().is_empty() {
             return Err("missing OIDC client ID".into());
         }
-        if https_uri(&f.issuer)?.query().is_some() {
+        if https_uri(issuer)?.query().is_some() {
             return Err("OIDC issuer URL cannot contain a query".into());
         }
-        if let Some(url) = &f.discovery_url {
+        if let Some(url) = discovery_url {
             https_uri(url)?;
         }
+        Ok(())
+    }
+
+    fn new(f: OidcFlags, roots: RootCertStore) -> Result<Self, String> {
+        Self::validate(&f.issuer, &f.client_id, f.discovery_url.as_deref())?;
+        Self::from_validated(f, roots.into())
+    }
+
+    fn from_validated(f: OidcFlags, roots: Arc<RootCertStore>) -> Result<Self, String> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

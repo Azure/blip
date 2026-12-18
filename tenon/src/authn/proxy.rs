@@ -1,6 +1,6 @@
 //! Tenant registration and optional, independent front-proxy and client trust domains.
 //! Subject names and key identifiers only select candidates; webpki verifies the path.
-use super::{Identity, TenantIssuer, enc, https_uri, items, store};
+use super::{Identity, TenantIssuer, enc, items, store, tenant_oidc::IssuerConfig};
 use hyper::HeaderMap;
 use ring::digest::{SHA256, digest};
 use rustls::pki_types::{CertificateDer, UnixTime};
@@ -44,7 +44,7 @@ impl Default for Throughput {
 }
 
 /// Registration data, independent of a node's clocks, balances and live verifiers.
-struct Registration {
+struct Registration<'a> {
     cell: u32,
     storage_mb: Option<u64>,
     objects: Option<u64>,
@@ -52,6 +52,7 @@ struct Registration {
     limit: Option<RequestLimit>,
     anchors: BTreeSet<String>,
     credentials: Vec<CaBundle>,
+    oidc: Vec<IssuerConfig<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -298,8 +299,8 @@ impl Reserved {
     }
 }
 
-impl Registration {
-    fn parse(obj: &Value) -> Result<Self, String> {
+impl<'a> Registration<'a> {
+    fn parse(obj: &'a Value) -> Result<Self, String> {
         if obj.get("spec").is_some_and(|v| !v.is_object()) {
             return Err("spec must be an object".into());
         }
@@ -357,76 +358,25 @@ impl Registration {
             limit,
             anchors,
             credentials,
+            oidc: IssuerConfig::parse(spec)?,
         })
     }
-}
-
-/// Check the same issuer options as `TenantIssuer::parse` using borrowed fields.
-/// TLS clients, refresh locks and token caches belong to the published registry.
-fn validate_issuers(spec: &Value) -> Result<&[Value], String> {
-    let Some(config) = spec.get("oidc") else { return Ok(&[]) };
-    let entries = config
-        .as_array()
-        .filter(|a| a.len() <= 8)
-        .ok_or("spec.oidc must be an array of at most 8 issuers")?;
-    for (i, entry) in entries.iter().enumerate() {
-        for (name, v) in entry.as_object().ok_or("spec.oidc[] must be an object")? {
-            let value = v
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| format!("invalid spec.oidc[].{name}"))?;
-            match name.as_str() {
-                "issuerURL" => {
-                    if https_uri(value)?.query().is_some() {
-                        return Err("OIDC issuer URL cannot contain a query".into());
-                    }
-                }
-                "discoveryURL" => {
-                    https_uri(value)?;
-                }
-                "caBundle" => {
-                    store(&certificates(value)?)?;
-                }
-                "prefix" => {
-                    if value.len() > 63
-                        || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                    {
-                        return Err("use a distinct spec.oidc[].prefix for each issuer".into());
-                    }
-                }
-                "clientID" | "usernameClaim" | "groupsClaim" => {}
-                _ => return Err(format!("unknown spec.oidc[].{name}")),
-            }
-        }
-        entry.get("issuerURL").ok_or("spec.oidc[].issuerURL is required")?;
-        entry.get("clientID").ok_or("spec.oidc[].clientID is required")?;
-        if entries.len() != 1 && entry.get("prefix").is_none() {
-            return Err("use a distinct spec.oidc[].prefix for each issuer".into());
-        }
-        if entries[..i]
-            .iter()
-            .any(|o| o["issuerURL"] == entry["issuerURL"] || o["prefix"] == entry["prefix"])
-        {
-            return Err("spec.oidc requires unique issuer URLs and prefixes".into());
-        }
-    }
-    Ok(entries)
 }
 
 impl Tenant {
     /// Validate the write and return its complete cross-tenant CA membership.
     pub(crate) fn validate(obj: &Value, reserved: &Reserved) -> Result<BTreeSet<String>, String> {
         let registration = Registration::parse(obj)?;
-        let issuers = validate_issuers(&obj["spec"])?;
         reserved.check(&registration.anchors, |issuer, client| {
-            issuers.iter().any(|o| o["issuerURL"] == issuer && o["clientID"] == client)
+            registration.oidc.iter().any(|o| o.issuer == issuer && o.client_id == client)
         })?;
         Ok(registration.anchors)
     }
 
     fn publish(obj: &Value, uid: &str, old: Option<&Self>) -> Result<Self, String> {
         let r = Registration::parse(obj)?;
-        let oidc = TenantIssuer::parse(&obj["spec"], old.map_or(&[], |t| &t.oidc))?;
+        let prior = old.map_or(&[][..], |t| &t.oidc);
+        let oidc = r.oidc.into_iter().map(|o| o.publish(prior)).collect::<Result<_, _>>()?;
         let mut credentials = Vec::with_capacity(r.credentials.len());
         for bundle in r.credentials {
             let prior = old.and_then(|t| {

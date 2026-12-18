@@ -234,9 +234,31 @@ fn registry_invalidates_only_changed_issuers() {
 }
 
 #[test]
+fn oidc_verifier_reuse_tracks_the_ca_set() {
+    let dir = tls::dir("issuer-roots");
+    let [a, b] = ["a", "b"].map(|name| {
+        tls::ca(&dir, name);
+        std::fs::read_to_string(dir.join(format!("{name}.crt"))).unwrap()
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+    let build = |pem: &str, old: &Registry| {
+        let obj = json!({"metadata":{"uid":"t"}, "spec":{"oidc":[{
+            "issuerURL":"https://id.example", "clientID":"app", "caBundle":pem
+        }]}});
+        Registry::build(std::iter::once(&obj), old)
+    };
+    let r = build(&format!("{a}{b}"), &Registry::default());
+    let original = &r.tenants["t"].oidc[0];
+    let reordered = build(&format!("{b}{a}{b}"), &r);
+    assert!(reordered.tenants["t"].trusts(original));
+    assert!(!build(&b, &reordered).tenants["t"].trusts(original));
+}
+
+#[test]
 fn throughput_fields_and_validation() {
     let obj = |config: Value| json!({"spec":{"throughput":config}});
-    let t = Registration::parse(&obj(json!({}))).unwrap();
+    let empty = obj(json!({}));
+    let t = Registration::parse(&empty).unwrap();
     let defaults = Throughput {
         weight: 1,
         max_reads_in_flight: None,

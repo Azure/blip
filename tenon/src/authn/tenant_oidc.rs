@@ -25,86 +25,97 @@ struct Refresh {
     loaded: Option<Instant>,
 }
 
-impl TenantIssuer {
-    pub(super) fn parse(spec: &Value, old: &[Arc<Self>]) -> Result<Vec<Arc<Self>>, String> {
+/// Registration validation borrows the strings and checks any supplied roots.
+/// TLS clients, key caches and refresh state belong only to published issuers.
+#[derive(Default)]
+pub(super) struct IssuerConfig<'a> {
+    pub(super) issuer: &'a str,
+    pub(super) client_id: &'a str,
+    username_claim: Option<&'a str>,
+    groups_claim: Option<&'a str>,
+    prefix: Option<&'a str>,
+    discovery_url: Option<&'a str>,
+    ca: Option<(Vec<CertificateDer<'static>>, rustls::RootCertStore)>,
+}
+
+impl<'a> IssuerConfig<'a> {
+    pub(super) fn parse(spec: &'a Value) -> Result<Vec<Self>, String> {
         let Some(config) = spec.get("oidc") else { return Ok(vec![]) };
         let entries = config
             .as_array()
             .filter(|a| a.len() <= 8)
             .ok_or("spec.oidc must be an array of at most 8 issuers")?;
-        let mut issuers: Vec<Arc<Self>> = Vec::new();
+        let mut issuers = Vec::<Self>::with_capacity(entries.len());
         for entry in entries {
-            for name in entry.as_object().ok_or("spec.oidc[] must be an object")?.keys() {
-                if !matches!(
-                    name.as_str(),
-                    "issuerURL"
-                        | "clientID"
-                        | "usernameClaim"
-                        | "groupsClaim"
-                        | "prefix"
-                        | "caBundle"
-                        | "discoveryURL"
-                ) {
-                    return Err(format!("unknown spec.oidc[].{name}"));
+            let mut c = Self::default();
+            for (name, v) in entry.as_object().ok_or("spec.oidc[] must be an object")? {
+                let value = v
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| format!("invalid spec.oidc[].{name}"))?;
+                match name.as_str() {
+                    "issuerURL" => c.issuer = value,
+                    "clientID" => c.client_id = value,
+                    "usernameClaim" => c.username_claim = Some(value),
+                    "groupsClaim" => c.groups_claim = Some(value),
+                    "prefix" => c.prefix = Some(value),
+                    "discoveryURL" => c.discovery_url = Some(value),
+                    "caBundle" => {
+                        let roots = proxy::certificates(value)?;
+                        let trust = store(&roots)?;
+                        c.ca = Some((roots, trust));
+                    }
+                    _ => return Err(format!("unknown spec.oidc[].{name}")),
                 }
             }
-            let field = |key: &str| {
-                entry
-                    .get(key)
-                    .map(|v| {
-                        v.as_str()
-                            .filter(|s| !s.trim().is_empty())
-                            .map(str::to_owned)
-                            .ok_or_else(|| format!("invalid spec.oidc[].{key}"))
-                    })
-                    .transpose()
-            };
-            let issuer = field("issuerURL")?.ok_or("spec.oidc[].issuerURL is required")?;
-            let prefix = match field("prefix")? {
-                Some(p)
-                    if p.len() <= 63
-                        && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) =>
-                {
-                    format!("oidc:{p}:")
-                }
-                None if entries.len() == 1 => "oidc:".into(),
-                _ => return Err("use a distinct spec.oidc[].prefix for each issuer".into()),
-            };
-            if issuers
-                .iter()
-                .any(|o| o.verifier.f.issuer == issuer || o.verifier.f.groups_prefix == prefix)
-            {
+            if c.issuer.is_empty() {
+                return Err("spec.oidc[].issuerURL is required".into());
+            }
+            if c.client_id.is_empty() {
+                return Err("spec.oidc[].clientID is required".into());
+            }
+            Oidc::validate(c.issuer, c.client_id, c.discovery_url)?;
+            let valid_prefix = c.prefix.map_or(entries.len() == 1, |p| {
+                p.len() <= 63 && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            });
+            if !valid_prefix {
+                return Err("use a distinct spec.oidc[].prefix for each issuer".into());
+            }
+            if issuers.iter().any(|o| o.issuer == c.issuer || o.prefix == c.prefix) {
                 return Err("spec.oidc requires unique issuer URLs and prefixes".into());
             }
-            let f = OidcFlags {
-                issuer,
-                client_id: field("clientID")?.ok_or("spec.oidc[].clientID is required")?,
-                username_claim: field("usernameClaim")?,
-                username_prefix: Some(prefix.clone()),
-                groups_claim: field("groupsClaim")?,
-                groups_prefix: prefix,
-                discovery_url: field("discoveryURL")?,
-                ca_file: None,
-            };
-            let roots = match field("caBundle")? {
-                Some(pem) => proxy::certificates(&pem)?,
-                None => vec![],
-            };
-            if let Some(prior) = old.iter().find(|o| o.verifier.f == f && o.roots == roots) {
-                issuers.push(prior.clone());
-                continue;
-            }
-            let trust =
-                if roots.is_empty() { PUBLIC_ROOTS.clone() } else { Arc::new(store(&roots)?) };
-            issuers.push(Arc::new(Self {
-                verifier: Oidc::new(f, trust)?,
-                roots,
-                refresh: Mutex::default(),
-            }));
+            issuers.push(c);
         }
         Ok(issuers)
     }
 
+    pub(super) fn publish(self, old: &[Arc<TenantIssuer>]) -> Result<Arc<TenantIssuer>, String> {
+        let prefix = self.prefix.map_or_else(|| "oidc:".into(), |p| format!("oidc:{p}:"));
+        let f = OidcFlags {
+            issuer: self.issuer.into(),
+            client_id: self.client_id.into(),
+            username_claim: self.username_claim.map(str::to_owned),
+            username_prefix: Some(prefix.clone()),
+            groups_claim: self.groups_claim.map(str::to_owned),
+            groups_prefix: prefix,
+            discovery_url: self.discovery_url.map(str::to_owned),
+            ca_file: None,
+        };
+        let (roots, trust) = self.ca.unzip();
+        let roots = roots.unwrap_or_default();
+        if let Some(prior) = old.iter().find(|o| o.verifier.f == f && o.roots == roots) {
+            return Ok(prior.clone());
+        }
+        let trust = trust.map_or_else(|| PUBLIC_ROOTS.clone(), Arc::new);
+        Ok(Arc::new(TenantIssuer {
+            verifier: Oidc::from_validated(f, trust)?,
+            roots,
+            refresh: Mutex::default(),
+        }))
+    }
+}
+
+impl TenantIssuer {
     pub(super) fn matches(&self, issuer: &str, client: &str) -> bool {
         self.verifier.f.issuer == issuer && self.verifier.f.client_id == client
     }
