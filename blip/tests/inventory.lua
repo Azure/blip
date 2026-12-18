@@ -57,6 +57,7 @@ on_read = function(name)
   if name == "west-1" then deployment.status.active = {name = "east", uid = "next"} end
 end
 local f = load_fabric()
+assert(not f.managed and not f.overlay)
 assert(table.concat(reads, ",") == "default,west,west-1,west-2")
 assert(generation() == "next" and f.generation == "root")
 assert(#f.ordered_hosts == 2 and f.ordered_hosts[1] == f.hosts.ih and f.ordered_hosts[2] == f.by_name.a)
@@ -182,6 +183,16 @@ reject("shared peer public key")
 peer(tenant, key1, "10.42.0.21:1")
 peer(other, key2, "10.42.0.21:65535")
 assert(load_fabric().tenants.t1.peer.publicKey == key2)
+
+-- Adjacent guest slices, hosts and an endpoint share a managed run. Only
+-- host addresses enter the overlay, and the shared gateway appears once.
+tenant.networks.z = "10.2.0.0/+24"
+host.address, one.spec.hosts[1].address = "10.2.2.0", "10.2.2.1"
+host.endpoint = "10.2.2.2:51820"
+local routes = load_fabric(true)
+assert(#routes.overlay == 1 and routes.overlay[1][1] == 0x0a020200 and routes.overlay[1][2] == 0x0a020201)
+assert(#routes.managed == 4 and routes.managed[1][1] == 0x0a020000 and routes.managed[1][2] == 0x0a020202)
+assert(routes.managed[2][1] == 0x0a2a0015 and routes.managed[2][2] == 0x0a2a0015)
 
 -- Restored keys stay quarantined through incremental catch-up. A reset,
 -- unlike a disconnect, replaces the candidate set even when it is empty.

@@ -1,28 +1,9 @@
 -- Only the platform sees the inventory and the cell streams. A node gets
 -- routing policy for its own slices and a matching vector of keys.
 local NODE, RESOURCE = "compute.tenon.io/node", "blipnodenetworks"
-local fabric, managed, hosts, full
+local fabric, full
 local nodes, cells, customers, owners = {}, {}, {}, {}
 local waiting = {}
-
--- The loader has already checked syntax, alignment and disjointness. Send
--- exact inclusive runs, with no ownership information for unrelated ranges.
-local function address(s)
-  local a, b, c, d = s:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)")
-  return (tonumber(a) << 24) | (tonumber(b) << 16) | (tonumber(c) << 8) | tonumber(d)
-end
-
-local function compact(ends)
-  local starts, runs = {}, array({})
-  for ip in pairs(ends) do starts[#starts+1] = ip end
-  table.sort(starts)
-  for _, ip in ipairs(starts) do
-    local last = runs[#runs]
-    if last and last[2]+1 == ip then last[2] = ends[ip]
-    else runs[#runs+1] = {ip, ends[ip]} end
-  end
-  return runs
-end
 
 -- Each peer costs a kernel task. Above 1024 hosts use a ring in each cell
 -- and two direct links per host into each larger cell. Count slots across
@@ -57,11 +38,8 @@ local function probes()
 end
 
 function init()
-  fabric = load_fabric()
-  local reserved, overlay = {}, {}
+  fabric = load_fabric(true) -- include managed and overlay ranges
   for _, h in ipairs(fabric.ordered_hosts) do
-    local ip, endpoint = address(h.address), address(h.endpoint)
-    overlay[ip], reserved[ip], reserved[endpoint] = ip, ip, endpoint
     nodes[h.name] = {probes = {}, tenants = array({})}
     waiting[h.cell] = true
     local cell = cells[h.cell] or {id = h.cell, names = {}, candidates = {}}
@@ -70,25 +48,18 @@ function init()
   probes()
   -- Index just the actual slices, sharing each network map among its nodes.
   for _, t in ipairs(fabric.ordered_tenants) do
-    if t.peer then
-      customers[t.peer.publicKey] = true
-      local ip = address(t.peer.endpoint)
-      reserved[ip] = ip
-    end
+    if t.peer then customers[t.peer.publicKey] = true end
     local policy = {networks = t.networks, egress = t.egress, peer = t.peer}
     for name, cidr in pairs(t.networks) do
       local tenants = nodes[name].tenants
-      -- Reserve every slice globally. Only mesh tenants get guest routes or neighbor edges.
+      -- Only mesh tenants get guest routes or neighbor edges.
       if t.egress == "MeshOnly" or t.egress == "Internet" then
         tenants[#tenants+1] = policy
       else
         tenants[#tenants+1] = {networks = {[name] = cidr}, egress = t.egress, peer = t.peer}
       end
-      local ip, len = address(cidr), tonumber(cidr:match("(%d+)$"))
-      reserved[ip] = ip + (1 << (32-len)) - 1
     end
   end
-  managed, hosts = compact(reserved), compact(overlay)
   -- A fresh controller starts with no keys. Let the first replays finish
   -- before replacing live projections. Bound the wait for a stalled cell.
   queue("*", 5)
@@ -223,7 +194,7 @@ local function project(name)
   -- Echo the checked local key instead of distributing every customer's
   -- gateway key to every node. A new local key starts in quarantine.
   return {generation = fabric.generation, host = {name = name, uid = h.uid, address = h.address},
-          peers = peers, tenants = nodes[name].tenants, managed = managed, hosts = hosts},
+          peers = peers, tenants = nodes[name].tenants, managed = fabric.managed, hosts = fabric.overlay},
          {publicKey = nodes[name].key or "", keys = keys}
 end
 

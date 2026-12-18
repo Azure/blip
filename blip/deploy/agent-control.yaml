@@ -114,10 +114,17 @@ spec:
         return ip, last
       end
 
-      local function validate(f)
+      local function extend(runs, first, last)
+        local previous = runs[#runs]
+        if previous and previous[2] + 1 == first then previous[2] = last
+        else runs[#runs + 1] = {first, last} end
+      end
+
+      local function validate(f, ranges)
         -- Sort just the numeric starts, reserving both ends of every guest
         -- network and a single address for each host, endpoint and gateway.
         local starts, ends = {}, {}
+        local overlay = ranges and {}
         local overlap = "overlapping fabric networks or host addresses"
         local function reserve(first, last)
           assert(not ends[first], overlap)
@@ -131,6 +138,7 @@ spec:
             and type(h.ring) == "string" and math.type(h.cell) == "integer" and h.cell >= 0 and h.cell <= 0xffffffff
             and port == 51820 and private(ip), "invalid or duplicate fabric host: " .. tostring(h.name))
           f.by_name[h.name], f.hosts[h.uid] = h, h
+          if overlay then overlay[ip] = true end
           reserve(ip)
           reserve(addr)
         end
@@ -165,9 +173,18 @@ spec:
         end
         table.sort(starts)
         for i = 2, #starts do assert(ends[starts[i - 1]] < starts[i], overlap) end
+        -- Only the network projector needs inclusive runs. Reuse the validated
+        -- order; schedulers retain neither the ranges nor a per-host address map.
+        if overlay then
+          f.managed, f.overlay = array({}), array({})
+          for _, ip in ipairs(starts) do
+            extend(f.managed, ip, ends[ip])
+            if overlay[ip] then extend(f.overlay, ip, ip) end
+          end
+        end
       end
 
-      function load_fabric()
+      function load_fabric(ranges)
         local ref = active()
         assert(ref and nonempty(ref.name), "missing active sandbox deployment reference")
         local root = chunk(ref)
@@ -194,7 +211,7 @@ spec:
         end
         local f = {hosts = {}, by_name = {}, tenants = {}, ordered_hosts = hosts,
           ordered_tenants = tenants, generation = ref.uid}
-        validate(f)
+        validate(f, ranges)
         return f
       end
     end
