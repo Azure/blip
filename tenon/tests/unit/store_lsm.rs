@@ -6,6 +6,12 @@ use std::collections::BTreeMap;
 const MARK: u8 = 0xFF;
 
 impl Lsm {
+    /// Force one flush without starting any new compactions.
+    fn flush_rows(&mut self, batch: Vec<Mutation>) -> io::Result<()> {
+        self.write_lazy(vec![], batch)?;
+        self.barrier()
+    }
+
     /// Run the current jobs to completion (tests).
     fn run(&mut self) -> io::Result<()> {
         while self.working() {
@@ -698,9 +704,12 @@ fn model_crashes(bg: bool) {
                         (0..1 + rng.below(4)).all(|_| {
                             let ok = lsm.maintain().is_ok();
                             // (The background thread's progress is its own.)
-                            let j =
-                                lsm.jobs[TIERED].as_ref().is_some_and(|j| bg || j.last.is_some());
-                            both += (lsm.jobs[L0].is_some() && j) as usize;
+                            let tier = if bg {
+                                lsm.active(TIERED)
+                            } else {
+                                lsm.jobs[TIERED].as_ref().is_some_and(|j| j.last.is_some())
+                            };
+                            both += (lsm.active(L0) && tier) as usize;
                             ok
                         })
                     }
@@ -737,7 +746,7 @@ fn model_crashes(bg: bool) {
                 }
                 continue;
             }
-            resumed += (lsm.jobs[TIERED].is_some() || lsm.jobs[L0].is_some()) as usize;
+            resumed += (lsm.active(TIERED) || lsm.active(L0)) as usize;
             drop(lsm);
             sim.crash();
             let mut tries = 0;
@@ -806,14 +815,14 @@ fn scan_reads_do_not_scale_with_db_size() {
         lsm.maintain().unwrap();
     }
     lsm.settle().unwrap();
-    assert!(lsm.level_files().len() > 3 && lsm.levels.iter().flatten().count() > 100);
+    assert!(lsm.level_files().len() > 3 && lsm.levels.files().count() > 100);
     for (from, n, want) in [(&b""[..], 1, 1), (b"k01000", 3, 3), (b"k01999", 5, 1)] {
         let before = reads.load(std::sync::atomic::Ordering::Relaxed);
         let got = lsm.scan(from, b"\xff", n).unwrap();
         assert_eq!(got.len(), want);
         let used = reads.load(std::sync::atomic::Ordering::Relaxed) - before;
         assert!(
-            used <= 2 * (lsm.levels.len() + lsm.levels[0].len()) + 2,
+            used <= 2 * (lsm.levels.len() + lsm.levels.l0.len()) + 2,
             "scan from {from:?} did {used} reads"
         );
     }
@@ -868,11 +877,7 @@ fn frozen_merges_survive_flush_and_repeated_prepends() -> io::Result<()> {
         let mut opts = small();
         opts.l0_files = 1;
         let mut l = open(Box::new(disk.clone()), opts.clone(), bg)?;
-        let flush = |l: &mut Lsm, batch| -> io::Result<()> {
-            l.write_lazy(vec![], batch)?;
-            l.barrier()
-        };
-        flush(&mut l, vec![Mutation::Put(key(50), vec![1]), Mutation::Put(key(51), vec![MARK])])?;
+        l.flush_rows(vec![Mutation::Put(key(50), vec![1]), Mutation::Put(key(51), vec![MARK])])?;
         assert!(l.start_l0());
         l.run()?;
         let batch = |n| {
@@ -881,17 +886,17 @@ fn frozen_merges_survive_flush_and_repeated_prepends() -> io::Result<()> {
                 .chain([Mutation::Merge(key(50), vec![n])])
                 .collect()
         };
-        flush(&mut l, batch(2))?;
+        l.flush_rows(batch(2))?;
         assert!(l.start_l0());
         l.run()?;
         let frozen = l.clock;
         assert!(l.start_compact());
         let tier = pause(&mut l, TIERED)?;
         l.set_horizon(1);
-        flush(&mut l, batch(3))?;
+        l.flush_rows(batch(3))?;
         assert!(l.start_l0());
         let l0 = pause(&mut l, L0)?;
-        flush(&mut l, vec![Mutation::Merge(key(50), vec![4])])?;
+        l.flush_rows(vec![Mutation::Merge(key(50), vec![4])])?;
         if let Some(done) = l0 {
             l.install_done(done)?;
         } else {
@@ -923,6 +928,57 @@ fn frozen_merges_survive_flush_and_repeated_prepends() -> io::Result<()> {
     Ok(())
 }
 
+/// Both merges discard every key, even though a later flush covers the same keys. Neither
+/// may probe that newer data as a reason to retain tombstones, or leave an empty tier behind.
+#[test]
+fn empty_merges_keep_older_suffix_and_newer_writes() -> io::Result<()> {
+    let disk = SimDisk::new(9);
+    let mut opts = small();
+    opts.l0_files = 1;
+    let mut l = Lsm::open(Box::new(disk.clone()), opts.clone())?;
+    // A large, unrelated run whose clock period won't expire during these small merges.
+    let mut rng = Rng(23);
+    let cold: Vec<_> = (0..8192).map(|_| rng.next() as u8).collect();
+    l.flush_rows(vec![Mutation::Put(key(900), cold.clone())])?;
+    assert!(l.start_l0());
+    l.run()?;
+    let cold_clock = l.clock;
+    for keys in [0..1, 1..64, 100..164] {
+        let promote = keys.start < 100;
+        l.flush_rows(keys.map(|i| Mutation::Put(key(i), vec![MARK])).collect())?;
+        if promote {
+            assert!(l.start_l0());
+            l.run()?;
+        }
+    }
+    l.set_horizon(1);
+    assert!(l.start_compact());
+    l.advance()?;
+    assert!(l.active(TIERED), "discard-only tier merge did not yield");
+    let before = l.clock;
+    assert!(l.start_l0());
+    l.advance()?;
+    assert!(l.active(L0), "discard-only L0 merge did not yield");
+    l.flush_rows(vec![Mutation::Put(key(55), vec![1]), Mutation::Put(key(155), vec![2])])?;
+    while l.active(L0) {
+        l.advance()?;
+    }
+    assert!(l.clock > before, "empty L0 output must advance the byte clock");
+    assert_eq!(l.levels.runs.len(), 3);
+    assert!(l.start_l0());
+    l.run()?;
+    assert_eq!(l.level_files(), [0, 1, 1]);
+    assert_eq!(l.levels.runs[1].clock, cold_clock);
+    drop(l);
+    disk.crash();
+    let l = Lsm::open(Box::new(disk), opts)?;
+    assert_eq!(
+        all(&l),
+        BTreeMap::from([(key(55), vec![1]), (key(155), vec![2]), (key(900), cold)])
+    );
+    Ok(())
+}
+
 /// A compaction step resumes in the input file holding its last key: reopening the consumed
 /// files every step would make a merge O(files²) in reads.
 #[test]
@@ -938,11 +994,12 @@ fn compaction_reads_are_linear_in_input_files() {
         lsm.maintain().unwrap();
     }
     lsm.settle().unwrap();
-    let level = (1..lsm.levels.len()).max_by_key(|&i| lsm.levels[i].len()).unwrap();
-    let bot = lsm.levels[level].clone();
-    let blocks = bot.len() * (1 + 128 / 64 + 1);
-    assert!(bot.len() > 50, "{}", bot.len());
-    lsm.jobs[TIERED] = Some(Job { level, bot, horizons: lsm.horizons.clone(), ..Job::default() });
+    let (older, run) =
+        lsm.levels.runs.iter().rev().enumerate().max_by_key(|(_, r)| r.files.len()).unwrap();
+    let blocks = run.files.len() * (1 + 128 / 64 + 1);
+    assert!(run.files.len() > 50, "{}", run.files.len());
+    let input = Input::Tier { span: RunSpan { count: 1, older }, clock: run.clock };
+    lsm.jobs[TIERED] = Some(Job::new(input, &lsm.horizons));
     let before = reads.load(std::sync::atomic::Ordering::Relaxed);
     lsm.run().unwrap();
     let used = reads.load(std::sync::atomic::Ordering::Relaxed) - before;
@@ -958,38 +1015,34 @@ fn tiers_stay_logarithmic() {
     opts.sst_bytes = 512;
     let mut lsm = Lsm::open(Box::new(SimDisk::new(5)), opts).unwrap();
     let mut rng = Rng(3);
-    let (mut overlapped, mut both, mut prev) = (false, false, None::<(Option<u64>, usize)>);
+    let (mut overlapped, mut both) = (false, false);
     for i in 0..6_000 {
         let k = key(rng.below(2000));
         lsm.write(vec![Mutation::Put(k, vec![i as u8; 4])]).unwrap();
+        let installs = lsm.installs;
         lsm.maintain().unwrap();
-        // A flush installed while a compaction runs: an L0 file the job did not take.
-        overlapped |= lsm.jobs[TIERED].as_ref().is_some_and(|j| {
-            let taken = |m: &SstMeta| j.top.iter().flatten().any(|t| t.id == m.id);
-            lsm.levels[0].iter().any(|m| !taken(m))
-        });
-        // An L0 merge installed during a Clock compaction (which shifts the job's level).
-        let cur = lsm.jobs[TIERED].as_ref().map(|j| (j.bot.first().map(|m| m.id), j.level));
-        both |= matches!((prev, cur), (Some(a), Some(b)) if a.0 == b.0 && a.1 != b.1);
-        prev = cur;
-        assert!(lsm.levels[0].len() <= 2 * lsm.opts.l0_files);
+        overlapped |= lsm.active(TIERED) && lsm.installs > installs;
+        if let Some(Job { input: Input::Tier { span, .. }, .. }) = &lsm.jobs[TIERED] {
+            // New runs were prepended above the frozen tier inputs.
+            both |= span.range(&lsm.levels).start > 0;
+        }
+        assert!(lsm.levels.l0.len() <= 2 * lsm.opts.l0_files);
         assert!(lsm.levels.len() <= MAX_RUNS + TIER, "{:?}", lsm.level_files());
     }
     assert!(overlapped, "overlapped");
     assert!(both, "both");
     lsm.settle().unwrap();
-    let size = |l: &Vec<SstMeta>| l.iter().map(|m| m.index_off).sum::<u64>();
-    let runs: Vec<u64> = lsm.levels[1..].iter().map(size).collect();
-    assert!(runs.iter().all(|&s| s > 0));
-    assert_eq!(lsm.run_clocks.len(), runs.len());
-    assert!(lsm.run_clocks.windows(2).all(|w| w[0] >= w[1]));
-    for (i, &s) in runs.iter().enumerate() {
+    let runs = &lsm.levels.runs;
+    assert!(runs.windows(2).all(|w| w[0].clock >= w[1].clock));
+    for (i, run) in runs.iter().enumerate() {
+        let s = run.files.iter().map(|m| m.index_off).sum::<u64>();
+        assert!(s > 0);
         let p = clock_period(s);
         assert_eq!(
-            lsm.run_clocks[i] / p,
+            run.clock / p,
             lsm.clock / p,
             "run {i} (size={s}, rc={}, clock={}) left overdue",
-            lsm.run_clocks[i],
+            run.clock,
             lsm.clock
         );
     }
@@ -1131,7 +1184,7 @@ fn maintain_holds_hard_caps() {
                 assert!(lsm.mem_bytes < 4 * 256 + 4 * 64, "{}", lsm.mem_bytes);
                 assert!(lsm.levels.len() < MAX_RUNS + 2 * TIER);
             }
-            assert!(lsm.levels[0].len() <= 2 * lsm.opts.l0_files);
+            assert!(lsm.levels.l0.len() <= 2 * lsm.opts.l0_files);
         }
         assert!(bg || busy);
         lsm.settle().unwrap();
@@ -1159,7 +1212,7 @@ fn background_stall_holds_writers() {
         // Freeze as usual, but withhold the handoff to simulate a stalled worker.
         lsm.start_jobs().unwrap();
     }
-    assert!(lsm.jobs[FLUSH].is_some() && !lsm.hard(), "the flush stalls");
+    assert!(lsm.active(FLUSH) && !lsm.hard(), "the flush stalls");
     assert_eq!(lsm.due(), Some(POLL));
     while !lsm.hard() {
         put(&mut lsm).unwrap();
@@ -1198,12 +1251,12 @@ fn background_merge_does_not_charge_inline_slowdown() {
     }
     gate.shut(true);
     lsm.maintain().unwrap();
-    assert!(lsm.jobs[L0].is_some(), "the L0 merge stalls");
+    assert!(lsm.active(L0), "the L0 merge stalls");
     for _ in 0..24 {
         put(&mut lsm).unwrap();
         lsm.maintain().unwrap();
     }
-    assert!(lsm.jobs[FLUSH].is_some());
+    assert!(lsm.active(FLUSH));
     assert_eq!(lsm.debt, 0);
     assert!(!lsm.busy());
     assert_eq!(lsm.due(), None);
@@ -1220,8 +1273,8 @@ fn l0_backlog_does_not_hold_writers() {
     let mut opts = small();
     opts.memtable_bytes = 1024;
     let mut lsm = Lsm::open(Box::new(SimDisk::new(1)), opts).unwrap();
-    let file = SstMeta::default();
-    lsm.levels = Arc::new(vec![vec![file; 2 * lsm.opts.l0_files], vec![]]);
+    let l0 = vec![Files::from([SstMeta::default()]); 2 * lsm.opts.l0_files];
+    lsm.levels = Arc::new(Levels { l0, runs: vec![] });
     lsm.write(vec![Mutation::Put(key(0), vec![1; 40])]).unwrap();
     assert!(lsm.debt > 0, "inline compaction still charges slowdown");
     assert!(!lsm.busy());
@@ -1232,8 +1285,9 @@ fn l0_backlog_does_not_hold_writers() {
 #[test]
 fn tier_backlog_does_not_hold_writers() {
     let mut lsm = Lsm::open(Box::new(SimDisk::new(1)), small()).unwrap();
-    lsm.levels = Arc::new(vec![vec![]; MAX_RUNS + TIER]);
-    lsm.jobs[TIERED] = Some(Job::default());
+    let run = Run::new(Files::from([SstMeta::default()]), 0);
+    lsm.levels = Arc::new(Levels { l0: vec![], runs: vec![run; MAX_RUNS + TIER - 1] });
+    assert!(lsm.start_compact());
     assert!(!lsm.busy());
 }
 
@@ -1252,7 +1306,7 @@ fn background_job_reads_retired_files() {
         lsm.start_flush().unwrap();
         lsm.run().unwrap();
     }
-    let l0: Vec<String> = lsm.levels[0].iter().map(SstMeta::name).collect();
+    let l0: Vec<String> = lsm.levels.l0.iter().map(|f| f[0].name()).collect();
     assert_eq!(l0.len(), 2);
     let mut want: BTreeMap<_, _> = (0..8).map(|i| (key(i), b"v".to_vec())).collect();
     // The L0 merge finishes on the thread; it is not installed yet.
@@ -1268,8 +1322,7 @@ fn background_job_reads_retired_files() {
     lsm.hand_over().unwrap();
     // Installs the merge while the flush (stalled at its first read) holds the old L0 files.
     lsm.install_done(merge).unwrap();
-    lsm.reap().unwrap();
-    assert!(lsm.levels[0].is_empty() && lsm.jobs[FLUSH].is_some());
+    assert!(lsm.levels.l0.is_empty() && lsm.active(FLUSH));
     assert_eq!(all(&lsm), want);
     let names = sim.list().unwrap();
     assert!(l0.iter().all(|n| names.contains(n)), "retired files are kept");
@@ -1327,7 +1380,7 @@ fn flush_reads_each_l0_index_once() {
         lsm.start_flush().unwrap();
         lsm.run().unwrap();
     }
-    assert_eq!(lsm.levels[0].len(), 3);
+    assert_eq!(lsm.levels.l0.len(), 3);
     let puts = (0..50).map(|i| Mutation::Merge(key(i), vec![9; 8]));
     lsm.write(puts.collect()).unwrap();
     lsm.start_flush().unwrap();
@@ -1357,7 +1410,7 @@ fn flush_reads_each_lower_index_once() {
         lsm.run().unwrap();
     }
     assert_eq!(lsm.levels.len(), 4, "three runs below L0");
-    let indexes: usize = lsm.levels[1..].iter().map(|l| l.len()).sum();
+    let indexes: usize = lsm.levels.runs.iter().map(|r| r.files.len()).sum();
     let puts = (0..49).map(|i| Mutation::Merge(key(2 * i + 1), vec![9; 8]));
     lsm.write(puts.collect()).unwrap();
     lsm.start_flush().unwrap();
@@ -1440,8 +1493,8 @@ fn missing_manifest_sst_is_error() -> io::Result<()> {
         lsm.write(vec![Mutation::Put(key(i), vec![i as u8; 64])])?;
         lsm.settle()?;
     }
-    assert!(lsm.levels.len() > 1 && !lsm.levels[0].is_empty());
-    for file in lsm.levels.iter().flatten() {
+    assert!(lsm.levels.len() > 1 && !lsm.levels.l0.is_empty());
+    for (_, file) in lsm.levels.files() {
         check_missing(&disk, &file.name())?;
     }
     Ok(())
@@ -1770,7 +1823,7 @@ fn shrinkage_reclaims_space_and_deletes() {
         lsm.maintain().unwrap();
     }
     lsm.settle().unwrap();
-    let peak_bytes: u64 = lsm.levels.iter().flatten().map(|m| m.index_off).sum();
+    let peak_bytes: u64 = lsm.levels.files().map(|(_, m)| m.index_off).sum();
     assert!(peak_bytes > 20_000, "peak_bytes={peak_bytes}");
 
     // Delete 95% of keys.
@@ -1789,7 +1842,7 @@ fn shrinkage_reclaims_space_and_deletes() {
     }
     lsm.settle().unwrap();
 
-    let final_bytes: u64 = lsm.levels.iter().flatten().map(|m| m.index_off).sum();
+    let final_bytes: u64 = lsm.levels.files().map(|(_, m)| m.index_off).sum();
     assert!(
         final_bytes < peak_bytes / 4,
         "space was not reclaimed: peak={peak_bytes}, final={final_bytes}"
@@ -1801,7 +1854,7 @@ fn shrinkage_reclaims_space_and_deletes() {
         b"",
         None,
         Vec::new(),
-        lsm.levels.iter().map(|l| &l[..]).collect(),
+        sources(&lsm.levels.l0, &lsm.levels.runs),
     );
     let mut sst_keys = 0usize;
     while let Some((k, chain)) = m.next().unwrap() {
@@ -1835,7 +1888,7 @@ fn mvcc_shadowed_full_values_are_reclaimed() {
         lsm.maintain().unwrap();
     }
     lsm.settle().unwrap();
-    let peak_bytes: u64 = lsm.levels.iter().flatten().map(|m| m.index_off).sum();
+    let peak_bytes: u64 = lsm.levels.files().map(|(_, m)| m.index_off).sum();
 
     // Shadow 95% of keys with filterable MVCC tombstones at rev=5 and advance horizon.
     for i in live..total {
@@ -1858,7 +1911,7 @@ fn mvcc_shadowed_full_values_are_reclaimed() {
     }
     lsm.settle().unwrap();
 
-    let final_bytes: u64 = lsm.levels.iter().flatten().map(|m| m.index_off).sum();
+    let final_bytes: u64 = lsm.levels.files().map(|(_, m)| m.index_off).sum();
     assert!(
         final_bytes < peak_bytes / 4,
         "shadowed full values were not reclaimed: peak={peak_bytes}, final={final_bytes}"
@@ -1869,7 +1922,7 @@ fn mvcc_shadowed_full_values_are_reclaimed() {
         b"",
         None,
         Vec::new(),
-        lsm.levels.iter().map(|l| &l[..]).collect(),
+        sources(&lsm.levels.l0, &lsm.levels.runs),
     );
     let mut sst_keys = 0usize;
     while let Some((k, chain)) = m.next().unwrap() {
@@ -1895,12 +1948,12 @@ fn manifest_v3_roundtrip() {
         }
         lsm.settle().unwrap();
         assert!(lsm.clock > 0);
-        assert!(!lsm.run_clocks.is_empty());
-        (lsm.clock, lsm.run_clocks.clone())
+        assert!(!lsm.levels.runs.is_empty());
+        (lsm.clock, lsm.levels.runs.iter().map(|r| r.clock).collect::<Vec<_>>())
     };
     let lsm = Lsm::open(Box::new(disk), opts).unwrap();
     assert_eq!(lsm.clock, saved_clock);
-    assert_eq!(lsm.run_clocks, saved_run_clocks);
+    assert_eq!(lsm.levels.runs.iter().map(|r| r.clock).collect::<Vec<_>>(), saved_run_clocks);
     drop(lsm);
 
     // Corrupt TNM3: run_clock > clock must be rejected.

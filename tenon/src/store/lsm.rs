@@ -35,7 +35,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
 use std::io;
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, mpsc};
@@ -72,8 +72,7 @@ const SLOW_RATIO: usize = 16;
 const DEEP_RATIO: usize = 4;
 /// Beyond this many levels, tier merges also get `SLOW_RATIO` (reads probe every run).
 const MAX_RUNS: usize = 3 * TIER;
-/// Largest id accepted from the manifest. Ids grow by one per file and `start_compact` computes
-/// `id + 4 * files`; 8x headroom keeps that arithmetic (and every later `new_id`) unreachable.
+/// Largest id accepted from the manifest. Leave ample headroom for later WAL and SST ids.
 const MAX_ID: u64 = u64::MAX / 8;
 /// While writers are held (`busy`) behind the background thread, the owner checks this often
 /// for jobs to install.
@@ -82,7 +81,54 @@ const POLL: Duration = Duration::from_millis(1);
 /// up after a restart) must not hold every client write until it finishes.
 const MAX_HOLD: Duration = Duration::from_secs(1);
 
-type Levels = Vec<Vec<SstMeta>>;
+/// A sorted, non-overlapping run. Versions share the immutable metadata; a worker snapshot
+/// pins whole runs, exactly the unit of retirement (one file per run in L0).
+type Files = Arc<[SstMeta]>;
+
+#[derive(Clone)]
+struct Run {
+    files: Files,
+    /// Byte clock when this run was last merged.
+    clock: u64,
+    /// Fixed for the run's lifetime; scheduling need only visit runs, not every SST.
+    period: u64,
+}
+
+impl Run {
+    fn new(files: Files, clock: u64) -> Self {
+        // Saturating because index offsets come from the manifest.
+        let bytes = files.iter().map(|m| m.index_off).fold(0, u64::saturating_add);
+        Self { files, clock, period: clock_period(bytes) }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Levels {
+    /// Overlapping flushes, oldest first.
+    l0: Vec<Files>,
+    /// Newest first, with non-increasing clocks. There are no empty runs.
+    runs: Vec<Run>,
+}
+
+impl Levels {
+    fn len(&self) -> usize {
+        1 + self.runs.len()
+    }
+
+    /// Manifest order: L0 oldest first, then levels 1..=runs.len().
+    fn files(&self) -> impl Iterator<Item = (usize, &SstMeta)> {
+        let l0 = self.l0.iter().map(|f| (0, &f[0]));
+        let runs =
+            self.runs.iter().enumerate().flat_map(|(i, r)| r.files.iter().map(move |m| (i + 1, m)));
+        l0.chain(runs)
+    }
+}
+
+/// Merge order: newest first, including the individual files of L0.
+fn sources<'a>(l0: &'a [Files], runs: &'a [Run]) -> impl Iterator<Item = &'a [SstMeta]> {
+    l0.iter().rev().map(AsRef::as_ref).chain(runs.iter().map(|r| &*r.files))
+}
+
 type Mem = BTreeMap<Vec<u8>, Entry>;
 /// WAL-only log puts per WAL id.
 pub type Logs = Vec<(u64, Vec<(Vec<u8>, Vec<u8>)>)>;
@@ -124,16 +170,12 @@ pub struct Lsm {
     debt: usize,
     /// Frozen memtable being flushed; its WALs stay live until the flush is installed.
     imm: Arc<Mem>,
-    /// `levels[0]` is L0 (overlapping, oldest first); the rest are sorted and non-overlapping.
     /// Replaced, never changed in place, by an install.
     levels: Arc<Levels>,
     /// Cumulative compressed bytes ingested from L0 merges (the Clock compaction time axis).
     clock: u64,
-    /// Clock value at which each run in `levels[1..]` was last merged (newest first, monotonic).
-    run_clocks: Vec<u64>,
-    /// Jobs in progress, indexed by `FLUSH`, `L0` (merge of L0 into a new newest run) and `TIERED`
-    /// (clock compaction); they touch disjoint inputs, so they interleave. Inputs stay live until
-    /// a job finishes, so a crash at any point only leaves orphan output files.
+    /// Inline or pending jobs. Hand-off moves the job to the worker; its slot stays active via
+    /// `Worker::snaps` until install. The three jobs have disjoint inputs and may interleave.
     jobs: [Option<Job>; 3],
     next_id: Arc<AtomicU64>,
     horizons: Vec<u64>,
@@ -143,8 +185,7 @@ pub struct Lsm {
     bulk: RefCell<Cache>,
     /// `get_hot` results: dropped by a write of the key or a horizon change.
     hot: RefCell<HashMap<Vec<u8>, Option<Vec<u8>>>>,
-    /// The background thread, if any (`background`): it holds the progress of the jobs, `jobs`
-    /// only what they read and where their output goes.
+    /// The background thread, if any (`background`).
     worker: Option<Worker>,
     /// Bytes synced since open, including seals and records written at freeze.
     pub(crate) wal_bytes: u64,
@@ -156,45 +197,54 @@ pub struct Lsm {
     wal_offsets: BTreeMap<u64, u64>,
 }
 
-#[derive(Default)]
+/// Only an L0 merge can change the tiers while a tier merge runs, and it can only prepend.
+/// Count from the oldest end so both steps and install find the same inputs after any prepends.
+#[derive(Clone, Copy)]
+struct RunSpan {
+    older: usize,
+    count: usize,
+}
+
+impl RunSpan {
+    fn range(self, levels: &Levels) -> Range<usize> {
+        let end = levels.runs.len() - self.older;
+        end - self.count..end
+    }
+}
+
+enum Input {
+    /// Frozen memtable and the WAL started at freeze. A flush probes every L0 index per key;
+    /// the shared cache may be too small to keep them all, so cache them for this flush.
+    Flush { wal: u64, probes: RefCell<Cache> },
+    /// Frozen oldest prefix. New flushes append beyond it.
+    L0 { count: usize },
+    /// The output inherits the clock at selection, even if L0 advances it before install.
+    Tier { span: RunSpan, clock: u64 },
+}
+
 struct Job {
-    /// `Some(id of the WAL started at freeze)` for a flush of `imm` to L0.
-    flush: Option<u64>,
+    input: Input,
     /// A later snapshot install can raise a cell's horizon before its WAL
     /// sync. Another cell's barrier may finish this job in the meantime.
     horizons: Vec<u64>,
-    /// Output level.
-    level: usize,
-    /// Input runs newer than `bot`, newest first (each L0 file is a run).
-    top: Vec<Vec<SstMeta>>,
-    /// Inputs in `level` (sorted).
-    bot: Vec<SstMeta>,
-    /// Clock value captured when a `TIERED` compaction starts (becomes output run's `run_clock`).
-    clock: u64,
     /// Last key processed, so the next step can resume after it even if discarded.
     last: Option<Vec<u8>>,
     out: Vec<SstMeta>,
     cur: Option<SstWriter>,
-    /// Set for flushes, which probe every L0 index per key: the shared cache can be smaller than
-    /// the L0 indexes, and re-reading them per key made flushes take minutes.
-    probes: Option<RefCell<Cache>>,
-    /// Last index read per level below the job's output. `holds` probes keys in sorted order, so
-    /// the file chosen at each level only moves forward; one cached index per level suffices.
-    below: RefCell<Vec<Option<(u64, SstIter)>>>,
+    /// One cached index per older run, relative to the start of the untouched suffix. `holds`
+    /// probes in key order, so the file chosen in each run only moves forward.
+    below: Vec<Option<(u64, SstIter)>>,
 }
 
 impl Job {
-    /// The job not started yet (for the background thread).
-    fn spec(&self) -> Job {
+    fn new(input: Input, horizons: &[u64]) -> Job {
         Job {
-            flush: self.flush,
-            horizons: self.horizons.clone(),
-            level: self.level,
-            top: self.top.clone(),
-            bot: self.bot.clone(),
-            clock: self.clock,
-            probes: self.flush.map(|_| RefCell::new(Cache::new(usize::MAX))),
-            ..Job::default()
+            input,
+            horizons: horizons.to_vec(),
+            last: None,
+            out: vec![],
+            cur: None,
+            below: vec![],
         }
     }
 }
@@ -226,17 +276,10 @@ struct Worker {
     ready: Arc<AtomicUsize>,
     /// Per slot handed over: the levels the job reads; their files stay until it finishes.
     snaps: [Option<Arc<Levels>>; 3],
-    /// Ids of dead SSTs a job in flight may still read.
-    zombies: Vec<u64>,
+    /// Retired runs still shared with a snapshot.
+    zombies: Vec<Files>,
     /// Since when `busy` has held writers, while it does.
     held: Option<Instant>,
-}
-
-impl Worker {
-    fn pinned(&self, id: u64) -> bool {
-        let mut files = self.snaps.iter().flatten().flat_map(|s| s.iter().flatten());
-        files.any(|m| m.id == id)
-    }
 }
 
 impl Drop for Worker {
@@ -265,21 +308,6 @@ fn clock_period(bytes: u64) -> u64 {
     1u64 << (2 * exp - 1)
 }
 
-/// Drop empty runs below L0 together with their paired `run_clocks`.
-fn prune_runs(levels: Levels, run_clocks: Vec<u64>) -> (Levels, Vec<u64>) {
-    let mut it = levels.into_iter();
-    let l0 = it.next().unwrap_or_default();
-    let mut out_levels = vec![l0];
-    let mut out_clocks = Vec::with_capacity(run_clocks.len());
-    for (run, rc) in it.zip(run_clocks) {
-        if !run.is_empty() {
-            out_levels.push(run);
-            out_clocks.push(rc);
-        }
-    }
-    (out_levels, out_clocks)
-}
-
 fn wal_num(name: &str) -> Option<u64> {
     name.strip_prefix("wal.")?.parse().ok()
 }
@@ -299,16 +327,22 @@ impl Lsm {
         }
         disk.sync_dir()?;
         let has_manifest = names.remove(MANIFEST);
-        let (wal_id, levels, clock, run_clocks) = if has_manifest {
-            decode_manifest(&disk.read_at(MANIFEST, 0, disk.size(MANIFEST)? as usize)?)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "manifest"))?
+        let (wal_id, levels, clock) = if has_manifest {
+            let buf = disk.read_at(MANIFEST, 0, disk.size(MANIFEST)? as usize)?;
+            let (wal_id, files, clock, clocks) = decode_manifest(&buf)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "manifest"))?;
+            let mut files = files.into_iter();
+            let l0 = files.next().unwrap().into_iter().map(|m| Files::from([m])).collect();
+            let runs =
+                files.zip(clocks).map(|(files, clock)| Run::new(files.into(), clock)).collect();
+            (wal_id, Levels { l0, runs }, clock)
         } else {
-            (0, vec![Vec::new()], 0, Vec::new())
+            (0, Levels::default(), 0)
         };
         // Every file named by the manifest was dir-synced first. Validate against the one
         // directory listing before cleaning up orphans; an absent SST is not an empty run.
         let mut next_id = wal_id;
-        for m in levels.iter().flatten() {
+        for (_, m) in levels.files() {
             if !names.remove(&m.name()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -384,7 +418,6 @@ impl Lsm {
             imm: Arc::default(),
             levels: Arc::new(levels),
             clock,
-            run_clocks,
             jobs: Default::default(),
             next_id: Arc::new(AtomicU64::new(next_id)),
             horizons: vec![0],
@@ -553,7 +586,7 @@ impl Lsm {
         if self.worker.is_none() {
             let ratio = match self.score() >= 1.0 || self.levels.len() > MAX_RUNS {
                 true => SLOW_RATIO,
-                false => DEEP_RATIO * self.jobs[TIERED].is_some() as usize,
+                false => DEEP_RATIO * self.active(TIERED) as usize,
             };
             self.debt += (self.mem_bytes - before) * ratio;
         }
@@ -564,8 +597,8 @@ impl Lsm {
     /// logged writes derived from the current state (e.g. "delete what is there") cannot be
     /// replayed onto an older state after a crash.
     pub fn barrier(&mut self) -> io::Result<()> {
-        while self.unlogged || self.jobs[FLUSH].is_some() {
-            if self.jobs[FLUSH].is_none() {
+        while self.unlogged || self.active(FLUSH) {
+            if !self.active(FLUSH) {
                 self.start_flush()?;
             }
             if self.worker.is_some() {
@@ -573,7 +606,7 @@ impl Lsm {
                 self.collect(Duration::MAX)?;
                 continue;
             }
-            while self.jobs[FLUSH].is_some() {
+            while self.active(FLUSH) {
                 self.advance()?;
             }
         }
@@ -691,11 +724,9 @@ impl Lsm {
                 }
             }
         }
-        let l0 = self.levels[0].iter().rev().filter(|m| m.contains(key));
-        let rest = self.levels[1..]
-            .iter()
+        let files = sources(&self.levels.l0, &self.levels.runs)
             .filter_map(|files| files.get(seek(files, key)).filter(|m| m.contains(key)));
-        for meta in l0.chain(rest) {
+        for meta in files {
             let mut it = SstIter::new(&*self.disk, &self.cache, meta, key)?;
             if let Some(e) = it.get(&*self.disk, &self.cache, key)? {
                 if chain.is_empty() && e.ops.is_empty() {
@@ -764,15 +795,12 @@ impl Lsm {
         }
         let (from, to) = (self.physical(from), self.physical(to));
         let (from, to) = (from.as_ref(), to.as_ref());
-        let l0 = self.levels[0].iter().rev();
-        let l0 = l0.filter(|m| m.max.as_slice() >= from && m.min.as_slice() < to);
-        let mut runs: Vec<&[SstMeta]> = l0.map(std::slice::from_ref).collect();
-        for files in &self.levels[1..] {
+        let runs = sources(&self.levels.l0, &self.levels.runs).filter_map(|files| {
             let a = seek(files, from);
             let b = files.partition_point(|m| m.min.as_slice() < to).max(a);
-            runs.push(&files[a..b]);
-        }
-        let mems = vec![&self.mem, &*self.imm];
+            (a < b).then_some(&files[a..b])
+        });
+        let mems = [&self.mem, &*self.imm];
         let mut m = Merge::new(&*self.disk, &self.cache, from, Some(to), mems, runs);
         while let Some((mut key, chain)) = m.next()? {
             if self.prefix().is_some() {
@@ -840,7 +868,7 @@ impl Lsm {
             w.held = w.held.or(Some(t)).filter(|_| busy);
             let held = w.held.is_some_and(|h| h.elapsed() >= MAX_HOLD);
             let hard = self.mem_bytes >= 4 * self.opts.memtable_bytes;
-            if (hard || held) && self.jobs[FLUSH].is_none() {
+            if (hard || held) && !self.active(FLUSH) {
                 self.start_flush()?;
                 self.hand_over()?;
             }
@@ -849,10 +877,10 @@ impl Lsm {
         }
         loop {
             self.start_jobs()?;
-            let idle = self.jobs.iter().all(Option::is_none);
+            let idle = !self.working();
             self.advance()?;
             self.debt = self.debt.saturating_sub(STEP_BYTES);
-            if self.jobs.iter().all(Option::is_none) {
+            if !self.working() {
                 self.debt = 0;
             }
             let budget = BUDGET * (1 + 3 * self.busy() as u32);
@@ -872,11 +900,11 @@ impl Lsm {
         // apply, so a lower bound would flush small memtables.
         let log = self.log_bytes >= self.opts.memtable_bytes / 2;
         let full = (self.mem_bytes >= self.opts.memtable_bytes || log) && !self.mem.is_empty();
-        if full && self.jobs[FLUSH].is_none() && self.levels[0].len() < 2 * self.opts.l0_files {
+        if full && !self.active(FLUSH) && self.levels.l0.len() < 2 * self.opts.l0_files {
             self.start_flush()?;
         }
         self.start_l0();
-        if self.jobs[TIERED].is_none() {
+        if !self.active(TIERED) {
             self.start_compact();
         }
         Ok(())
@@ -888,9 +916,13 @@ impl Lsm {
         self.mem_bytes >= 4 * self.opts.memtable_bytes || self.levels.len() >= MAX_RUNS + 2 * TIER
     }
 
+    fn active(&self, slot: usize) -> bool {
+        self.jobs[slot].is_some() || self.worker.as_ref().is_some_and(|w| w.snaps[slot].is_some())
+    }
+
     /// A flush or compaction is in progress.
     pub fn working(&self) -> bool {
-        self.jobs.iter().any(Option::is_some)
+        (0..self.jobs.len()).any(|i| self.active(i))
     }
 
     /// How soon the owner should call `maintain` again (None: whenever it next has work): at once
@@ -914,7 +946,9 @@ impl Lsm {
     /// SST count per level (L0 first), for benchmarks.
     #[doc(hidden)]
     pub fn level_files(&self) -> Vec<usize> {
-        self.levels.iter().map(|l| l.len()).collect()
+        std::iter::once(self.levels.l0.len())
+            .chain(self.levels.runs.iter().map(|r| r.files.len()))
+            .collect()
     }
 
     fn apply(&mut self, m: Mutation) {
@@ -968,18 +1002,19 @@ impl Lsm {
         let Some(w) = &mut self.worker else {
             return Ok(());
         };
-        for (i, job) in self.jobs.iter().enumerate() {
-            let Some(job) = job.as_ref().filter(|_| w.snaps[i].is_none()) else {
+        for (i, job) in self.jobs.iter_mut().enumerate() {
+            let Some(job) = job.take() else {
                 continue;
             };
+            debug_assert!(w.snaps[i].is_none());
             let disk = self.disk.fork().ok_or_else(|| io::Error::other("disk not shared"))?;
             let task = Task {
                 slot: i,
-                job: job.spec(),
+                job,
                 disk,
                 levels: self.levels.clone(),
                 // Only a flush reads it (a merge must not keep it alive past the install).
-                imm: job.flush.map_or_else(Arc::default, |_| self.imm.clone()),
+                imm: if i == FLUSH { self.imm.clone() } else { Arc::default() },
             };
             let tx = w.tx.as_ref().unwrap();
             tx.send(WorkItem::Run(Box::new(task)))
@@ -1010,30 +1045,14 @@ impl Lsm {
             self.install_done(done)?;
             next = self.worker.as_ref().unwrap().rx.try_recv().ok();
         }
-        self.reap()
+        Ok(())
     }
 
     fn install_done(&mut self, (i, result): Done) -> io::Result<()> {
         let w = self.worker.as_mut().unwrap();
         w.ready.fetch_sub(1, Relaxed);
         w.snaps[i] = None;
-        let mut job = result?;
-        // An L0 merge installed meanwhile moved a running compaction's output level.
-        job.level = self.jobs[i].take().unwrap().level;
-        self.finish(job)
-    }
-
-    /// Delete the dead SSTs no job in flight reads any more.
-    fn reap(&mut self) -> io::Result<()> {
-        let Some(w) = &mut self.worker else {
-            return Ok(());
-        };
-        let (keep, dead) = w.zombies.iter().partition::<Vec<u64>, _>(|&&id| w.pinned(id));
-        w.zombies = keep;
-        for id in dead {
-            self.disk.remove(&format!("sst.{id}"))?;
-        }
-        Ok(())
+        self.finish(result?)
     }
 
     /// Freeze the memtable behind a fresh WAL; the old WALs stay live until the flush installs.
@@ -1046,31 +1065,27 @@ impl Lsm {
         (self.cur, self.freezes, self.unlogged) = (id, self.freezes + 1, false);
         self.imm = Arc::new(std::mem::take(&mut self.mem));
         (self.mem_bytes, self.log_bytes) = (0, 0);
-        self.jobs[FLUSH] = Some(Job {
-            flush: Some(id),
-            horizons: self.horizons.clone(),
-            probes: Some(RefCell::new(Cache::new(usize::MAX))),
-            ..Job::default()
-        });
+        let input = Input::Flush { wal: id, probes: RefCell::new(Cache::new(usize::MAX)) };
+        self.jobs[FLUSH] = Some(Job::new(input, &self.horizons));
         Ok(())
     }
 
     /// Compaction pressure: L0 in flushes vs `l0_files` (`MAX` once flushes must wait), and at
     /// least 1 while an L0 merge runs.
     fn score(&self) -> f64 {
-        match self.levels[0].len() {
+        match self.levels.l0.len() {
             n if n >= 2 * self.opts.l0_files => f64::MAX,
-            n => (n as f64 / self.opts.l0_files as f64).max(self.jobs[L0].is_some() as u8 as f64),
+            n => (n as f64 / self.opts.l0_files as f64).max(self.active(L0) as u8 as f64),
         }
     }
 
-    /// Start merging L0 into a new run (`level` 0) if due. Returns whether it did.
+    /// Start merging L0 into a new run if due. Returns whether it did.
     fn start_l0(&mut self) -> bool {
-        if self.jobs[L0].is_some() || self.levels[0].len() < self.opts.l0_files {
+        let count = self.levels.l0.len();
+        if self.active(L0) || count < self.opts.l0_files || count == 0 {
             return false;
         }
-        let top = self.levels[0].iter().rev().map(|m| vec![m.clone()]).collect();
-        self.jobs[L0] = Some(Job { top, horizons: self.horizons.clone(), ..Job::default() });
+        self.jobs[L0] = Some(Job::new(Input::L0 { count }, &self.horizons));
         true
     }
 
@@ -1079,82 +1094,58 @@ impl Lsm {
     /// multiple of `clock_period(run_bytes)`, merging that run with all newer runs below L0.
     /// Falls back to merging the two newest runs if tiny `barrier()` runs exceed `MAX_RUNS + TIER`.
     fn start_compact(&mut self) -> bool {
-        let n = self.levels.len();
-        if n <= 1 {
-            return false;
-        }
-        // Saturating: manifest index offsets are attacker-controlled (crafted/corrupt disk).
-        let run_bytes =
-            |i: usize| self.levels[i].iter().map(|m| m.index_off).fold(0, u64::saturating_add);
-        let target = (1..n).rev().find(|&i| {
-            let p = clock_period(run_bytes(i));
-            self.run_clocks[i - 1] / p < self.clock / p
-        });
-        let level = match target {
-            Some(i) => i,
+        let runs = &self.levels.runs;
+        let target = runs.iter().rposition(|r| r.clock / r.period < self.clock / r.period);
+        let count = match target {
+            Some(i) => i + 1,
             // Safety valve: many tiny `barrier()` runs above a large DB can span extra power-of-4
             // tiers without being overdue; collapse the two newest runs to keep below `hard()`.
-            None if n >= MAX_RUNS + TIER => 2,
+            None if self.levels.len() >= MAX_RUNS + TIER => 2,
             None => return false,
         };
-        self.jobs[TIERED] = Some(Job {
-            level,
-            horizons: self.horizons.clone(),
-            top: self.levels[1..level].to_vec(),
-            bot: self.levels[level].clone(),
-            clock: self.clock,
-            ..Job::default()
-        });
+        let span = RunSpan { count, older: runs.len() - count };
+        self.jobs[TIERED] = Some(Job::new(Input::Tier { span, clock: self.clock }, &self.horizons));
         true
     }
 
     /// Install the job's output in place of its inputs (and, for a flush, of the WALs before it).
     fn finish(&mut self, job: Job) -> io::Result<()> {
-        let wal_id = job.flush.unwrap_or(self.wal_id);
-        let inputs = [job.top.concat(), job.bot].concat();
-        // Inputs a job in flight may still read wait for it (`reap`).
-        let pinned = |m: &&SstMeta| self.worker.as_ref().is_some_and(|w| w.pinned(m.id));
-        let (zombies, gone): (Vec<&SstMeta>, _) = inputs.iter().partition(pinned);
-        let dead = gone.into_iter().map(|m| m.name()).collect();
-        let zombies: Vec<u64> = zombies.into_iter().map(|m| m.id).collect();
-        let kind = match job.level {
-            0 => 1 + !inputs.is_empty() as usize,
-            _ => 3,
-        };
         let size = |m: &SstMeta| m.index_off + m.index_len as u64 + 20;
-        crate::stats::STORE_BYTES[kind].fetch_add(job.out.iter().map(size).sum(), Relaxed);
+        let bytes = job.out.iter().map(size).sum();
+        let out = (!job.out.is_empty()).then(|| Files::from(job.out));
         let mut levels = Levels::clone(&self.levels);
         let mut clock = self.clock;
-        let mut run_clocks = self.run_clocks.clone();
-        for files in &mut levels {
-            files.retain(|m| !inputs.iter().any(|i| i.id == m.id));
-        }
-        match job.level {
-            0 if !inputs.is_empty() => {
-                // L0 merge: advance byte clock by L0 input bytes and prepend the new newest run.
-                let in_bytes =
-                    inputs.iter().map(|m| m.index_off).fold(0u64, u64::saturating_add).max(1);
-                clock = clock.saturating_add(in_bytes);
-                levels.insert(1, job.out);
-                run_clocks.insert(0, clock);
+        let mut wal_id = self.wal_id;
+        let mut dead = Vec::new();
+        let kind = match job.input {
+            Input::Flush { wal, .. } => {
+                wal_id = wal;
+                debug_assert!(out.as_ref().is_none_or(|files| files.len() == 1));
+                levels.l0.extend(out);
+                FLUSH
             }
-            0 => levels[0].extend(job.out),
-            l => {
-                levels[l].extend(job.out);
-                levels[l].sort_by(|a, b| a.min.cmp(&b.min));
-                if !crate::repl::bug(99) {
-                    run_clocks[l - 1] = job.clock;
+            Input::L0 { count } => {
+                dead.extend(levels.l0.drain(..count));
+                // Even a merge that discards everything advances the clock by its input bytes.
+                let bytes = dead.iter().map(|f| f[0].index_off).fold(0, u64::saturating_add);
+                clock = clock.saturating_add(bytes.max(1));
+                if let Some(files) = out {
+                    levels.runs.insert(0, Run::new(files, clock));
                 }
+                L0
             }
-        }
-        let (levels, run_clocks) = prune_runs(levels, run_clocks);
-        debug_assert_eq!(levels.len() - 1, run_clocks.len());
-        let n = self.levels.len();
-        self.install(wal_id, levels, clock, run_clocks, dead)?;
-        if let Some(w) = &mut self.worker {
-            w.zombies.extend(zombies);
-        }
-        if job.flush.is_some() {
+            Input::Tier { span, clock } => {
+                let range = span.range(&levels);
+                let clock =
+                    if crate::repl::bug(99) { levels.runs[range.end - 1].clock } else { clock };
+                let run = out.map(|files| Run::new(files, clock));
+                dead.extend(levels.runs.splice(range, run).map(|r| r.files));
+                TIERED
+            }
+        };
+        crate::stats::STORE_BYTES[kind + 1].fetch_add(bytes, Relaxed);
+        self.install(wal_id, levels, clock, dead)?;
+        if kind == FLUSH {
             // Freeing a whole memtable can stall replication for tens of ms. Retire it only
             // after install, ahead of the next flush on the same FIFO: at most one awaits drop.
             let imm = std::mem::take(&mut self.imm);
@@ -1162,12 +1153,6 @@ impl Lsm {
                 let _ = w.tx.as_ref().unwrap().send(WorkItem::Retire(imm));
             }
             self.installs += 1;
-        }
-        // An L0 merge adds a run in front of a running compaction's output level.
-        if let Some(j) = &mut self.jobs[TIERED] {
-            j.level += self.levels.len() - n;
-            // The levels below moved: cached indexes are for other levels now.
-            j.below.get_mut().clear();
         }
         Ok(())
     }
@@ -1178,27 +1163,24 @@ impl Lsm {
         wal_id: u64,
         levels: Levels,
         clock: u64,
-        run_clocks: Vec<u64>,
-        dead: Vec<String>,
+        mut dead: Vec<Files>,
     ) -> io::Result<()> {
         let mut v = b"TNM3".to_vec();
         put_u64(&mut v, wal_id);
         put_u64(&mut v, clock);
         let run_count =
-            u8::try_from(run_clocks.len()).map_err(|_| io::Error::other("too many runs"))?;
+            u8::try_from(levels.runs.len()).map_err(|_| io::Error::other("too many runs"))?;
         v.push(run_count);
-        for &rc in &run_clocks {
-            put_u64(&mut v, rc);
+        for run in &levels.runs {
+            put_u64(&mut v, run.clock);
         }
-        for (level, files) in levels.iter().enumerate() {
-            for m in files {
-                v.push(level as u8);
-                put_u64(&mut v, m.id);
-                put_u64(&mut v, m.index_off);
-                put_u32(&mut v, m.index_len);
-                put_bytes(&mut v, &m.min);
-                put_bytes(&mut v, &m.max);
-            }
+        for (level, m) in levels.files() {
+            v.push(level as u8);
+            put_u64(&mut v, m.id);
+            put_u64(&mut v, m.index_off);
+            put_u32(&mut v, m.index_len);
+            put_bytes(&mut v, &m.min);
+            put_bytes(&mut v, &m.max);
         }
         let crc = crc32c::crc32c(&v);
         put_u32(&mut v, crc);
@@ -1207,11 +1189,20 @@ impl Lsm {
         self.disk.sync(MANIFEST_TMP)?;
         self.disk.rename(MANIFEST_TMP, MANIFEST)?;
         self.disk.sync_dir()?;
-        (self.wal_id, self.levels, self.clock, self.run_clocks) =
-            (wal_id, Arc::new(levels), clock, run_clocks);
+        (self.wal_id, self.levels, self.clock) = (wal_id, Arc::new(levels), clock);
         self.reap_wals()?;
-        for name in dead {
-            self.disk.remove(&name)?;
+        // Only worker snapshots can still own a retired run after the version swap. No new
+        // snapshot can acquire it, and every completed job releases its pin before install.
+        if let Some(w) = &mut self.worker {
+            w.zombies.append(&mut dead);
+            for i in (0..w.zombies.len()).rev() {
+                if Arc::strong_count(&w.zombies[i]) == 1 {
+                    dead.push(w.zombies.swap_remove(i));
+                }
+            }
+        }
+        for m in dead.iter().flat_map(|files| files.iter()) {
+            self.disk.remove(&m.name())?;
         }
         Ok(())
     }
@@ -1258,24 +1249,23 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    /// Whether a live file older than the job's output, other than its inputs, may hold `key`.
-    fn holds(&self, key: &[u8], job: &Job) -> io::Result<bool> {
-        let inputs = || job.top.iter().flatten().chain(&job.bot);
-        let l0 = job.probes.iter().flat_map(|p| self.levels[0].iter().map(move |m| (p, m)));
-        for (cache, m) in l0 {
-            if m.contains(key)
-                && !inputs().any(|i| i.id == m.id)
-                && SstIter::new(self.disk, cache, m, key)?.may_hold(key)
-            {
-                return Ok(true);
+    /// Only a flush has older L0 files. The tier suffix starts strictly after the inputs.
+    fn holds(&self, key: &[u8], job: &mut Job, older: &[Run]) -> io::Result<bool> {
+        if let Input::Flush { probes, .. } = &job.input {
+            for files in &self.levels.l0 {
+                let m = &files[0];
+                if m.contains(key) && SstIter::new(self.disk, probes, m, key)?.may_hold(key) {
+                    return Ok(true);
+                }
             }
         }
-        let mut below = job.below.borrow_mut();
-        for (level, files) in self.levels.iter().enumerate().skip(job.level + 1) {
+        let below = &mut job.below;
+        for (level, run) in older.iter().enumerate() {
+            let files = &run.files;
             let Some(m) = files.get(seek(files, key)) else {
                 continue;
             };
-            if !m.contains(key) || inputs().any(|i| i.id == m.id) {
+            if !m.contains(key) {
                 continue;
             }
             if below.len() <= level {
@@ -1299,19 +1289,28 @@ impl Ctx<'_> {
 
     /// Process ~`STEP_BYTES`. Returns true once all output and its names are durable.
     fn step(&self, job: &mut Job) -> io::Result<bool> {
-        let from = job.last.clone().unwrap_or_default();
-        let mems = job.flush.map(|_| self.imm).into_iter().collect();
+        let last = job.last.take();
+        let from = last.as_deref().unwrap_or_default();
+        let tiers = self.levels.runs.as_slice();
+        let (mem, l0, runs, older): (_, &[_], &[_], _) = match job.input {
+            Input::Flush { .. } => (Some(self.imm), &[], &[], tiers),
+            Input::L0 { count } => (None, &self.levels.l0[..count], &[], tiers),
+            Input::Tier { span, .. } => {
+                let range = span.range(self.levels);
+                let (prefix, older) = tiers.split_at(range.end);
+                (None, &[], &prefix[range.start..], older)
+            }
+        };
         // Files wholly before `from` are consumed: reopening them every step is O(files²).
-        let mut runs: Vec<&[SstMeta]> = job.top.iter().map(|r| &r[seek(r, &from)..]).collect();
-        runs.push(&job.bot[seek(&job.bot, &from)..]);
-        let mut m = Merge::new(self.disk, self.bulk, &from, None, mems, runs);
+        let runs = sources(l0, runs).map(|r| &r[seek(r, from)..]);
+        let mut m = Merge::new(self.disk, self.bulk, from, None, mem, runs);
         let mut added = 0;
         while let Some((key, chain)) = m.next()? {
-            if job.last.as_ref().is_some_and(|last| key <= *last) {
+            if last.as_ref().is_some_and(|last| key <= *last) {
                 continue;
             }
             let based = chain.iter().any(|e| !matches!(e.base, Base::None));
-            let e = if !based && self.holds(&key, job)? {
+            let e = if !based && self.holds(&key, job, older)? {
                 // Operands without a base: keep them (oldest first) until they reach it.
                 let ops = chain.into_iter().rev().flat_map(|e| e.ops).collect();
                 Some(Entry { base: Base::None, ops })
@@ -1331,7 +1330,7 @@ impl Ctx<'_> {
                     Some(v) if (self.opts.filter)(logical, &v, horizon) => {
                         Some(Base::Put(v).into())
                     }
-                    _ if self.holds(&key, job)? => Some(Base::Del.into()),
+                    _ if self.holds(&key, job, older)? => Some(Base::Del.into()),
                     _ => {
                         // A delete-only merge must yield even when it writes nothing.
                         added += key.len() + 9 + v.map_or(0, |v| v.len());
@@ -1349,12 +1348,12 @@ impl Ctx<'_> {
                 };
                 added += cur.add(&key, &e, self.opts.block_bytes);
                 // A flush writes one L0 SST, so `l0_files` counts memtables.
-                if job.flush.is_none() && cur.size() >= self.opts.sst_bytes {
+                if mem.is_none() && cur.size() >= self.opts.sst_bytes {
                     job.out.push(job.cur.take().unwrap().finish(self.disk)?);
                 }
             }
-            job.last = Some(key);
             if added >= STEP_BYTES {
+                job.last = Some(key);
                 if let Some(cur) = &mut job.cur {
                     cur.write_pending(self.disk)?;
                 }
@@ -1438,8 +1437,11 @@ impl Work {
     }
 }
 
+/// TNM3 keeps the clocks and file lists separate on disk only.
+type Manifest = (u64, Vec<Vec<SstMeta>>, u64, Vec<u64>);
+
 #[doc(hidden)]
-pub fn decode_manifest(buf: &[u8]) -> Option<(u64, Levels, u64, Vec<u64>)> {
+pub fn decode_manifest(buf: &[u8]) -> Option<Manifest> {
     let (body, crc) = buf.split_at_checked(buf.len().checked_sub(4)?)?;
     if body.len() < 4 || crc32c::crc32c(body).to_le_bytes() != crc {
         return None;
@@ -1538,8 +1540,8 @@ impl<'a> Merge<'a> {
         cache: &'a RefCell<Cache>,
         from: &'a [u8],
         to: Option<&'a [u8]>,
-        mems: Vec<&'a Mem>,
-        runs: Vec<&'a [SstMeta]>,
+        mems: impl IntoIterator<Item = &'a Mem>,
+        runs: impl IntoIterator<Item = &'a [SstMeta]>,
     ) -> Merge<'a> {
         let range = (Bound::Included(from), to.map_or(Bound::Unbounded, Bound::Excluded));
         let mems = mems
