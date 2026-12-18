@@ -162,7 +162,7 @@ struct Spec {
     res: Resource,
     filter: Filter,
     /// The granting rule's label selector. Empty: may see a selector-leaving object's new state.
-    /// Else catch-up stubs only name objects whose last state is inside it (see `Watch::event`).
+    /// Else catch-up stubs only name objects whose last state is inside it (see `Spec::event`).
     rule: Vec<(String, String)>,
     cbor: bool,
     view: View,
@@ -177,6 +177,12 @@ struct Spec {
 }
 
 impl Spec {
+    fn active(&self, tenant: &str) -> bool {
+        self.aggregate.as_ref().is_none_or(|(cell, registry)| {
+            registry.borrow().tenants.get(tenant).is_some_and(|t| t.cell == *cell)
+        })
+    }
+
     fn includes(&self, tenant: &str, r: &Record) -> bool {
         self.partition.as_ref().is_none_or(|p| p.includes(tenant, r))
     }
@@ -719,7 +725,7 @@ async fn run(
                 if let Some(from) = j.from.filter(|&f| recent.floor(uid).is_some_and(|l| f >= l)) {
                     let mut frames = vec![];
                     for ev in recent.after(uid, from).filter(|ev| routes(ev, &j.key)) {
-                        if let Some(b) = frame(&mut vec![], ev, &j.reg.spec) {
+                        if let Some(b) = frame(None, ev, &j.reg.spec) {
                             let Ok(b) = j.reg.spec.budget.buffer(b) else {
                                 j.reg.spec.overflow();
                                 break;
@@ -788,7 +794,7 @@ async fn run(
                             (e.seq, e.stalled) = (seq, e.spec.lag.load(Ordering::SeqCst));
                         }
                         if !e.stalled
-                            && let Some(b) = frame(&mut frames, ev, &e.spec)
+                            && let Some(b) = frame(Some(&mut frames), ev, &e.spec)
                         {
                             // Charge even a shared frame per recipient: each can pin the whole
                             // allocation. Transfer the charge with the bytes all the way to HTTP.
@@ -838,30 +844,16 @@ async fn run(
     }
 }
 
+/// Each event and scope has its own cache (tenant and fleet envelopes never mix).
+type Frames = Vec<((bool, View, &'static str), Bytes)>;
+
 /// The frame for a committed change, if this watcher should see one, encoded once per (format,
 /// view, event type) and shared with every matching watcher. A live watcher's cursor is
 /// always at least the previous batch's watermark, so an event is ADDED exactly when it is the
 /// object's create (a property of the event, not the watcher).
-fn frame(
-    cache: &mut Vec<((bool, View, &'static str), Bytes)>,
-    ev: &Event,
-    w: &Spec,
-) -> Option<Bytes> {
+fn frame(cache: Option<&mut Frames>, ev: &Event, w: &Spec) -> Option<Bytes> {
     let (ns, name) = (ev.key.ns.as_str(), ev.key.name.as_str());
-    if !w.res.accepts(&ev.new) {
-        return None;
-    }
-    if let Some((cell, registry)) = &w.aggregate
-        && registry.borrow().tenants.get(&ev.key.tenant).is_none_or(|t| t.cell != *cell)
-    {
-        return None;
-    }
-    let encode_event = |kind: &str, v: &Value| match (&w.aggregate, &w.view) {
-        (Some(_), _) => scoped_frame(w.cbor, kind, &ev.key.tenant, v),
-        (_, View::Table(table)) => encode(false, kind, &table.one(v)),
-        _ => encode(w.cbor, kind, v),
-    };
-    if !w.filter.in_scope(ns, name) {
+    if !w.res.accepts(&ev.new) || !w.active(&ev.key.tenant) || !w.filter.in_scope(ns, name) {
         return None;
     }
     // On update `old` is compact: it has labels but no UID. The UID is
@@ -881,65 +873,121 @@ fn frame(
         w.filter.matches_record(ns, name, r)
             && by_label.is_none_or(|p| p.includes(&ev.key.tenant, r))
     };
-    let (kind, o) = if matches(&ev.new) {
-        (added(ev.new.create_rev == ev.rev), ev.new.raw()?)
+    let (kind, object) = if matches(&ev.new) {
+        (added(ev.new.create_rev == ev.rev), Object::Stored(ev.new.raw()?))
     } else {
         let old = ev.old.as_ref().filter(|r| w.res.accepts(r) && matches(r))?;
         // Kubernetes sends the object's last state (with the deletion revision) on a real
         // deletion, and the new state when it left the selector. A watcher restricted by a label
         // selector must not see a state outside it, so it gets a stub with the labels it saw
         // (small and naming the watched resource version: not shared).
-        let o = match ev.new.is_tombstone() {
-            true => old.raw()?,
-            false if w.rule.is_empty() && w.partition.is_none() => ev.new.raw()?,
-            false => {
-                let stub = deleted(w, ns, name, ev.rev, &old.pairs);
-                return Some(encode_event("DELETED", &stub));
-            }
+        let object = match ev.new.is_tombstone() {
+            true => Object::Last(old.raw()?, ev.rev),
+            false if w.rule.is_empty() && w.partition.is_none() => Object::Stored(ev.new.raw()?),
+            false => Object::Stub { ns, name, rev: ev.rev, pairs: &old.pairs },
         };
-        ("DELETED", o)
+        ("DELETED", object)
+    };
+    let tenant = w.aggregate.as_ref().map(|_| ev.key.tenant.as_str());
+    let change = Change { kind, tenant, object };
+    // A recent replay has a single recipient. Selector exits can have watcher-specific stubs.
+    let Some(cache) = cache.filter(|_| !matches!(change.object, Object::Stub { .. })) else {
+        return Some(change.encode(w));
     };
     // Include the negotiated columns, Table version and includeObject in the shared-frame key.
     let key = (w.cbor, w.view.clone(), kind);
     if let Some((_, b)) = cache.iter().find(|(k, _)| *k == key) {
         return Some(b.clone());
     }
-    let bytes = match o {
-        // Deletes are rare: pay one clone and re-serialization to stamp the deletion revision.
-        o if ev.new.is_tombstone() || w.view == View::Metadata => {
-            let mut o = match w.view {
-                View::Metadata => super::partial(o.get()),
-                _ => o.get().clone(),
-            };
-            if ev.new.is_tombstone() {
-                o["metadata"]["resourceVersion"] = json!(ev.rev.to_string());
-            }
-            encode_event(kind, &o)
-        }
-        o if !w.cbor && w.aggregate.is_none() && w.view == View::Object => {
-            wrap(kind, o.raw().as_bytes())
-        }
-        o => encode_event(kind, o.get()),
-    };
+    let bytes = change.encode(w);
     cache.push((key, bytes.clone()));
     Some(bytes)
 }
 
-fn scoped_frame(cbor: bool, kind: &str, uid: &str, object: &Value) -> Bytes {
-    let frame = json!({"type":kind,"tenantUID":uid,"object":object});
+/// A selected change, before projection. Keep the source borrowed until a frame is needed:
+/// a cache hit, a history check or an initial scan skipping a deletion needs no object tree.
+struct Change<'a> {
+    kind: &'static str,
+    /// Only fleet changes carry the origin UID, taken from the storage key.
+    tenant: Option<&'a str>,
+    object: Object<'a>,
+}
+
+enum Object<'a> {
+    Stored(&'a obj::Obj),
+    /// Only a committed delete has the last full image and a separate deletion revision.
+    Last(&'a obj::Obj, u64),
+    Stub {
+        ns: &'a str,
+        name: &'a str,
+        rev: u64,
+        pairs: &'a [String],
+    },
+}
+
+impl Change<'_> {
+    fn encode(self, w: &Spec) -> Bytes {
+        use std::borrow::Cow;
+
+        let Self { kind, tenant, object } = self;
+        let encode_event = |v: &Value| match (tenant, &w.view) {
+            (None, View::Table(table)) => encode(false, kind, None, &table.one(v)),
+            _ => encode(w.cbor, kind, tenant, v),
+        };
+        let (o, deletion) = match object {
+            Object::Stored(o) if !w.cbor && w.view == View::Object => {
+                return wrap_stored(kind, tenant, o.raw().as_bytes());
+            }
+            Object::Stored(o) => (o, None),
+            Object::Last(o, rev) => (o, Some(rev)),
+            Object::Stub { ns, name, rev, pairs } => {
+                return encode_event(&deleted(w, ns, name, rev, pairs));
+            }
+        };
+        let mut v = match w.view {
+            View::Metadata => Cow::Owned(super::partial(o.get())),
+            _ => Cow::Borrowed(o.get()),
+        };
+        if let Some(rev) = deletion {
+            v.to_mut()["metadata"]["resourceVersion"] = json!(rev.to_string());
+        }
+        encode_event(&v)
+    }
+}
+
+fn encode(cbor: bool, kind: &str, tenant: Option<&str>, object: &Value) -> Bytes {
+    #[derive(serde::Serialize)]
+    struct Envelope<'a> {
+        object: &'a Value,
+        #[serde(rename = "tenantUID", skip_serializing_if = "Option::is_none")]
+        tenant: Option<&'a str>,
+        #[serde(rename = "type")]
+        kind: &'a str,
+    }
+    let frame = Envelope { object, tenant, kind };
     if cbor {
         return Bytes::from(cbor::encode(&frame));
     }
-    let mut bytes = serde_json::to_vec(&frame).unwrap();
+    if tenant.is_none() {
+        return wrap(kind, &serde_json::to_vec(object).expect("JSON serialization"));
+    }
+    let mut bytes = serde_json::to_vec(&frame).expect("JSON serialization");
     bytes.push(b'\n');
     Bytes::from(bytes)
 }
 
-fn encode(cbor: bool, kind: &str, obj: &Value) -> Bytes {
-    if cbor {
-        return Bytes::from(cbor::encode(&json!({"type": kind, "object": obj})));
-    }
-    wrap(kind, &serde_json::to_vec(obj).expect("JSON serialization"))
+/// Splice the stored JSON directly into either envelope, preserving its field order.
+fn wrap_stored(kind: &str, tenant: Option<&str>, body: &[u8]) -> Bytes {
+    let Some(uid) = tenant else { return wrap(kind, body) };
+    let mut out = Vec::with_capacity(body.len() + kind.len() + uid.len() + 40);
+    out.extend_from_slice(b"{\"object\":");
+    out.extend_from_slice(body);
+    out.extend_from_slice(b",\"tenantUID\":");
+    serde_json::to_writer(&mut out, uid).expect("JSON serialization");
+    out.extend_from_slice(b",\"type\":\"");
+    out.extend_from_slice(kind.as_bytes());
+    out.extend_from_slice(b"\"}\n");
+    Bytes::from(out)
 }
 
 fn wrap(kind: &str, body: &[u8]) -> Bytes {
@@ -978,12 +1026,6 @@ fn stub(w: &Spec, rv: u64, mut md: Value) -> Value {
     md["resourceVersion"] = json!(rv.to_string());
     let o = json!({"apiVersion": w.res.gv(), "kind": w.res.kind, "metadata": md});
     if w.view == View::Metadata { super::partial(&o) } else { o }
-}
-
-/// A catch-up event's object: the stored one, or a deletion stub.
-enum Object {
-    Stored(obj::Obj),
-    Stub(Value),
 }
 
 struct Watch {
@@ -1189,7 +1231,7 @@ pub fn start(
         };
         if let Err(e) = result {
             // One terminal Status per admitted watch must still fit when data bytes ran out.
-            let bytes = encode(w.w.cbor, "ERROR", &e.status());
+            let bytes = encode(w.w.cbor, "ERROR", None, &e.status());
             let tx = w.tx.clone();
             drop(w);
             let _ = send_frame(&tx, bytes, SEND_TIMEOUT).await;
@@ -1518,7 +1560,9 @@ impl Watch {
                     return None;
                 }
                 retained += size;
-                Some(self.encode_object("ADDED", Object::Stored(r.raw()?.clone())))
+                let change =
+                    Change { kind: "ADDED", tenant: None, object: Object::Stored(r.raw()?) };
+                Some(change.encode(&self.w))
             });
             for b in evs {
                 self.write(b).await?;
@@ -1646,8 +1690,8 @@ impl Watch {
                         // unless we are routing by a mutable label.
                         let exit = self.w.partition.as_ref().is_some_and(|p| {
                             !p.stable(r, *cursor)
-                                && !obj::parse_data_key(obj::index_value(v).2)
-                                    .is_some_and(|k| p.includes(&k.tenant, r))
+                                && !obj::data_key_parts(obj::index_value(v).2)
+                                    .is_some_and(|[uid, ..]| p.includes(uid, r))
                         });
                         if !safe || exit {
                             return Ok(None);
@@ -1658,31 +1702,16 @@ impl Watch {
                     }
                     #[cfg(test)]
                     let rec = rec.filter(|_| !tests::SCAN_MISSING.replace(false));
-                    match self.event(rev, v, rec, *cursor, shard, shards) {
+                    let bytes = match self.w.event(rev, v, rec.as_ref(), *cursor, shard, shards) {
                         // Watch-list initial events are the current state: only ADDED, no history.
-                        Ok(Some((typ, o))) if !initial || typ == "ADDED" => {
-                            if self.w.aggregate.is_some() {
-                                let Some(key) = obj::parse_data_key(obj::index_value(v).2) else {
-                                    continue;
-                                };
-                                if !self.api.active(&key.tenant) {
-                                    continue;
-                                }
-                                let o = match o {
-                                    Object::Stored(o) if self.w.view == View::Metadata => {
-                                        super::partial(o.get())
-                                    }
-                                    Object::Stored(o) => o.into_value(),
-                                    Object::Stub(o) => o,
-                                };
-                                self.write(scoped_frame(self.w.cbor, typ, &key.tenant, &o)).await?
-                            } else {
-                                self.write(self.encode_object(typ, o)).await?
-                            }
+                        Ok(Some(change)) if !initial || change.kind == "ADDED" => {
+                            change.encode(&self.w)
                         }
                         Err(()) if !initial => return Ok(None),
-                        _ => {}
-                    }
+                        _ => continue,
+                    };
+                    drop(rec);
+                    self.write(bytes).await?;
                 }
             }
             let Some(b) = bound else { break };
@@ -1786,7 +1815,7 @@ impl Watch {
                 for ((k, v), rec) in chunk.iter().zip(records) {
                     let rev = obj::index_rev(k).unwrap_or(0);
                     let rec = rec.and_then(|v| obj::decode_record(&v));
-                    if !matches!(self.event(rev, v, rec, lo, shard, shards), Ok(None)) {
+                    if !matches!(self.w.event(rev, v, rec.as_ref(), lo, shard, shards), Ok(None)) {
                         return Ok(true);
                     }
                 }
@@ -1817,7 +1846,9 @@ impl Watch {
         }
         Ok(())
     }
+}
 
+impl Spec {
     /// The event for the type-index row at `rev` with value `v` (of shard byte `shard`'s rows,
     /// if given), whose record is now `rec`, if this watch should see one: the object if it
     /// matches, else a DELETED stub, none if it did not match at the cursor (by its labels then
@@ -1825,64 +1856,64 @@ impl Watch {
     /// each); a stub is spurious if it never matched in a way these cannot tell. Err: history is
     /// missing or a restricted watcher may have seen an object now outside its rule; a resume
     /// must relist rather than guess or name an object it may not see.
-    fn event(
+    fn event<'a>(
         &self,
         rev: u64,
-        v: &[u8],
-        rec: Option<Record>,
+        v: &'a [u8],
+        rec: Option<&'a Record>,
         cursor: u64,
         shard: Option<u8>,
         shards: u64,
-    ) -> Result<Option<(&'static str, Object)>, ()> {
+    ) -> Result<Option<Change<'a>>, ()> {
         let (deleted_row, _, dk) = obj::index_value(v);
-        let mut included = true;
-        if !self.w.res.tenant.is_empty() {
+        if !self.res.tenant.is_empty() {
             // An index row alone cannot attest management or access, even for a DELETED
             // stub. A newer incarnation cannot stand in for an old protected tombstone.
-            let r = rec.as_ref().ok_or(())?;
-            if !self.w.res.accepts(r) || self.w.filter.lease.is_some() && !r.access.managed() {
+            let r = rec.ok_or(())?;
+            if !self.res.accepts(r) || self.filter.lease.is_some() && !r.access.managed() {
                 return if r.rev == rev { Ok(None) } else { Err(()) };
             }
-            if self.w.aggregate.is_some() {
-                let key = obj::parse_data_key(dk).ok_or(())?;
-                if !self.api.active(&key.tenant) {
-                    return Ok(None);
-                }
-                included = self.w.includes(&key.tenant, r);
-                // Skip unrelated objects. A cold scan has no prior key to
-                // invalidate. On catch-up an unseen replacement or label
-                // edit may need a DELETED stub instead. Tombstones lack UIDs.
-                if !included
-                    && (cursor == 0
-                        || self.w.partition.as_ref().is_some_and(|p| p.stable(r, cursor)))
-                {
-                    return Ok(None);
-                }
-            }
         }
+        let (tenant, ns, name, included) = if self.aggregate.is_some() {
+            let r = rec.ok_or(())?;
+            let [uid, _, _, ns, name] = obj::data_key_parts(dk).ok_or(())?;
+            if !self.active(uid) {
+                return Ok(None);
+            }
+            let included = self.includes(uid, r);
+            // Skip unrelated objects. A cold scan has no prior key to
+            // invalidate. On catch-up an unseen replacement or label
+            // edit may need a DELETED stub instead. Tombstones lack UIDs.
+            if !included
+                && (cursor == 0 || self.partition.as_ref().is_some_and(|p| p.stable(r, cursor)))
+            {
+                return Ok(None);
+            }
+            (Some(uid), ns, name, included)
+        } else {
+            let Some((ns, name)) = obj::key_scope(dk) else { return Ok(None) };
+            (None, ns, name, true)
+        };
         // The point read follows the index scan. A missing live row (e.g. a later delete
         // already compacted) is not a deletion at this revision. Only a tombstone index
         // entry can stand in for an absent record; otherwise a resume must relist.
-        if rec.as_ref().map_or(!deleted_row, |r| r.rev < rev) {
+        if rec.map_or(!deleted_row, |r| r.rev < rev) {
             return Err(());
         }
-        let Some((ns, name)) = obj::key_scope(dk) else {
-            return Ok(None);
-        };
-        let in_rule = |r: &Option<Record>| {
+        let in_rule = || {
             let has = |(k, v): &(String, String)| {
-                let ps = r.as_ref().map_or(&[][..], |r| &r.pairs);
+                let ps = rec.map_or(&[][..], |r| &r.pairs);
                 ps.iter().any(|p| p.split_once('=') == Some((k.as_str(), v.as_str())))
             };
-            self.w.rule.iter().all(has)
+            self.rule.iter().all(has)
         };
         // Whether it may have matched at the cursor: by its labels then if it has had no others
         // since (or none: it did not exist yet); else by its shard then, this incarnation's if it
         // existed then (an object never changes its shard), else any.
-        let labels = rec.as_ref().filter(|r| (1..=cursor).contains(&r.since));
-        let then = rec.as_ref().filter(|r| r.create_rev <= cursor);
+        let labels = rec.filter(|r| (1..=cursor).contains(&r.since));
+        let then = rec.filter(|r| r.create_rev <= cursor);
         let among = |s: u8| shards.checked_shr(s.into()).is_some_and(|m| m & 1 == 1);
-        let seen = match labels.and_then(|r| self.w.filter.matches_pairs(ns, name, &r.pairs)) {
+        let seen = match labels.and_then(|r| self.filter.matches_pairs(ns, name, &r.pairs)) {
             Some(m) => m,
             None if shards == u64::MAX => true, // Includes builtins, which may have no shard.
             None => then.map_or(shards != 0, |r| among(obj::record_shard(r))),
@@ -1890,45 +1921,28 @@ impl Watch {
         Ok(match rec {
             // Changed after this row: its newer row comes later (or above `latest`: the hub's),
             // unless it was created again in another shard.
-            Some(r) if r.rev > rev && shard.is_none_or(|s| s == obj::record_shard(&r)) => None,
+            Some(r) if r.rev > rev && shard.is_none_or(|s| s == obj::record_shard(r)) => None,
             // Like the hub's and lists' filter: on the record, without parsing its object.
-            Some(r) if included && self.w.filter.matches_record(ns, name, &r) => {
-                let o = r.raw().expect("matched a full record").clone();
-                Some((added(r.create_rev > cursor), Object::Stored(o)))
+            Some(r) if included && self.filter.matches_record(ns, name, r) => {
+                let kind = added(r.create_rev > cursor);
+                let object = Object::Stored(r.raw().expect("matched a full record"));
+                Some(Change { kind, tenant, object })
             }
             // Never matched: the watcher has nothing to delete.
             _ if !seen => None,
-            r if in_rule(&r) => {
+            _ if in_rule() => {
                 // For an exit the old labels are unknown. Invalidate the key
                 // without attaching the new partition's routing information.
-                let pairs = r.as_ref().filter(|_| included).map_or(&[][..], |r| &r.pairs);
-                let stub = deleted(&self.w, ns, name, rev, pairs);
-                Some(("DELETED", Object::Stub(stub)))
+                let pairs = rec.filter(|_| included).map_or(&[][..], |r| &r.pairs);
+                let object = Object::Stub { ns, name, rev, pairs };
+                Some(Change { kind: "DELETED", tenant, object })
             }
             _ => return Err(()),
         })
     }
+}
 
-    /// A catch-up event's frame. Stored JSON is served as stored, like the hub's frames: catch-up
-    /// events were parsed and re-serialized for every watcher.
-    fn encode_object(&self, kind: &str, o: Object) -> Bytes {
-        if let View::Table(table) = &self.w.view {
-            let object = match &o {
-                Object::Stored(o) => o.get(),
-                Object::Stub(v) => v,
-            };
-            return encode(false, kind, &table.one(object));
-        }
-        match o {
-            Object::Stored(o) if self.w.view == View::Metadata => {
-                encode(self.w.cbor, kind, &super::partial(o.get()))
-            }
-            Object::Stored(o) if !self.w.cbor => wrap(kind, o.raw().as_bytes()),
-            Object::Stored(o) => encode(true, kind, o.get()),
-            Object::Stub(v) => encode(self.w.cbor, kind, &v),
-        }
-    }
-
+impl Watch {
     async fn deliver(&self, evs: Msg, cursor: &mut u64) -> Result<(), ApiError> {
         let (one, many) = match evs {
             Msg::One(rev, bytes) => (Some((rev, bytes)), Vec::new()),
@@ -1946,7 +1960,7 @@ impl Watch {
     }
 
     async fn send(&self, typ: &str, object: Value) -> Result<(), ApiError> {
-        self.write(encode(self.w.cbor, typ, &object)).await
+        self.write(encode(self.w.cbor, typ, None, &object)).await
     }
 
     async fn write(&self, bytes: Bytes) -> Result<(), ApiError> {
@@ -2083,6 +2097,10 @@ async fn scan_permit<'a>(
 #[cfg(test)]
 #[path = "../../tests/unit/api_watch.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/api_watch_response.rs"]
+mod response_tests;
 
 pub(super) mod cache {
     //! Caches derived from the committed event stream: type table, RBAC and namespaces.
