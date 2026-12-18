@@ -664,14 +664,13 @@ impl Program for Interpreter {
     fn changed(
         &mut self,
         w: usize,
-        s: u32,
+        _shard: u32,
         meta: &Meta,
         exists: Option<bool>,
         q: &mut Effects,
     ) -> Result<(), String> {
         let timing = self.timings.as_mut().map(|(_, t)| (t, Instant::now()));
         let script = self.script.as_ref().unwrap();
-        script.host().shard = s;
         let name = script.host().watches[w].clone();
         let result = script.changed(&name, meta, exists);
         drain(&mut script.host(), q);

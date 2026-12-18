@@ -110,8 +110,6 @@ pub enum Request {
 #[derive(Default)]
 pub struct Host {
     pub watches: Vec<String>,
-    /// The shard of the watch whose event `changed` sees.
-    pub shard: u32,
     /// Only set during the synchronous resume of a reconcile coroutine.
     pub active: Option<Box<Transaction>>,
     /// Guest transaction buffers live outside Lua's own memory limit.
