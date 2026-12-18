@@ -143,14 +143,12 @@ fn tenant_writes_check_reserved_trust_and_index_only_live_ca_keys() {
             user: "system:tenon-tenant-controller".into(),
             groups: vec!["system:masters".into()],
         },
-        ..Default::default()
-    };
-    ctx.reserved
-        .set(Reserved {
+        reserved: Arc::new(Reserved {
             anchors: ids(&platform),
             peer_oidc: Some(("https://id.example".into(), "peer".into())),
-        })
-        .unwrap();
+        }),
+        ..Default::default()
+    };
     let key = obj::parse_data_key(&obj::data_key(obj::TENANT_TYPE, "", "one")).unwrap();
     let write = |op, cur: Option<&obj::Record>, rev| {
         let plan = obj::plan(&op, &ctx, cur, "now")?;

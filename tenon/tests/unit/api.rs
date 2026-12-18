@@ -544,7 +544,7 @@ async fn forwarded_context_and_scopes_share_one_server_and_stop_with_it() {
     let forward = Api::forwarder(&api.server, 0);
     let ctx = forward(id.clone(), &key, "v1".into(), (0, delegated.seen[1]), true).await.unwrap();
     assert!(ctx.delegated && ctx.binding_roles.is_some());
-    assert!(ctx.reserved.get().unwrap().anchors.contains("test-anchor"));
+    assert!(ctx.reserved.anchors.contains("test-anchor"));
     drop((api, direct));
     assert!(server.upgrade().is_some());
     drop(delegated);

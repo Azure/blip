@@ -169,7 +169,7 @@ struct Server {
     extensions: Option<Extensions>,
     shutting_down: Arc<AtomicBool>,
     peer_advertise: Option<String>,
-    reserved: Arc<std::sync::OnceLock<crate::authn::Reserved>>,
+    reserved: Arc<crate::authn::Reserved>,
     guests: mortise::Guests,
     bookmark: Duration,
     /// kube-apiserver `--max-requests-inflight` / `--max-mutating-requests-inflight` (0 =
@@ -271,7 +271,7 @@ impl Api {
             extensions: config.extensions,
             shutting_down: config.shutting_down,
             peer_advertise: config.peer_advertise,
-            reserved: Arc::new(config.reserved.into()),
+            reserved: Arc::new(config.reserved),
             guests: Default::default(),
             bookmark: config.bookmark,
             inflight,
@@ -1216,12 +1216,12 @@ where
                 .get(uid)
                 .cloned();
             match tenant {
-                Some(t) => t.bearer(&parts.headers, api.server.reserved.get()).await.map(
-                    |(o, verified)| {
+                Some(t) => {
+                    t.bearer(&parts.headers, &api.server.reserved).await.map(|(o, verified)| {
                         oidc = Some((o, verified.exp));
                         verified.identity
-                    },
-                ),
+                    })
+                }
                 None => None,
             }
         } else {

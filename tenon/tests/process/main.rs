@@ -2526,7 +2526,7 @@ mod coordinator {
 }
 
 mod readiness {
-    //! Node readiness is true only when the cluster lists this node *and* `Api::with_limits`
+    //! Node readiness is true only when the cluster lists this node *and* `Api::start`
     //! (the metadata cache scan) has returned. The health listener starts before that scan, so a
     //! node blocked on metadata must remain observable and not ready. These are process-level tests:
     //! the real `tenon node` binary talks mTLS to an in-process fake coordinator (`Net`) and the
@@ -2676,7 +2676,7 @@ mod readiness {
     }
 
     /// The node is listed, but metadata groups 3..7 are led by unreachable nodes 1001/1002:
-    /// the cache's first scan cannot finish, so `Api::with_limits` never returns.
+    /// the cache's first scan cannot finish, so `Api::start` never returns.
     fn blocked_state() -> coord::ClusterState {
         coord::Config {
             coords: vec![COORD],
@@ -2911,7 +2911,7 @@ mod readiness {
         let mut args = node_args(api, peer, coord, health);
         args.extend(["--data", "data", "--shutdown-mode", "restart"].map(String::from));
         let mut child = Kill::spawn(&d.0, &args, "blocked");
-        // The health listener is running before Api::with_limits; the old serving() result is false,
+        // The health listener is running before Api::start; the old serving() result is false,
         // so every path (including /livez) is 503 meanwhile.
         wait_health(health, 503, "blocked node before state").await;
         let livez = tokio::time::timeout(Duration::from_secs(2), get(health, "/livez"))

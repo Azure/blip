@@ -139,7 +139,7 @@ impl Tenant {
     pub(crate) async fn bearer(
         &self,
         headers: &HeaderMap,
-        reserved: Option<&Reserved>,
+        reserved: &Reserved,
     ) -> Option<(Arc<TenantIssuer>, Verified)> {
         if self.oidc.is_empty() {
             return None;
@@ -161,7 +161,8 @@ impl Tenant {
         if !matches!(hdr["alg"].as_str(), Some("ES256" | "RS256"))
             || !audience(&claims, &o.verifier.f.client_id)
             || reserved
-                .and_then(|r| r.peer_oidc.as_ref())
+                .peer_oidc
+                .as_ref()
                 .is_some_and(|(iss, client)| issuer == iss && audience(&claims, client))
         {
             return None;

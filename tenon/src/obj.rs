@@ -598,9 +598,7 @@ fn tenant_changes(
     p: &Plan,
     out: &mut Vec<Chg>,
 ) -> Result<(), ApiError> {
-    let empty = crate::authn::Reserved::default();
-    let reserved = ctx.reserved.get().unwrap_or(&empty);
-    let validate = |o| crate::authn::Tenant::validate(o, reserved).map_err(ApiError::invalid);
+    let validate = |o| crate::authn::Tenant::validate(o, &ctx.reserved).map_err(ApiError::invalid);
     let before = old.map(validate).transpose()?.unwrap_or_default();
     // Setting deletionTimestamp and other metadata-only edits keep the same registration.
     let unchanged = |o: &Value| {
@@ -1305,7 +1303,7 @@ pub struct Ctx {
     pub platform_rev: u64,
     pub access: TenantAccess,
     pub quota: crate::node::usage::Quota,
-    pub reserved: Arc<std::sync::OnceLock<crate::authn::Reserved>>,
+    pub reserved: Arc<crate::authn::Reserved>,
     pub delegated: bool,
     pub binding_roles: Option<Arc<Rbac>>,
     pub ident: Identity,
