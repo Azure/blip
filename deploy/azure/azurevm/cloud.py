@@ -31,6 +31,8 @@ _tokens = {}
 _refresh = Lock()
 # A worker may be reused, but a claim is valid for only one AzureOperation.
 before_write = ContextVar('before_write', default=None)
+# Local to one installer while composing a guest command, never part of config.
+_blob_signing_key = ContextVar('blob_signing_key', default=None)
 
 
 def token(resource):
@@ -163,6 +165,7 @@ def signer(config, domain):
 
 
 def run_command(vm_id, script):
+    _blob_signing_key.set(None)
     # The extension runs /bin/sh, and a successful ARM action doesn't imply a successful script.
     wrapper = """trap 'rc=$?; rm -f -- "$0"; echo; echo __TENON_RC=$rc' EXIT
 /bin/bash -euo pipefail <<'TENON_SCRIPT'
@@ -202,12 +205,19 @@ def storage_key(config):
 
 def binary_url(config, service):
     """One HTTPS-only blob read, valid for one hour. No account key goes into the guest script."""
+    # A Blip installer uses several blobs (including a copy of config with
+    # asset digests). Fetch listKeys once for the command, scoped to this claim.
+    scope = (config['storage_id'], CLI, CLIENT_ID, before_write.get())
+    cached = _blob_signing_key.get()
+    if not cached or cached[0] != scope or cached[1] <= time.monotonic():
+        cached = scope, time.monotonic() + 60, base64.b64decode(storage_key(config))
+        _blob_signing_key.set(cached)
     name = config['storage_id'].split('/')[-1]
     blob = f"binaries/{service}-{config[service + '_sha']}"
     expiry = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
     version = '2022-11-02'
     fields = ['r', '', expiry, f'/blob/{name}/{blob}', '', '', 'https', version, 'b', '', '', '', '', '', '', '']
-    mac = hmac.digest(base64.b64decode(storage_key(config)), '\n'.join(fields).encode(), hashlib.sha256)
+    mac = hmac.digest(cached[2], '\n'.join(fields).encode(), hashlib.sha256)
     query = urlencode(dict(sp='r', se=expiry, spr='https', sv=version, sr='b', sig=base64.b64encode(mac)))
     return f'https://{name}.blob.core.windows.net/{blob}?{query}'
 

@@ -1,6 +1,9 @@
 """Azure permissions and Linux Run Command behavior without cloud credentials."""
 
+from base64 import b64encode
 from contextlib import redirect_stderr
+import hashlib
+import hmac
 from io import StringIO
 import json
 from pathlib import Path
@@ -10,6 +13,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from azurevm import certs, cloud
 
@@ -157,6 +161,46 @@ class DeferredTest(unittest.TestCase):
 
 
 class RunCommandTest(unittest.TestCase):
+    def test_one_storage_request_per_command_with_individual_blob_grants(self):
+        key = b64encode(b'local-key-for-testing').decode()
+        config = dict(storage_id=GROUP + '/storageAccounts/demo', blip_sha='a' * 64)
+        assets = dict(config, kernel_sha='b' * 64)
+        read = self.enterContext(patch.object(cloud, 'arm', return_value={'keys': [{'value': key}]}))
+        self.enterContext(patch.object(cloud, 'request', return_value=({'value': [{'message': '__TENON_RC=0'}]}, {})))
+        self.addCleanup(cloud._blob_signing_key.reset, cloud._blob_signing_key.set(None))
+        for cfg, service in ((config, 'blip'), (assets, 'kernel')):
+            url = cloud.binary_url(cfg, service)
+            self.assertNotIn(key, url + json.dumps(cfg))
+            parts = urlsplit(url)
+            self.assertEqual(parts.scheme, 'https')
+            self.assertEqual(parts.netloc, 'demo.blob.core.windows.net')
+            self.assertEqual(parts.path, f"/binaries/{service}-{cfg[service + '_sha']}")
+            query = parse_qs(parts.query)
+            expiry, = query['se']
+            fields = ['r', '', expiry, '/blob/demo' + parts.path, '', '', 'https', '2022-11-02', 'b'] + [''] * 7
+            mac = hmac.digest(b'local-key-for-testing', '\n'.join(fields).encode(), hashlib.sha256)
+            self.assertEqual(query, dict(sp=['r'], se=[expiry], spr=['https'], sv=['2022-11-02'], sr=['b'],
+                                         sig=[b64encode(mac).decode()]))
+        read.assert_called_once_with('POST', config['storage_id'] + '/listKeys', cloud.STORAGE)
+        cloud.run_command('/vm', 'true')
+        cloud.binary_url(config, 'blip')
+        self.assertEqual(read.call_count, 2)
+
+    def test_interrupted_command_never_reuses_key_across_claims_accounts_or_rotation(self):
+        config = dict(storage_id=GROUP + '/storageAccounts/demo', tenon_sha='a' * 64)
+        second = dict(config, storage_id=GROUP + '/storageAccounts/other')
+        self.addCleanup(cloud._blob_signing_key.reset, cloud._blob_signing_key.set(None))
+        self.addCleanup(cloud.before_write.reset, cloud.before_write.set(lambda: None))
+        now = self.enterContext(patch.object(cloud.time, 'monotonic', return_value=1))
+        keys = self.enterContext(patch.object(cloud, 'storage_key', return_value=b64encode(b'key')))
+        cloud.binary_url(config, 'tenon')
+        cloud.before_write.set(lambda: None)
+        cloud.binary_url(config, 'tenon')
+        cloud.binary_url(second, 'tenon')
+        now.return_value = 62
+        cloud.binary_url(second, 'tenon')
+        self.assertEqual([call.args[0] for call in keys.call_args_list], [config, config, second, second])
+
     def arm(self, resource, method, url, body=None):
         if method == 'POST':
             with tempfile.TemporaryDirectory() as tmp:
