@@ -20,7 +20,7 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 | Field | Type | Description |
 | --- | --- | --- |
 | [`spec`](#spec) | object | **Required.** |
-| `status` | free-form object |  |
+| `status` | free-form object | Binding and machine identity, reserved operation sequence and renewable health window. The provider binding owns the lifecycle phase. |
 
 ### `spec`
 

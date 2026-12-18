@@ -47,9 +47,8 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 | Field | Type | Description |
 | --- | --- | --- |
 | `role` | string | **Required.** Allowed: `tenon`, `mortise`, `blip`. |
-| `replicas` | integer | **Required.** Desired total serving instances Range: 0–1,000. |
-| `maxSurge` | integer | Range: 1–16. |
-| `maxUnavailable` | integer | Allowed: `0`. |
+| `replicas` | integer | **Required.** Desired serving instances. At most 64 Mortise workers, 996 Tenon nodes or Blip capacity less surge. Range: 3–999. |
+| `maxSurge` | integer | Extra slots during replacement. Defaults to one. Withdrawals must preserve the desired serving count. Range: 1–16. |
 | `minReadySeconds` | integer | Range: 2–600. |
 | [`autoscaling`](#specautoscaling) | object | Opt into Mortise capacity management. Remove to retain the current desired count under manual control. |
 | `osDisk` | string | Clean ephemeral OS and service storage on local NVMe. Allowed: `LocalNVMe`. |
@@ -60,8 +59,8 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `minReplicas` | integer | **Required.** Range: 0–1,000. |
-| `maxReplicas` | integer | **Required.** Range: 1–1,000. |
+| `minReplicas` | integer | **Required.** Range: 3–999. |
+| `maxReplicas` | integer | **Required.** Range: 3–999. |
 | `targetUtilization` | number | Fraction of usable capacity. Defaults to 0.70. Range: 0.1–0.95. |
 | `observeOnly` | boolean | Publish recommendations without resizing. Defaults to false. |
 

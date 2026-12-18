@@ -226,6 +226,27 @@ spec:
       end
     end
     end
+    do -- controllers/lib/naming.lua
+    -- Private keys shared by placement, capture and GC. Callers validate the
+    -- identities first; a matching name alone never proves ownership.
+    naming = {}
+
+    -- Match Offer::claim_name in src/agents/claim.rs (24 bytes, lowercase hex).
+    function naming.claim(origin, sandbox, attempt)
+      return "sb-" .. sha256(origin .. "/" .. sandbox .. "/" .. attempt):sub(1, 48)
+    end
+
+    function naming.backing(origin, uid)
+      return "save-" .. sha256(origin .. "/" .. uid):sub(1, 48)
+    end
+
+    -- The last dash separates simple serials. The dotted suffix is disjoint
+    -- because serials cannot contain dots, even when they start or end in '-'.
+    function naming.volume(claim, serial)
+      if serial:match("%-") then return claim .. ".disk-" .. serial .. "-v.vol" end
+      return claim .. "-" .. serial
+    end
+    end
     do -- controllers/lib/lineage.lua
     -- dm-thin snapshots own their mappings. Only completed captures, never
     -- ancestor names (delta hints), prove that a generation is independent.
@@ -448,7 +469,6 @@ spec:
       queue(origin, 1)
     end
 
-    local function backing(origin, uid) return "save-" .. sha256(origin .. "/" .. uid):sub(1, 48) end
     local function key_of(o) return NS .. "/" .. o.metadata.name end
 
     local function finalizers(p)
@@ -469,8 +489,7 @@ spec:
           or not disk or #disk > 20 or not disk:match("^[a-z0-9][a-z0-9-]*$")
           or not attempt or #attempt > 19 or not attempt:match("^[1-9]%d*$")
           or math.type(tonumber(attempt)) ~= "integer" then return end
-      local suffix = disk:match("%-") and ".disk-" .. disk .. "-v.vol" or "-" .. disk
-      return "sb-" .. sha256(origin .. "/" .. spec.volume .. "/" .. attempt):sub(1, 48) .. suffix
+      return naming.volume(naming.claim(origin, spec.volume, attempt), disk)
     end
 
     local function matches(disk, host, st, volume)
@@ -618,7 +637,7 @@ spec:
         local host = fabric.hosts[st.origin]
         local volume = host and fabric.tenants[origin].networks[host.name] and writer_volume(origin, p)
         if volume then
-          local name = backing(origin, m.uid)
+          local name = naming.backing(origin, m.uid)
           local owner = store(host.uid)
           local disk = owner.names[name]
           local other, held = finalizers(p)

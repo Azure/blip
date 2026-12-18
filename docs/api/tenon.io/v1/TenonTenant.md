@@ -39,7 +39,7 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `cell` | integer | Immutable cell number. Choose a configured cell, starting at 0. If omitted, Tenon hashes the tenant UID to a nonzero cell when available, otherwise 0. Use 0 for delegated transactions that read platform inventory. Range: 0–255. |
+| `cell` | integer | Immutable cell number. Omit it to let Tenon compare two nonzero cells selected by tenant UID. It prefers ready cells with fresh usage data, then fewer stored bytes, objects and open watches, in that order. If neither is ready, Tenon checks the other nonzero cells. A single-cell cluster uses 0. Set `cell: 0` for delegated transactions that read platform inventory. Range: 0–255. |
 | `clientCA` | string | One or more PEM-encoded CA certificates for direct client authentication. Tenon prefixes the client certificate's common name (user) and organizations (groups) with `mtls:`. Minimum length: 1. |
 | [`oidc`](#specoidc) | object[] | Trusted OIDC issuers for bearer tokens sent to `/tenants/<metadata.uid>`. Tenon applies tenant RBAC to the prefixed user and groups. Issuer URLs must be unique within a tenant. Maximum items: 8. One OIDC issuer and the audience it issues tokens for. |
 | [`frontProxy`](#specfrontproxy) | object | Authenticates a Kubernetes front proxy. Tenon prefixes the forwarded user and groups with `k8s:` and omits the `system:authenticated` group. |

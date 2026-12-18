@@ -223,6 +223,53 @@ spec:
       tx:patch("transcripts", k, {status = {phase = phase, streamRef = ref}})
     end
     end
+    do -- controllers/lib/retire.lua
+    -- Steering, completion and interruption all condition their writes on the
+    -- same live parent UID. A replacement at the old name has no child slot.
+    function agent_parent(tx, sandbox)
+      local ref = (sandbox.status or {}).parent
+      if type(ref) ~= "table" or type(ref.name) ~= "string" then return end
+      local k = "default/" .. ref.name
+      local parent = tx:get("sandboxes", k)
+      if parent and parent.metadata.uid == ref.uid and not parent.metadata.deletionTimestamp then return parent, k end
+    end
+
+    -- Update a private copy of the parent's control. Keep one unread summary
+    -- per child, and never let a late report clear a newer busy slot.
+    function report_child(pc, meta, turn, text, busy)
+      for _, row in ipairs(pc.children) do
+        if type(row) == "table" and row.name == meta.name then
+          if math.type(row.reported) == "integer" and row.reported >= turn then return end
+          row.reported, row.busy = turn, busy
+          local reports = array({})
+          for _, r in ipairs(pc.reports or {}) do
+            if type(r) ~= "table" or r.child ~= meta.name then reports[#reports + 1] = r end
+          end
+          reports[#reports + 1] = {child = meta.name, uid = meta.uid, turn = turn, text = text}
+          pc.reports = reports
+          return true
+        end
+      end
+    end
+
+    -- Called in the transaction that revokes the offer and clears runner state.
+    function retire_agent(tx, sandbox)
+      local c, meta = (sandbox.status or {}).control or {}, sandbox.metadata
+      if c.transcript then transcript_seal(tx, meta.uid, "Interrupted") end
+      if c.active == nil and not c.pending and #(c.reports or {}) == 0 then return end
+      local parent, k = agent_parent(tx, sandbox)
+      if not parent then return end
+
+      -- Use the next turn so a summary already delivered for the last completed
+      -- turn cannot hide an interruption of queued work.
+      local pc, turn = (parent.status or {}).control or {}, c.turn or 0
+      assert(math.type(turn) == "integer" and turn >= 0 and turn < math.maxinteger, "invalid control turn")
+      local patch = {children = copy(pc.children or {}), reports = pc.reports}
+      if report_child(patch, meta, turn + 1, "Sandbox interrupted", false) then
+        tx:patch("sandboxes", k, {status = {control = patch}})
+      end
+    end
+    end
     do -- controllers/transcripts.lua
     -- The Transcript and its managed TenonStream live in the Sandbox tenant.
     do
@@ -566,11 +613,8 @@ spec:
     end
 
     local function parent(tx, s)
-      local ref = (s.status or {}).parent
-      if type(ref) ~= "table" or type(ref.name) ~= "string" then return end
-      local k = "default/" .. ref.name
-      local p = tx:get("sandboxes", k)
-      if p and p.metadata.uid == ref.uid and not p.metadata.deletionTimestamp then return control(p), k end
+      local p, k = agent_parent(tx, s)
+      if p then return control(p), k end
     end
 
     local function full(c)
@@ -586,23 +630,6 @@ spec:
       if not row or (row.busy ~= true and full(c)) then return false end
       row.busy = true
       return true
-    end
-
-    local function report(tx, s, c)
-      local pc, pk = parent(tx, s)
-      if not pc then return end
-      local name = s.metadata.name
-      local row = find(pc.children, "name", name)
-      if not row or (unsigned(row.reported) and row.reported >= c.turn) then return end
-      row.reported, row.busy = c.turn, c.pending ~= nil or #c.reports > 0
-      -- At most one unread summary per child; the transcript holds full turns.
-      local reports = array({})
-      for _, r in ipairs(pc.reports) do
-        if type(r) ~= "table" or r.child ~= name then reports[#reports + 1] = r end
-      end
-      reports[#reports + 1] = {child = name, uid = s.metadata.uid, turn = c.turn, text = c.result}
-      pc.reports = reports
-      save(tx, pk, pc)
     end
 
     local function steer(origin, name, uid, input)
@@ -775,7 +802,10 @@ spec:
         if not c.active then return 200, out end
         c.active, c.cancel, c.requests, c.answers = nil, nil, array({}), array({})
         c.result = short(input.text, 4096) or "Turn ended"
-        report(tx, s, c)
+        local pc, pk = parent(tx, s)
+        if pc and report_child(pc, s.metadata, c.turn, c.result, c.pending ~= nil or #c.reports > 0) then
+          save(tx, pk, pc)
+        end
       elseif op == "close" then
         if not closing then return 409, "sandbox is live" end
         c.ready = false

@@ -83,10 +83,18 @@ spec:
         end)
       end
       local change, stored = {}, {}
+      -- The fabric compares the plan with the original read. Detach the ring
+      -- only on the first change and replace (never edit) individual slots.
+      local function replace(i, slot)
+        if not change.slots then
+          slots = table.move(slots, 1, #slots, 1, {})
+          change.slots = slots
+        end
+        slots[i] = slot
+      end
       local function renew(i, node)
         change.generation = (change.generation or layout.generation) + 1
-        slots[i] = {node = node, generation = change.generation, session = session[node]}
-        change.slots = slots
+        replace(i, {node = node, generation = change.generation, session = session[node]})
       end
       local nodes = {}
       for i, slot in ipairs(slots) do nodes[i] = slot.node end
@@ -99,7 +107,10 @@ spec:
         used[node] = true
         if not up[node] or e.phase == "Failed" or not capacity[node] then
           if not slot.offline then
-            slot.offline, change.slots = true, slots
+            local offline = {}
+            for k, v in pairs(slot) do offline[k] = v end
+            offline.offline = true
+            replace(i, offline)
           end
         elseif slot.offline or slot.session ~= session[node] then
           -- Even the first observed session may follow a missed replacement.
@@ -217,10 +228,9 @@ spec:
             assign(source)
             for i = 1, width do
               local node = candidates[i]
-              slots[i] = {node = node, generation = 1, session = session[node]}
+              replace(i, {node = node, generation = 1, session = session[node]})
               assign(node)
             end
-            change.slots = slots
           end
         elseif candidates[1] then
           validate(candidates, 1)
