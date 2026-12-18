@@ -39,8 +39,8 @@ class InstallerTest(unittest.TestCase):
         (target / 'azurevm.service.in').write_text('new executor')
         files = {}
         with patch.object(node, 'ROOT', str(directory)), patch.object(node, 'service_client'), \
-                patch.object(node, 'service_user', return_value=''), patch.object(node, 'binary', return_value=''):
-            script = node.replica(config, 'mortise-1', 'mortise-1', files, None, 'instance')
+                patch.object(node, 'binary', return_value=''):
+            script = node.replica(config, 'mortise-1', 'mortise-1', files, 'instance')
         self.assertFalse(any(name.startswith('etc/systemd/') for name in files))
         script = script.replace('/etc/systemd/system', str(units))
         subprocess.run(['bash', '-e'], input='apt-get() { :; }\n' + script, text=True, check=True)
