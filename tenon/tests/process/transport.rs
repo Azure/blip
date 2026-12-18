@@ -728,7 +728,15 @@ mod net {
             .iter()
             .map(|&(id, p, r)| (id, (r, format!("localhost:{p}")))) // resolved per connect
             .collect::<HashMap<_, _>>();
-        Net::start(id, SocketAddr::from(([127, 0, 0, 1], port)), peers, Auth::Tls(tls), false).await
+        Net::start(
+            id,
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            peers,
+            Auth::Tls(tls),
+            Role::Node,
+            false,
+        )
+        .await
     }
 
     async fn start_roles_retry(
@@ -877,11 +885,11 @@ mod net {
         }
 
         // Remove and re-add the same peer: the replacement connection captures the handler.
-        n2.set_peers(2, std::iter::empty::<(u32, &str)>());
-        n1.set_peers(1, std::iter::empty::<(u32, &str)>());
+        n2.set_peers(std::iter::empty::<(u32, &str)>());
+        n1.set_peers(std::iter::empty::<(u32, &str)>());
         let (a1, a2) = (format!("127.0.0.1:{p1}"), format!("127.0.0.1:{p2}"));
-        n2.set_peers(2, vec![(1, a1.as_str())].into_iter());
-        n1.set_peers(1, vec![(2, a2.as_str())].into_iter());
+        n2.set_peers(vec![(1, a1.as_str())].into_iter());
+        n1.set_peers(vec![(2, a2.as_str())].into_iter());
         assert!(n1.send_all(
             2,
             vec![
@@ -1155,7 +1163,7 @@ mod net {
             (format!("127.0.0.1:{p1}"), format!("127.0.0.1:{p2}"), format!("127.0.0.1:{p4}"));
         // Even when a coordinator's address appears in the node list, its role is not changed.
         let list = [(1, a1.as_str()), (2, a2.as_str()), (4, a4.as_str())];
-        n1.set_peers(1, list.into_iter());
+        n1.set_peers(list.into_iter());
         assert!(!n1.send(1, Bytes::from_static(b"self")), "dialed itself");
         assert!(n1.send(4, Bytes::from_static(b"coord")));
         assert!(n1.send(2, Bytes::from_static(b"node")));
@@ -1164,7 +1172,7 @@ mod net {
 
         // Node 2 leaves the state and node 3 joins: only the listed node peers are kept.
         let a3 = format!("127.0.0.1:{p3}");
-        n1.set_peers(1, vec![(3, a3.as_str())].into_iter());
+        n1.set_peers(vec![(3, a3.as_str())].into_iter());
         assert!(!n1.send(2, Bytes::from_static(b"gone")), "removed peer kept");
         assert!(n1.send(3, Bytes::from_static(b"new")));
         assert_eq!(recv(&mut r3).await.unwrap(), (1, Bytes::from_static(b"new")));
@@ -1183,7 +1191,7 @@ mod net {
         assert!(n1.send(2, Bytes::from_static(b"queued")));
         let a = format!("localhost:{p2}");
         for _ in 0..5 {
-            n1.set_peers(1, vec![(2, a.as_str())].into_iter());
+            n1.set_peers(vec![(2, a.as_str())].into_iter());
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let (_n2, mut r2) = start_retry(&d, 2, "n2", p2, &[(1, p1)]).await;

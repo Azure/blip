@@ -1380,10 +1380,7 @@ mod router {
                     }
                     if let Some(n) = &self.store.0.net {
                         let peers = st.listed().into_iter();
-                        n.set_peers(
-                            self.store.0.id,
-                            peers.map(|id| (id, st.nodes[&id].addr.as_str())),
-                        );
+                        n.set_peers(peers.map(|id| (id, st.nodes[&id].addr.as_str())));
                     }
                 }
                 let st = Arc::new(st);

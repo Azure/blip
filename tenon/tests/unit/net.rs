@@ -17,6 +17,7 @@ impl Net {
             .with_no_client_auth();
         let mesh = Arc::new(Mesh {
             me,
+            seeds_only: false,
             peers: Arc::new(RwLock::new(HashMap::from([(to, peer)]))),
             routes: Mutex::default(),
             client: Arc::new(client),
@@ -25,7 +26,7 @@ impl Net {
             intercept: Default::default(),
             _accept: Abort(idle.abort_handle()),
         });
-        (Self { mesh, tag: None, seeds_only: false }, rx)
+        (Self { mesh, tag: None }, rx)
     }
 }
 

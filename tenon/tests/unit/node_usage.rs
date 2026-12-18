@@ -351,7 +351,9 @@ async fn peers_rebuild_after_collector_loss() {
             (j as u32 + 1, (role, addr[j].to_string()))
         });
         let tls = Tls { cert: file("n.crt"), key: file("n.key"), ca: file("ca.crt") };
-        let net = Net::start(id, addr[i], peers.collect(), Auth::Tls(tls), false).await.unwrap();
+        let net = Net::start(id, addr[i], peers.collect(), Auth::Tls(tls), Role::Node, false)
+            .await
+            .unwrap();
         let cfg = crate::node::Config {
             id,
             data: vec![],

@@ -330,9 +330,7 @@ async fn run_node(args: &[String]) -> Result<(), Box<dyn Error>> {
             .chain(nodes.iter().map(role(Role::Node)))
             .filter(|p| p.0 != id)
             .collect();
-        let (mut mesh, rx) = Net::start(id, addr, peers, peers_auth, false).await?;
-        mesh.seeds_only = seeds_only;
-        net = Some((mesh, rx));
+        net = Some(Net::start(id, addr, peers, peers_auth, Role::Node, seeds_only).await?);
     }
     let distributed = net.is_some();
     let cfg = node::Config { id, data, retention, cores, coords, disks: vec![] };

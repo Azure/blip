@@ -2191,7 +2191,9 @@ mod coordinator {
         let tls = Tls { cert: p(d, "n100.crt"), key: p(d, "n100.key"), ca: p(d, "ca.crt") };
         for _ in 0..100 {
             let a = SocketAddr::from(([127, 0, 0, 1], port));
-            if let Ok(v) = Net::start(NODE, a, peers.clone(), Auth::Tls(tls.clone()), false).await {
+            if let Ok(v) =
+                Net::start(NODE, a, peers.clone(), Auth::Tls(tls.clone()), Role::Node, false).await
+            {
                 return v;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2642,7 +2644,7 @@ mod readiness {
             let tls = Tls { cert: p(d, "c1.crt"), key: p(d, "c1.key"), ca: p(d, "peer-ca.crt") };
             let peers = HashMap::from([(NODE, (Role::Node, format!("127.0.0.1:{node}")))]);
             let addr = SocketAddr::from(([127, 0, 0, 1], coord));
-            match Net::start(COORD, addr, peers, Auth::Tls(tls), true).await {
+            match Net::start(COORD, addr, peers, Auth::Tls(tls), Role::Coordinator, false).await {
                 Ok((net, rx)) => return (coord, net, rx),
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
                 Err(e) => panic!("fake coordinator: {e}"),

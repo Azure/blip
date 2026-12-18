@@ -17,7 +17,7 @@ mod tests {
         };
         let bind = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let a = bind();
-        let (net, mut rx) = Net::start(1, a, HashMap::new(), auth("c"), true).await.unwrap();
+        let (net, mut rx) = Net::start(1, a, HashMap::new(), auth("c"), Role::Coordinator, false).await.unwrap();
         let b = bind();
         let cfg = Config {
             coords: vec![1],
@@ -38,12 +38,12 @@ mod tests {
                 s.nodes.insert(n, s.nodes[&2].clone());
             }
             s.version += 1;
-            peers.sync(0, &s, &net, 1);
+            peers.sync(0, &s, &net);
             for n in start..start + 100 {
                 s.nodes.get_mut(&n).unwrap().dead = true;
             }
             s.version += 1;
-            peers.sync(0, &s, &net, 1);
+            peers.sync(0, &s, &net);
             tokio::task::yield_now().await;
         }
         for n in 3..10_003 {
@@ -52,13 +52,13 @@ mod tests {
         s.groups[0].prev.push(4);
         s.groups[0].members.push(5);
         s.version += 1;
-        peers.sync(0, &s, &net, 1);
+        peers.sync(0, &s, &net);
         for n in [2, 4, 5] {
             assert!(net.tasks(n).is_some());
         }
         // A returning node can dial in as unknown and receive the actual State reply.
         let known = HashMap::from([(1, (Role::Coordinator, a.to_string()))]);
-        let (node, mut replies) = Net::start(3, b, known, auth("n"), false).await.unwrap();
+        let (node, mut replies) = Net::start(3, b, known, auth("n"), Role::Node, false).await.unwrap();
         let mut c = Coordinator::new(1, cfg, None, Rng(1));
         c.state = Some(s);
         let hb = Msg::Heartbeat {
@@ -75,7 +75,7 @@ mod tests {
             let (from, frame) = rx.recv().await.unwrap();
             peers.heartbeat(1, from, c.state.as_ref().unwrap());
             let acts = c.handle(1, from, repl::decode(&frame).unwrap());
-            peers.sync(1, c.state.as_ref().unwrap(), &net, 1);
+            peers.sync(1, c.state.as_ref().unwrap(), &net);
             for act in acts {
                 if let Action::Send { to, msg } = act {
                     assert!(net.send(to, repl::encode(&msg)));
@@ -95,11 +95,11 @@ mod tests {
         let s = c.state.as_mut().unwrap();
         peers.heartbeat(9_000, 3, s);
         s.version += 1;
-        peers.sync(11_000, s, &net, 1);
+        peers.sync(11_000, s, &net);
         let (same, socket) = net.tasks(3).unwrap();
         assert_eq!(same.id(), out.id());
         assert_eq!(socket.unwrap().id(), incoming.id());
-        peers.sync(19_000, s, &net, 1);
+        peers.sync(19_000, s, &net);
         assert!(net.tasks(3).is_none());
         tokio::time::timeout(Duration::from_secs(1), async {
             while !out.is_finished() || !incoming.is_finished() {
@@ -469,20 +469,20 @@ mod cells {
         let seed = "old:10";
         let peers = HashMap::from([(10, (Role::Node, seed.into()))]);
         let (base, _rx) =
-            Net::start(1, "127.0.0.1:0".parse().unwrap(), peers, auth, true).await.unwrap();
+            Net::start(1, "127.0.0.1:0".parse().unwrap(), peers, auth, Role::Coordinator, false).await.unwrap();
         let [a, b] = [0, 1].map(|i| base.cell(i, 2));
         let original = base.tasks(10).unwrap().0.id();
         drop(base);
-        a.set_peers(1, std::iter::empty());
+        a.set_peers(std::iter::empty());
         assert_eq!(b.tasks(10).unwrap().0.id(), original); // second worker still starting
-        a.set_peers(1, [(10, "new:10")].into_iter());
+        a.set_peers([(10, "new:10")].into_iter());
         let moved = a.tasks(10).unwrap().0.id();
         assert_ne!(moved, original);
-        b.set_peers(1, [(10, seed), (11, "other:11")].into_iter());
+        b.set_peers([(10, seed), (11, "other:11")].into_iter());
         assert_eq!(b.tasks(10).unwrap().0.id(), moved); // unrelated change with stale address
-        b.set_peers(1, std::iter::empty());
+        b.set_peers(std::iter::empty());
         assert_eq!(a.tasks(10).unwrap().0.id(), moved);
-        a.set_peers(1, std::iter::empty());
+        a.set_peers(std::iter::empty());
         assert!(b.tasks(10).is_none());
 
         let mut s = Config {
@@ -499,11 +499,11 @@ mod cells {
         s.nodes.get_mut(&10).unwrap().dead = true;
         let mut returning = NodePeers::default();
         returning.heartbeat(1, 10, &s);
-        returning.sync(1, &s, &b, 1);
+        returning.sync(1, &s, &b);
         let reply = b.tasks(10).unwrap().0.id();
-        a.set_peers(1, [(11, "other:11")].into_iter());
+        a.set_peers([(11, "other:11")].into_iter());
         assert_eq!(a.tasks(10).unwrap().0.id(), reply);
-        returning.sync(10_001, &s, &b, 1);
+        returning.sync(10_001, &s, &b);
         assert!(a.tasks(10).is_none());
         assert!(a.tasks(11).is_some());
     }
@@ -561,7 +561,7 @@ mod cells {
         let tls = Tls { cert: file("n.crt"), key: file("n.key"), ca: file("ca.crt") };
         let peers = (1..=3).map(|n| (n, (Role::Coordinator, addrs[n as usize].to_string())));
         let (node, mut rx) =
-            Net::start(10, addrs[0], peers.collect(), Auth::Tls(tls), false).await.unwrap();
+            Net::start(10, addrs[0], peers.collect(), Auth::Tls(tls), Role::Node, false).await.unwrap();
         let mut voters = Vec::new();
         for id in 1..=3 {
             let mut args = vec![

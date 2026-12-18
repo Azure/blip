@@ -820,7 +820,7 @@ pub mod coordinator {
             }
         }
 
-        fn sync(&mut self, now: u64, s: &coord::ClusterState, net: &Net, id: u32) {
+        fn sync(&mut self, now: u64, s: &coord::ClusterState, net: &Net) {
             if now >= self.sweep {
                 self.sweep = now + 1_000;
                 let n = self.recent.len();
@@ -839,7 +839,7 @@ pub mod coordinator {
                 .nodes
                 .iter()
                 .filter(|(n, i)| !i.dead || used.contains(*n) || self.recent.contains_key(*n));
-            net.set_peers(id, nodes.map(|(&n, i)| (n, i.addr.as_str())));
+            net.set_peers(nodes.map(|(&n, i)| (n, i.addr.as_str())));
         }
     }
 
@@ -1035,8 +1035,7 @@ pub mod coordinator {
         }
         pin_id(&data, "coordinator-id", id)?;
         let n = peers.len();
-        let (mut net, rx) = Net::start(id, listen, peers, auth, true).await?;
-        net.seeds_only = seeds_only;
+        let (net, rx) = Net::start(id, listen, peers, auth, Role::Coordinator, seeds_only).await?;
         eprintln!("tenon coordinator {id} listening on {listen}, {n} peers, {cells} cells");
         let start = Instant::now();
         let ready: Vec<_> = (0..cells).map(|_| Arc::new(AtomicU64::new(0))).collect();
@@ -1160,7 +1159,7 @@ pub mod coordinator {
             let (d, mut sends) = execute(id, now(), &mut c, acts);
             // Install a returning node's route before releasing even an immediate State reply.
             if let Some(s) = &c.state {
-                peers.sync(now(), s, &net, id);
+                peers.sync(now(), s, &net);
             }
             send(disk.early(c.seq(), &mut sends));
             // Lease renewals broadcast register rounds even on an idle cluster. Require
@@ -1514,14 +1513,14 @@ pub mod net {
     /// Dropping the last handle stops accepting and closes the connections.
     #[derive(Clone)]
     pub struct Net {
-        /// Cold restore: set on the base handle before cloning or creating cell handles.
-        pub seeds_only: bool,
         mesh: Arc<Mesh>,
         tag: Option<Tag>,
     }
 
     struct Mesh {
         me: u32,
+        /// Cold restore: every cell must keep the supplied seed addresses.
+        seeds_only: bool,
         peers: Arc<RwLock<HashMap<u32, Peer>>>,
         routes: Mutex<Vec<HashMap<u32, String>>>,
         client: Arc<ClientConfig>,
@@ -1529,6 +1528,155 @@ pub mod net {
         rt: Handle,
         intercept: Arc<OnceLock<Box<Intercept>>>,
         _accept: Abort,
+    }
+
+    type Socket = tokio_rustls::server::TlsStream<BufReader<TcpStream>>;
+
+    // Readers must not keep the peer table (and thus their own abort handles) alive.
+    struct Inbound {
+        me: u32,
+        open: bool,
+        peers: std::sync::Weak<RwLock<HashMap<u32, Peer>>>,
+        acceptor: TlsAcceptor,
+        jwt: Option<Arc<Jwt>>,
+        unknown: Arc<Semaphore>,
+        shared: Arc<Semaphore>,
+        intercept: Arc<OnceLock<Box<Intercept>>>,
+        tx: mpsc::Sender<(u32, Bytes)>,
+    }
+
+    impl Inbound {
+        async fn handshake(
+            &self,
+            s: TcpStream,
+        ) -> io::Result<(Socket, u32, Role, Option<tokio::time::Instant>)> {
+            // rustls reads 4 KiB at a time: one syscall per 256 KiB instead.
+            let mut io = self.acceptor.accept(BufReader::with_capacity(READ_BUF, s)).await?;
+            let id = io.read_u32().await?;
+            let role = self
+                .peers
+                .upgrade()
+                .ok_or_else(|| io::Error::other("mesh closed"))?
+                .read()
+                .unwrap()
+                .get(&id)
+                .map_or(Role::Node, |p| p.role);
+            let expiry = if let Some(jwt) = &self.jwt {
+                let v = receive_token(&mut io, jwt).await?;
+                if !jwt.allows(&v, role, id) {
+                    return Err(io::Error::other("peer not allowed"));
+                }
+                let ttl = v.exp.saturating_sub(UnixTime::now().as_secs() + 5);
+                if ttl == 0 {
+                    return Err(io::Error::other("peer token expiring"));
+                }
+                Some(
+                    tokio::time::Instant::now()
+                        .checked_add(Duration::from_secs(ttl))
+                        .ok_or_else(|| io::Error::other("bad expiry"))?,
+                )
+            } else {
+                if !covers(id_of(io.get_ref().1.peer_certificates()), role, id) {
+                    return Err(io::Error::other("wrong peer certificate"));
+                }
+                None
+            };
+            io.write_u32(self.me).await?;
+            io.flush().await?;
+            io::Result::Ok((io, id, role, expiry))
+        }
+
+        fn register(
+            self: Arc<Self>,
+            io: Socket,
+            id: u32,
+            role: Role,
+            expiry: Option<tokio::time::Instant>,
+        ) {
+            if id == self.me {
+                return;
+            }
+            let Some(known) = self.peers.upgrade() else { return };
+            // Recheck the role and install the abort handle under one lock. A concurrent
+            // removal or replacement must also abort a reader that hasn't run yet.
+            let mut peers = known.write().unwrap();
+            let peer = peers.get_mut(&id);
+            let pending = match &peer {
+                Some(p) if p.role == role => None,
+                None if self.open && role == Role::Node => {
+                    let Ok(slot) = self.unknown.clone().try_acquire_owned() else { return };
+                    Some((slot, Arc::new(OnceLock::new())))
+                }
+                _ => return,
+            };
+            let reader = pending.as_ref().map(|(_, handle)| handle.clone());
+            let task = tokio::spawn(async move {
+                let receive = self.receive(io, id, role, pending);
+                if let Some(end) = expiry {
+                    tokio::select! { biased; _ = tokio::time::sleep_until(end) => (), _ = receive => () }
+                } else {
+                    receive.await;
+                }
+            });
+            if let Some(p) = peer {
+                p.inbound = Some(Abort(task.abort_handle()));
+            } else if let Some(reader) = reader {
+                reader.set(task.abort_handle()).unwrap();
+            }
+        }
+
+        async fn receive(
+            &self,
+            mut io: Socket,
+            id: u32,
+            role: Role,
+            mut open: Option<(OwnedSemaphorePermit, Arc<OnceLock<AbortHandle>>)>,
+        ) {
+            let mut budget = if open.is_some() {
+                self.shared.clone()
+            } else {
+                Arc::new(Semaphore::new(INBOUND))
+            };
+            let queued = Arc::new(AtomicUsize::new(0));
+            let mut direct = false;
+            while let Some((f, p)) = read(&mut io, &budget).await {
+                if self.tx.is_closed() {
+                    return;
+                }
+                // A join or returning tombstone may now have a route. Adopt
+                // this socket without redialing or pinning an UNKNOWN slot.
+                if let Some((_, reader)) = &open {
+                    let Some(mesh) = self.peers.upgrade() else { return };
+                    let mut peers = mesh.write().unwrap();
+                    if let Some(peer) = peers.get_mut(&id) {
+                        if peer.role != role || peer.inbound.is_some() {
+                            return; // a newer connection won
+                        }
+                        let handle = reader.get().expect("registered under lock");
+                        peer.inbound = Some(Abort(handle.clone()));
+                        budget = Arc::new(Semaphore::new(INBOUND));
+                        open = None;
+                    }
+                }
+                direct =
+                    direct || self.intercept.get().is_some() && queued.load(Ordering::Acquire) == 0;
+                // Only pre-intercept frames gate the one-way switch to direct
+                // dispatch. Every frame still owns its byte permit until drop.
+                let held = Bytes::from_owner(Held {
+                    body: f,
+                    _permit: p,
+                    _queued: (!direct).then(|| Unconsumed::new(&queued)),
+                });
+                if direct && self.intercept.get().is_some_and(|handle| handle(id, &held)) {
+                    crate::stats::DIRECT_FRAMES.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                crate::stats::ROUTER_FRAMES.fetch_add(1, Ordering::Relaxed);
+                if self.tx.send((id, held)).await.is_err() {
+                    return;
+                }
+            }
+        }
     }
 
     impl Net {
@@ -1563,14 +1711,15 @@ pub mod net {
 
         /// Binds `listen`, accepts peers, and dials `peers` lazily. Inbound frames arrive on the
         /// returned receiver as `(peer id, payload)`; the id is authenticated, and its certificate
-        /// role matches the role configured for it in `peers`. `open` (coordinators): also from
-        /// unknown nodes, so a new node can ask to join (`Admin::Add`).
+        /// role matches the role configured for it in `peers`. Coordinators also accept unknown
+        /// nodes, so a new node can ask to join (`Admin::Add`).
         pub async fn start(
             me: u32,
             listen: SocketAddr,
             peers: HashMap<u32, (Role, String)>,
             auth: Auth,
-            open: bool,
+            role: Role,
+            seeds_only: bool,
         ) -> io::Result<(Net, mpsc::Receiver<(u32, Bytes)>)> {
             let (server, client, jwt) = match auth {
                 Auth::Tls(tls) => (tls.server()?, Arc::new(tls.client()?), None),
@@ -1588,14 +1737,19 @@ pub mod net {
             let listener = TcpListener::bind(listen).await?;
             let known = Arc::new(RwLock::new(HashMap::<u32, Peer>::new()));
             let (tx, rx) = mpsc::channel(1024);
-            let acceptor = TlsAcceptor::from(Arc::new(server));
-            let k = known.clone();
+            let intercept = Arc::new(OnceLock::new());
+            let inbound = Arc::new(Inbound {
+                me,
+                open: role == Role::Coordinator,
+                peers: Arc::downgrade(&known),
+                acceptor: TlsAcceptor::from(Arc::new(server)),
+                jwt: jwt.clone(),
+                unknown: Arc::new(Semaphore::new(UNKNOWN)),
+                shared: Arc::new(Semaphore::new(INBOUND)),
+                intercept: intercept.clone(),
+                tx,
+            });
             let shakes = Arc::new(Semaphore::new(HANDSHAKES));
-            let budget = Arc::new(Semaphore::new(INBOUND));
-            let unknown = Arc::new(Semaphore::new(UNKNOWN));
-            let intercept = Arc::new(OnceLock::<Box<Intercept>>::new());
-            let recv = intercept.clone();
-            let accept_jwt = jwt.clone();
             let accept = tokio::spawn(async move {
                 loop {
                     // E.g. out of fds: keep the established peers and retry.
@@ -1612,127 +1766,12 @@ pub mod net {
                         continue; // drop the socket: too many pending handshakes
                     };
                     let _ = s.set_nodelay(true);
-                    let (acceptor, known, tx, budget) =
-                        (acceptor.clone(), k.clone(), tx.clone(), budget.clone());
-                    let (recv, jwt, unknown) = (recv.clone(), accept_jwt.clone(), unknown.clone());
+                    let inbound = inbound.clone();
                     tokio::spawn(async move {
-                        let hs = tokio::time::timeout(HANDSHAKE, async {
-                            // rustls reads 4 KiB at a time: one syscall per 256 KiB instead.
-                            let mut io =
-                                acceptor.accept(BufReader::with_capacity(READ_BUF, s)).await?;
-                            let id = io.read_u32().await?;
-                            let role =
-                                known.read().unwrap().get(&id).map_or(Role::Node, |p| p.role);
-                            let expiry = if let Some(jwt) = &jwt {
-                                let v = receive_token(&mut io, jwt).await?;
-                                if !jwt.allows(&v, role, id) {
-                                    return Err(io::Error::other("peer not allowed"));
-                                }
-                                let ttl = v.exp.saturating_sub(UnixTime::now().as_secs() + 5);
-                                if ttl == 0 {
-                                    return Err(io::Error::other("peer token expiring"));
-                                }
-                                Some(
-                                    tokio::time::Instant::now()
-                                        .checked_add(Duration::from_secs(ttl))
-                                        .ok_or_else(|| io::Error::other("bad expiry"))?,
-                                )
-                            } else {
-                                if !covers(id_of(io.get_ref().1.peer_certificates()), role, id) {
-                                    return Err(io::Error::other("wrong peer certificate"));
-                                }
-                                None
-                            };
-                            io.write_u32(me).await?;
-                            io.flush().await?;
-                            io::Result::Ok((io, id, role, expiry))
-                        })
-                        .await;
+                        let hs = tokio::time::timeout(HANDSHAKE, inbound.handshake(s)).await;
                         drop(permit);
-                        let Ok(Ok((mut io, id, role, expiry))) = hs else {
-                            return;
-                        };
-                        // Register under the lock so concurrent removals abort the connection.
-                        let mut peers = known.write().unwrap();
-                        let open =
-                            open && role == Role::Node && id != me && !peers.contains_key(&id);
-                        let p = peers.get_mut(&id).filter(|p| id != me && p.role == role);
-                        if p.is_none() && !open {
-                            return;
-                        }
-                        // Direct dispatch starts once a handler is installed and every frame queued
-                        // before it was consumed: older queued frames must not be overtaken.
-                        let (queued, mut direct) = (Arc::new(AtomicUsize::new(0)), false);
-                        // Unregistered peers share a budget and a bounded number of connections.
-                        let (mut budget, slot) = match p {
-                            Some(_) => (Arc::new(Semaphore::new(INBOUND)), None),
-                            None => match unknown.try_acquire_owned() {
-                                Ok(slot) => (budget, Some(slot)),
-                                Err(_) => return,
-                            },
-                        };
-                        // Give an open reader its handle under the same lock as registration.
-                        let mut open = slot.map(|permit| {
-                            (
-                                permit,
-                                Arc::new(OnceLock::<AbortHandle>::new()),
-                                Arc::downgrade(&known),
-                            )
-                        });
-                        let pending = open.as_ref().map(|(_, reader, _)| reader.clone());
-                        let h = tokio::spawn(async move {
-                            let receive = async {
-                                while let Some((f, p)) = read(&mut io, &budget).await {
-                                    if tx.is_closed() {
-                                        return;
-                                    }
-                                    // A join or returning tombstone may now have a route. Adopt
-                                    // this socket without redialing or pinning an UNKNOWN slot.
-                                    if let Some((_, reader, mesh)) = &open {
-                                        let Some(mesh) = mesh.upgrade() else { return };
-                                        let mut peers = mesh.write().unwrap();
-                                        if let Some(peer) = peers.get_mut(&id) {
-                                            if peer.role != role || peer.inbound.is_some() {
-                                                return; // a newer connection won
-                                            }
-                                            let handle =
-                                                reader.get().expect("registered under lock");
-                                            peer.inbound = Some(Abort(handle.clone()));
-                                            budget = Arc::new(Semaphore::new(INBOUND));
-                                            open = None;
-                                        }
-                                    }
-                                    direct = direct
-                                        || recv.get().is_some()
-                                            && queued.load(Ordering::Acquire) == 0;
-                                    // Only pre-intercept frames gate the one-way switch to direct
-                                    // dispatch. Every frame still owns its byte permit until drop.
-                                    let held = Bytes::from_owner(Held {
-                                        body: f,
-                                        _permit: p,
-                                        _queued: (!direct).then(|| Unconsumed::new(&queued)),
-                                    });
-                                    if direct && recv.get().is_some_and(|handle| handle(id, &held))
-                                    {
-                                        crate::stats::DIRECT_FRAMES.fetch_add(1, Ordering::Relaxed);
-                                        continue;
-                                    }
-                                    crate::stats::ROUTER_FRAMES.fetch_add(1, Ordering::Relaxed);
-                                    if tx.send((id, held)).await.is_err() {
-                                        return;
-                                    }
-                                }
-                            };
-                            if let Some(end) = expiry {
-                                tokio::select! { biased; _ = tokio::time::sleep_until(end) => (), _ = receive => () }
-                            } else {
-                                receive.await;
-                            }
-                        });
-                        if let Some(p) = p {
-                            p.inbound = Some(Abort(h.abort_handle()));
-                        } else if let Some(pending) = pending {
-                            pending.set(h.abort_handle()).unwrap();
+                        if let Ok(Ok((io, id, role, expiry))) = hs {
+                            inbound.register(io, id, role, expiry);
                         }
                     });
                 }
@@ -1740,6 +1779,7 @@ pub mod net {
             let (rt, _accept) = (Handle::current(), Abort(accept.abort_handle()));
             let mesh = Arc::new(Mesh {
                 me,
+                seeds_only,
                 peers: known,
                 routes: Mutex::default(),
                 client,
@@ -1748,16 +1788,15 @@ pub mod net {
                 intercept,
                 _accept,
             });
-            let net = Net { mesh, tag: None, seeds_only: false };
+            let net = Net { mesh, tag: None };
             for (id, (role, addr)) in peers {
                 net.mesh.add(id, role, addr, &mut net.mesh.peers.write().unwrap());
             }
             Ok((net, rx))
         }
 
-        /// Installs a fast path once, for new connections. It must not block: true consumes the frame,
-        /// false leaves it to the receiver. Readers call it after authentication and byte budgeting;
-        /// existing connections stay queued so their older frames cannot be overtaken.
+        /// Installs a fast path once. It must not block: true consumes the frame, false leaves it to
+        /// the receiver. Existing readers switch once their pre-installation frames have drained.
         pub fn intercept(&self, handle: impl Fn(u32, &Bytes) -> bool + Send + Sync + 'static) {
             assert!(self.mesh.intercept.set(Box::new(handle)).is_ok());
         }
@@ -1765,11 +1804,11 @@ pub mod net {
         /// Replace this cell's node routes. A retiring node may still be needed by another
         /// cell (including for a returning tombstone). Serialize the snapshot change and the
         /// resulting dial/removal together; no worker can install a stale union afterwards.
-        pub fn set_peers<'a>(&self, me: u32, nodes: impl Iterator<Item = (u32, &'a str)>) {
-            if self.seeds_only {
+        pub fn set_peers<'a>(&self, nodes: impl Iterator<Item = (u32, &'a str)>) {
+            if self.mesh.seeds_only {
                 return;
             }
-            let nodes = nodes.filter(|n| n.0 != me);
+            let nodes = nodes.filter(|n| n.0 != self.mesh.me);
             let Some([_, _, last, cell]) = self.tag else {
                 self.mesh.update(nodes.collect());
                 return;
