@@ -707,7 +707,8 @@ async fn run(
         // before it handles any batch that could have been published after that registration.
         let batch = tokio::select! {
             biased;
-            Some(j) = regs.recv() => {
+            j = regs.recv() => {
+                let Some(j) = j else { return };
                 if j.reg.tx.is_closed() {
                     continue;
                 }
@@ -1158,9 +1159,8 @@ pub fn start(
         budget: spec.budget.clone(),
         pending: VecDeque::new(),
     };
-    let api = api.clone();
     // Like kube-apiserver, a failed watch ends with an ERROR event carrying its Status.
-    tokio::spawn(async move {
+    api.spawn_watch(move |api| async move {
         // The first watch of a scope waits for the stream to carry it: registered before, it
         // could not resume, and its scan would collapse changes committed meanwhile (an index
         // row only holds a key's last change), losing events after `from`.
@@ -1306,7 +1306,7 @@ impl Watch {
                 // Arm under the same lock as publication. If the granting
                 // selector changed, old deletion-stub semantics may be unsafe.
                 let (rbac, changed) = {
-                    let c = self.api.cache.read().unwrap();
+                    let c = self.api.cache().read().unwrap();
                     (c.rbac.clone(), c.rbac_changed.clone().notified_owned())
                 };
                 if !matches!(rbac.check(id, &req), Ok(rule) if rule == self.w.rule) {
@@ -1328,8 +1328,7 @@ impl Watch {
         if res.definition_rev == 0 {
             return Ok(());
         }
-        let cache = if self.api.aggregate { &self.api.platform } else { &self.api.cache };
-        let c = cache.read().unwrap();
+        let c = self.api.definition_cache().read().unwrap();
         if *seen != c.trd_rev {
             *seen = c.trd_rev;
             if !c.resources.iter().any(|r| {
@@ -1362,7 +1361,7 @@ impl Watch {
         // `end`: owes the initial-events-end bookmark; `poll`: waiting for `hold`; `poll_at`: since when.
         let (mut end, mut poll, mut hold, mut poll_at) = (false, false, 0, None);
         let mut stall_at: Option<Instant> = None;
-        let mut next_bookmark = Instant::now() + self.api.bookmark;
+        let mut next_bookmark = Instant::now() + self.api.server.bookmark;
         // Hub batches carry this type only above `since`: scan at least up to it.
         let Some(since) = carried(&self.api.store, &self._typ.1).await else {
             return Err(ApiError::new(504, "Timeout", "watch stream not ready"));
@@ -1451,7 +1450,7 @@ impl Watch {
                     let md = if end { end_md } else { md };
                     self.send("BOOKMARK", stub(&self.w, cursor, md)).await?;
                     next_bookmark =
-                        end.then(Instant::now).unwrap_or(next_bookmark) + self.api.bookmark;
+                        end.then(Instant::now).unwrap_or(next_bookmark) + self.api.server.bookmark;
                     end = false;
                 }
             }
@@ -2120,6 +2119,7 @@ pub(super) mod cache {
     use std::sync::{Arc, Mutex, RwLock};
     use std::time::Duration;
     use tokio::sync::{Notify, broadcast, watch};
+    use tokio::task::JoinSet;
     use tokio::time::Instant;
 
     pub const TYPES: [&str; 5] =
@@ -2743,6 +2743,7 @@ pub(super) mod cache {
     /// Load the caches, keep them following the committed stream and start the namespace controller.
     /// Returns the snapshot and the revision the cache has applied.
     pub async fn start(
+        tasks: &mut JoinSet<()>,
         store: &Store,
         cell: u32,
         platform: Option<Shared>,
@@ -2766,7 +2767,7 @@ pub(super) mod cache {
         let (rev_tx, rev_rx) = watch::channel(0);
         let (store, out) = (store.weak(), shared.clone());
         let (loaded, wait) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             // Subscribe before the scan so every change is scanned or replayed. Only
             // the platform registry is required before accepting TLS connections.
             let mut events = store.subscribe();
@@ -2775,7 +2776,13 @@ pub(super) mod cache {
             publish(&cache, &shared, &queue, rev, None);
             rev_tx.send_replace(rev);
             shared.write().unwrap().ready = true;
-            spawn_controller(vec![(store.clone(), shared.clone())], queue.clone(), cell);
+            let mut cleanup = JoinSet::new();
+            spawn_controller(
+                &mut cleanup,
+                Arc::from([(store.clone(), shared.clone())]),
+                queue.clone(),
+                cell,
+            );
             let _ = loaded.send(());
             let (mut changed, mut deferred) = (Changes::new(), 0);
             loop {
@@ -2974,17 +2981,22 @@ pub(super) mod cache {
             .is_some_and(|s| s.nodes.iter().find(|(_, n)| !n.dead).is_some_and(|(id, _)| *id == me))
     }
 
-    pub fn spawn_tenant_controller(cells: Vec<(Store, Shared)>) {
+    pub fn spawn_tenant_controller(tasks: &mut JoinSet<()>, cells: Arc<[(Store, Shared)]>) {
         // A scan can take several round trips per group. Run independent tenants in
         // parallel, but serialize a UID even when a cache rebuild requeues it mid-page.
         let queues = cells[0].1.read().unwrap().tenant_gc.clone().expect("platform cache");
         for queue in *queues {
-            spawn_controller(cells.clone(), queue, 0);
+            spawn_controller(tasks, cells.clone(), queue, 0);
         }
     }
 
-    fn spawn_controller(cells: Vec<(Store, Shared)>, queue: Arc<Queue>, cell: u32) {
-        tokio::spawn(async move {
+    fn spawn_controller(
+        tasks: &mut JoinSet<()>,
+        cells: Arc<[(Store, Shared)]>,
+        queue: Arc<Queue>,
+        cell: u32,
+    ) {
+        tasks.spawn(async move {
             let store = &cells[0].0;
             let mut state = store.state_changes();
             loop {

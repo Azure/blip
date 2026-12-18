@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 pub(super) fn index(api: &Api) -> Value {
     let (resources, rev) = {
-        let cache = api.cache.read().unwrap();
+        let cache = api.cache().read().unwrap();
         (cache.resources.clone(), cache.trd_rev)
     };
     let mut paths = json!({});
@@ -21,7 +21,7 @@ pub(super) fn index(api: &Api) -> Value {
 
 /// Swagger covers every group/version; OpenAPI v3 has a separate document for each one.
 pub(super) fn document(api: &Api, gv: Option<(&str, &str)>, accept: &str) -> Resp {
-    let resources = api.cache.read().unwrap().resources.clone();
+    let resources = api.cache().read().unwrap().resources.clone();
     let mut charge = MemCharge::default();
     let mut paths = json!({});
     let mut schemas = json!({});

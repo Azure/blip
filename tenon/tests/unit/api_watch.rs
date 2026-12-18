@@ -333,7 +333,7 @@ async fn managed_cell_initial_live_replay_scan_and_revocation() {
     let stores = Store::start_cells(cfg, None, 2, None).unwrap();
     let api = Api::with_cells(&stores, Duration::from_secs(60), 400, 200, 64 << 20).await;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !api.cells[1].cache.read().unwrap().ready {
+        while !api.server.cells[1].root.read().unwrap().ready {
             tokio::task::yield_now().await;
         }
     })
@@ -407,7 +407,7 @@ async fn managed_cell_initial_live_replay_scan_and_revocation() {
     put(&other, "other").await;
     let first = put(&public, "first").await;
     let rv = first["metadata"]["resourceVersion"].as_str().unwrap().parse().unwrap();
-    api.cells[1].watches.settled(rv).await;
+    api.server.cells[1].watches.settled(rv).await;
     let open = async |scope: &str, q: &str| {
         let req = Request::builder()
             .uri(format!("http://x/apis/demo.io/v1/widgets?watch=1&{q}"))
@@ -457,8 +457,8 @@ async fn managed_cell_initial_live_replay_scan_and_revocation() {
     check(&mut replay).await;
     SCAN_FAIL.set(false);
     let mut cold = api.scoped(&master().unwrap(), obj::ALL_TENANTS, true).unwrap();
-    cold.select(1);
-    cold.watches = Hub::without_replay(cold.store.clone());
+    cold.select_ready(1).unwrap();
+    cold.test_cell().watches = Hub::without_replay(cold.store.clone());
     let res = cold.lookup("demo.io", "v1", "widgets").unwrap();
     let q = HashMap::from([("resourceVersion".into(), from.into())]);
     let filter = Filter::parse("", None, &q, &[], &[]).unwrap();
@@ -653,7 +653,7 @@ async fn byte_refusal_preserves_cursor_for_live_replay_and_scan() {
     drop(hold);
     for scan in [false, true] {
         if scan {
-            api.watches = Hub::without_replay(api.store.clone());
+            api.test_cell().watches = Hub::without_replay(api.store.clone());
             let slot = api.watches.slot("", "test").unwrap();
             let _hold = slot.tenant.budget.charge(UID_BYTES).unwrap();
             let mut body = watch(&api, &q).await;
@@ -756,7 +756,7 @@ async fn paused_watch(api: &Api, path: &str, q: &str, inject: impl AsyncFnOnce(u
 #[tokio::test]
 async fn rescan_sees_key_rewritten_above_latest() {
     let mut api = api().await;
-    api.watches = Hub::without_replay(api.store.clone());
+    api.test_cell().watches = Hub::without_replay(api.store.clone());
     let r1 = write_ns(&api, "k", "a").await;
     let mut r2 = 0;
     let q = format!("watch=1&resourceVersion={}&allowWatchBookmarks=true", r1 - 1);
@@ -813,7 +813,7 @@ async fn watch_midstream_expiry_sends_error_event() {
     let mut api = api().await;
     // A fully replayable watch need not scan compacted history and can keep
     // delivering bookmarks forever. Require a scan from behind the hub.
-    api.watches = Hub::without_replay(api.store.clone());
+    api.test_cell().watches = Hub::without_replay(api.store.clone());
     setup(&api).await;
     // The reply can precede publication on the local watch hub. Use the
     // acknowledged revision, not an arbitrarily old local watermark.
@@ -835,7 +835,7 @@ async fn watch_midstream_expiry_sends_error_event() {
 #[tokio::test]
 async fn watch_reseeds_when_horizon_passes_cursor_mid_scan() {
     let mut api = Api::new(dev(), Duration::from_millis(40)).await;
-    api.watches = Hub::without_replay(api.store.clone());
+    api.test_cell().watches = Hub::without_replay(api.store.clone());
     let rv = ns(&api, "a").await;
     // The hub is past `rv`: the watch scans.
     ns(&api, "b").await;
@@ -851,7 +851,7 @@ async fn watch_reseeds_when_horizon_passes_cursor_mid_scan() {
 #[tokio::test]
 async fn missing_live_record_requires_relist() {
     let mut api = Api::new(dev(), Duration::from_millis(40)).await;
-    api.watches = Hub::without_replay(api.store.clone());
+    api.test_cell().watches = Hub::without_replay(api.store.clone());
     let rv = ns(&api, "a").await;
     let last = ns(&api, "b").await;
     api.watches.settled(last).await;
@@ -868,7 +868,7 @@ async fn missing_live_record_requires_relist() {
 #[tokio::test]
 async fn cold_resume_cannot_skip_selector_exit() {
     let mut api = Api::new(dev(), Duration::from_millis(25)).await;
-    api.watches = Hub::without_replay(api.store.clone());
+    api.test_cell().watches = Hub::without_replay(api.store.clone());
     let from = ns(&api, "a").await;
     let patch = async |label: &str| {
         let data = json!({"metadata":{"labels":{"keep":label}}});
@@ -1051,7 +1051,7 @@ async fn check_history(body: &mut RespBody, expected: &[(u64, String)]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharded_hub_delivers_in_order_and_bookmarks_behind() {
     let mut api = Api::new(dev(), Duration::from_millis(20)).await;
-    api.watches = Hub::with_shards(api.store.clone(), 4, 1, RECENT);
+    api.test_cell().watches = Hub::with_shards(api.store.clone(), 4, 1, RECENT);
     ns(&api, "a").await;
     let rv = api.store.latest();
     let q = format!("watch=1&resourceVersion={rv}&allowWatchBookmarks=true");
@@ -1107,7 +1107,7 @@ async fn watch_at_current_rv_does_not_scan() {
 #[tokio::test]
 async fn watch_behind_hub_replays_or_scans() {
     let mut api = Api::new(dev(), Duration::from_millis(40)).await;
-    api.watches = Hub::with_shards(api.store.clone(), 1, FILL, 1);
+    api.test_cell().watches = Hub::with_shards(api.store.clone(), 1, FILL, 1);
     let mut revs = vec![];
     for name in ["a", "b", "c"] {
         // One batch each.
@@ -1143,7 +1143,7 @@ async fn watches_opened_during_writes_miss_nothing() {
 
 async fn opened_during_writes(keep: usize) {
     let mut api = Api::new(dev(), Duration::from_millis(20)).await;
-    api.watches = Hub::with_shards(api.store.clone(), 3, 4, keep);
+    api.test_cell().watches = Hub::with_shards(api.store.clone(), 3, 4, keep);
     let mut from = ns(&api, "a").await;
     let mut writes = vec![];
     let mut watchers = vec![];

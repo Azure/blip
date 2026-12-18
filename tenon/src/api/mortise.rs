@@ -40,7 +40,7 @@ pub(super) async fn assignment(api: &Api, vm: &Workload<'_>) -> Result<Value, Ap
         return Err(denied());
     }
     let [host, origin, network] = read(
-        &api.cells[0].store,
+        &api.platform().store,
         "",
         [
             (obj::BUILTIN_GROUP, "tenontenants", "", &format!("blip-host-{}", vm.node)),
@@ -183,7 +183,7 @@ async fn check(api: &Api, claims: &Value) -> Result<(), ApiError> {
     };
     // All the shard watches may refresh together. Only the first reader does I/O.
     let lease = {
-        let mut guests = api.guests.0.lock().unwrap();
+        let mut guests = api.server.guests.0.lock().unwrap();
         if guests.len() >= 8192 && !guests.contains_key(vm.uid) {
             guests.retain(|_, entry| {
                 !entry
@@ -211,7 +211,7 @@ pub(super) async fn authenticate(
     uid: &str,
     token: &str,
 ) -> Result<(Identity, u64, Arc<Value>), ApiError> {
-    let claims = api.issuer.as_ref().and_then(|i| i.guest(token)).ok_or_else(denied)?;
+    let claims = api.server.issuer.as_ref().and_then(|i| i.guest(token)).ok_or_else(denied)?;
     let pin = &claims["mortise"];
     if pin["tenant"] != uid || uid.is_empty() {
         return Err(denied());

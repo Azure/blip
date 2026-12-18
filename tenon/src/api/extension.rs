@@ -54,7 +54,7 @@ pub(super) async fn serve(api: &Api, r: &mut Req, target: Target<'_>, sub: &str)
     let (g, v, ns, p, name, namespaced) = target;
     let name = name.unwrap();
     let missing = || ApiError::not_found("subresource", sub);
-    let ext = api.extensions.as_ref().ok_or_else(missing)?;
+    let ext = api.server.extensions.as_ref().ok_or_else(missing)?;
     if [g, v, p, name, sub].into_iter().any(|s| !obj::valid_name(s))
         || namespaced && !obj::valid_name(ns)
         || r.q.contains_key("dryRun")

@@ -30,7 +30,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 pub type RespBody = BoxBody<Bytes, Infallible>;
 type Resp = Result<Response<RespBody>, ApiError>;
@@ -62,10 +62,11 @@ impl Identity {
 #[derive(Default)]
 pub struct Padded<T>(pub T);
 
-struct Cell {
-    store: Store,
-    cache: cache::Shared,
-    rev: tokio::sync::watch::Receiver<u64>,
+/// The store, metadata stream and watch hub are selected as a unit.
+pub struct Cell {
+    pub store: Store,
+    root: cache::Shared,
+    cache_rev: tokio::sync::watch::Receiver<u64>,
     watches: watch::Hub,
     requests: Padded<AtomicU64>,
     /// Last observed platform membership change and the corresponding local watch floor.
@@ -74,7 +75,7 @@ struct Cell {
 
 impl Cell {
     fn ready(&self) -> bool {
-        self.store.serving() && !self.store.stalled() && self.cache.read().unwrap().ready
+        self.store.serving() && !self.store.stalled() && self.root.read().unwrap().ready
     }
 }
 
@@ -96,61 +97,91 @@ fn choose_cell<T: Ord>(uid: &str, count: u32, load: impl Fn(u32) -> Option<T>) -
         .map_or(home, |(i, _)| i)
 }
 
+/// A request scope pins only its tenant snapshot. All other cell resources
+/// are borrowed from the same server, including after a watch is handed off.
 #[derive(Clone)]
 pub struct Api {
     server: Arc<Server>,
+    /// Only listener handles keep detached watch tasks alive.
+    listener: Option<tokio::sync::watch::Sender<()>>,
     cell: u32,
     uid: String,
     tenant: Option<Arc<crate::authn::Tenant>>,
     oidc: Option<(Arc<crate::authn::TenantIssuer>, u64)>,
     mortise: Option<(Identity, u64, Arc<Value>)>,
-    authority: Option<cache::Shared>,
+    delegated: bool,
     aggregate: bool,
-    pub store: Store,
-    cache: cache::Shared,
-    cache_rev: tokio::sync::watch::Receiver<u64>,
+    child: Option<cache::Shared>,
     seen: [u64; 2],
-    watches: watch::Hub,
+    #[cfg(test)]
+    test_cell: Option<Arc<Cell>>,
 }
 
-/// Shared by all request scopes. Only startup mutates the listener settings.
-#[derive(Clone)]
-pub struct Server {
-    cells: Arc<Vec<Cell>>,
-    platform: cache::Shared,
-    pub reserved: Arc<std::sync::OnceLock<crate::authn::Reserved>>,
-    pub issuer: Option<Arc<crate::issuer::Issuer>>,
-    guests: Arc<mortise::Guests>,
-    pub extensions: Option<Arc<Extensions>>,
+impl std::ops::Deref for Api {
+    type Target = Cell;
+
+    fn deref(&self) -> &Cell {
+        #[cfg(test)]
+        if let Some(cell) = &self.test_cell {
+            return cell;
+        }
+        &self.server.cells[self.cell as usize]
+    }
+}
+
+/// Listener settings are fixed before stores can forward requests to this API.
+pub struct Config {
     pub bookmark: Duration,
+    /// Concurrent reads and writes (zero means unlimited).
+    pub max_read: usize,
+    pub max_write: usize,
+    pub list_budget: usize,
+    pub reserved: crate::authn::Reserved,
+    pub issuer: Option<crate::issuer::Issuer>,
+    pub extensions: Option<Extensions>,
     /// Set on SIGTERM: `/readyz` fails at once while the node keeps serving for
     /// `--shutdown-delay-duration` before it drains and exits.
     pub shutting_down: Arc<AtomicBool>,
     /// When set, `/readyz` waits for the cluster to list this peer address.
     pub peer_advertise: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            bookmark: Duration::from_secs(3),
+            max_read: 400,
+            max_write: 200,
+            list_budget: LIST_BUDGET,
+            reserved: Default::default(),
+            issuer: None,
+            extensions: None,
+            shutting_down: Arc::default(),
+            peer_advertise: None,
+        }
+    }
+}
+
+struct Server {
+    cells: Vec<Cell>,
+    listening: tokio::sync::watch::Receiver<()>,
+    issuer: Option<crate::issuer::Issuer>,
+    extensions: Option<Extensions>,
+    shutting_down: Arc<AtomicBool>,
+    peer_advertise: Option<String>,
+    reserved: Arc<std::sync::OnceLock<crate::authn::Reserved>>,
+    guests: mortise::Guests,
+    bookmark: Duration,
     /// kube-apiserver `--max-requests-inflight` / `--max-mutating-requests-inflight` (0 =
     /// unlimited): [reads, writes].
     inflight: fair::Classes,
-    budgets: Arc<fair::Budgets>,
+    budgets: fair::Budgets,
+    /// Only an authorized registry miss can trigger a platform-wide UID lookup.
+    confirming: tokio::sync::Mutex<()>,
     /// Hints for stream long polls. A hash collision just causes an extra read.
-    stream_wake: Arc<[tokio::sync::watch::Sender<u64>]>,
-    decode_budget: Arc<Semaphore>,
-    /// List/index response bytes buffered or being sent, across all requests.
-    list_budget: Arc<Semaphore>,
-}
-
-impl std::ops::Deref for Api {
-    type Target = Server;
-
-    fn deref(&self) -> &Server {
-        &self.server
-    }
-}
-
-impl std::ops::DerefMut for Api {
-    fn deref_mut(&mut self) -> &mut Server {
-        Arc::make_mut(&mut self.server)
-    }
+    stream_wake: Box<[tokio::sync::watch::Sender<u64>]>,
+    // Cancel metadata followers and cleanup workers on startup failure or teardown.
+    _tasks: JoinSet<()>,
 }
 
 /// Request body bytes being decoded at once, across all requests.
@@ -165,7 +196,9 @@ const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Api {
     pub async fn new(store: Store, bookmark: Duration) -> Self {
-        Self::with_limits(store, bookmark, 400, 200).await // concurrent reads, writes (429 beyond)
+        Self::start(&[store], Config { bookmark, ..Default::default() })
+            .await
+            .expect("default API configuration")
     }
 
     /// `r`/`w`: concurrent reads and writes allowed (0 = unlimited); 429 beyond.
@@ -191,72 +224,145 @@ impl Api {
         w: usize,
         list_budget: usize,
     ) -> Self {
-        let store = stores[0].clone();
-        let inflight = Arc::new([r, w].map(|n| Padded(fair::Class::new(n))));
-        let mut cells: Vec<Cell> = Vec::new();
+        let config =
+            Config { bookmark, max_read: r, max_write: w, list_budget, ..Default::default() };
+        Self::start(stores, config).await.expect("default API configuration")
+    }
+
+    pub async fn start(stores: &[Store], config: Config) -> Result<Self, String> {
+        if stores.is_empty() {
+            return Err("API requires a platform store".into());
+        }
+        let inflight =
+            Arc::new([config.max_read, config.max_write].map(|n| Padded(fair::Class::new(n))));
+        let mut tasks = JoinSet::new();
+        let mut cells: Vec<Cell> = Vec::with_capacity(stores.len());
         for (i, s) in stores.iter().enumerate() {
             s.start_usage();
-            let platform = cells.first().map(|c| c.cache.clone());
-            let (cache, rev) =
-                cache::start(s, i as u32, platform, (i == 0).then(|| inflight.clone())).await;
+            let platform = cells.first().map(|c| c.root.clone());
+            let (root, cache_rev) =
+                cache::start(&mut tasks, s, i as u32, platform, (i == 0).then(|| inflight.clone()))
+                    .await;
             cells.push(Cell {
-                store: s.weak(),
-                cache,
-                rev,
+                store: s.clone(),
+                root,
+                cache_rev,
                 watches: watch::Hub::spawn(s.weak()),
                 requests: Default::default(),
                 membership: Default::default(),
             });
         }
-        let cache = cells[0].cache.clone();
-        let cache_rev = cells[0].rev.clone();
+        {
+            let root = cells[0].root.read().unwrap();
+            if !root.ready {
+                return Err("platform registry unavailable".into());
+            }
+            root.registry.as_ref().unwrap().borrow().check_reserved(&config.reserved)?;
+        }
+        cache::spawn_tenant_controller(
+            &mut tasks,
+            cells.iter().map(|c| (c.store.weak(), c.root.clone())).collect(),
+        );
+        let (listener, listening) = tokio::sync::watch::channel(());
         let server = Arc::new(Server {
-            platform: cache.clone(),
-            reserved: Arc::default(),
-            issuer: None,
-            guests: Arc::default(),
-            extensions: None,
-            cells: Arc::new(cells),
-            bookmark,
-            shutting_down: Arc::new(AtomicBool::new(false)),
-            peer_advertise: None,
+            cells,
+            listening,
+            issuer: config.issuer,
+            extensions: config.extensions,
+            shutting_down: config.shutting_down,
+            peer_advertise: config.peer_advertise,
+            reserved: Arc::new(config.reserved.into()),
+            guests: Default::default(),
+            bookmark: config.bookmark,
             inflight,
-            budgets: Arc::new(fair::Budgets::new(list_budget)),
+            budgets: fair::Budgets::new(config.list_budget),
+            confirming: Default::default(),
             stream_wake: (0..4096).map(|_| tokio::sync::watch::Sender::new(0)).collect(),
-            // One permit per whole 64 KiB alongside the exact reservations.
-            decode_budget: Arc::new(Semaphore::new(DECODE_BUDGET >> 16)),
-            // One permit per 64 KiB of list/index response.
-            list_budget: Arc::new(Semaphore::new(list_budget >> 16)),
+            _tasks: tasks,
         });
-        let api = Self {
+        for (i, cell) in server.cells.iter().enumerate() {
+            cell.store.set_ctx(Self::forwarder(&server, i as u32));
+        }
+        Ok(Self { listener: Some(listener), ..Self::at(server, 0) })
+    }
+
+    // Store::weak still owns the store's Inner, which owns this callback. Never
+    // capture a scope here: upgrade the server only for the forwarded operation.
+    fn forwarder(server: &Arc<Server>, cell: u32) -> crate::node::CtxFn {
+        let server = Arc::downgrade(server);
+        Arc::new(move |ident, key, version, rev, delegated| {
+            let server = server.upgrade();
+            Box::pin(async move {
+                let server = server.ok_or_else(|| {
+                    ApiError::new(503, "ServiceUnavailable", "API server stopped")
+                })?;
+                Self::at(server, cell).ctx_for(ident, key, version, rev, delegated).await
+            })
+        })
+    }
+
+    fn at(server: Arc<Server>, cell: u32) -> Self {
+        Self {
+            server,
+            listener: None,
+            cell,
             uid: String::new(),
             tenant: None,
             oidc: None,
             mortise: None,
-            cell: 0,
-            authority: None,
+            delegated: false,
             aggregate: false,
-            watches: server.cells[0].watches.clone(),
-            server,
-            store,
-            cache,
-            cache_rev,
+            child: None,
             seen: [0; 2],
-        };
-        // A forwarded write is evaluated against this (the leader's) RBAC and schema, once it is
-        // at least as fresh as the RBAC the forwarding node authorized it with.
-        for (i, c) in api.cells.iter().enumerate() {
-            let mut a = api.clone();
-            a.select(i as u32);
-            c.store.set_ctx(Arc::new(move |ident, key, version, rev, delegated| {
-                let a = a.clone();
-                Box::pin(async move { a.ctx_for(ident, key, version, rev, delegated).await })
-            }));
+            #[cfg(test)]
+            test_cell: None,
         }
-        cache::spawn_tenant_controller(
-            api.cells.iter().map(|c| (c.store.clone(), c.cache.clone())).collect(),
-        );
-        api
+    }
+
+    fn platform(&self) -> &Cell {
+        &self.server.cells[0]
+    }
+
+    /// The response body may outlive the listener. Cancel even a quiet watch
+    /// when the last listener goes away, so it cannot keep the stores running.
+    fn spawn_watch<F>(&self, run: impl FnOnce(Self) -> F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let mut listening = self.server.listening.clone();
+        let mut scope = self.clone();
+        scope.listener = None;
+        let watch = run(scope);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = listening.changed() => (),
+                _ = watch => (),
+            }
+        });
+    }
+
+    fn cache(&self) -> &cache::Shared {
+        self.child.as_ref().unwrap_or(&self.root)
+    }
+
+    // A fleet read uses the platform definition, but its store and local
+    // authorization watermark still belong to the selected cell.
+    fn definition_cache(&self) -> &cache::Shared {
+        if self.aggregate { &self.platform().root } else { self.cache() }
+    }
+
+    pub fn metrics(&self, out: &mut String) {
+        self.server.metrics(out)
+    }
+
+    pub fn stats(&self) -> Value {
+        self.server.stats()
+    }
+}
+
+impl Server {
+    fn registry(&self) -> tokio::sync::watch::Receiver<Arc<crate::authn::Registry>> {
+        self.cells[0].root.read().unwrap().registry.as_ref().unwrap().subscribe()
     }
 
     fn place(&self, uid: &str) -> u32 {
@@ -290,7 +396,7 @@ impl Api {
         ]
     }
 
-    pub fn metrics(&self, out: &mut String) {
+    fn metrics(&self, out: &mut String) {
         use crate::stats::*;
         use std::fmt::Write;
         use std::sync::atomic::Ordering::Relaxed;
@@ -411,7 +517,7 @@ impl Api {
         }
     }
 
-    pub fn stats(&self) -> Value {
+    fn stats(&self) -> Value {
         let mut tenants = vec![0usize; self.cells.len()];
         for t in self.registry().borrow().tenants.values() {
             if let Some(n) = tenants.get_mut(t.cell as usize) {
@@ -442,21 +548,21 @@ impl Api {
             .collect();
         stats
     }
+}
 
-    fn select(&mut self, cell: u32) {
-        self.cell = cell;
-        let c = &self.server.cells[cell as usize];
-        self.store = c.store.clone();
-        self.cache = c.cache.clone();
-        self.cache_rev = c.rev.clone();
-        self.watches = c.watches.clone();
-    }
-
+impl Api {
     fn select_ready(&mut self, cell: u32) -> Result<(), ApiError> {
-        self.select(cell);
-        if cell != 0 && !self.cache.read().unwrap().ready {
+        let Some(local) = self.server.cells.get(cell as usize) else {
+            return Err(ApiError::new(
+                503,
+                "ServiceUnavailable",
+                "tenant cell unavailable on this server",
+            ));
+        };
+        if cell != 0 && !local.root.read().unwrap().ready {
             return Err(ApiError::new(503, "ServiceUnavailable", "cell metadata is recovering"));
         }
+        self.cell = cell;
         Ok(())
     }
 
@@ -472,7 +578,7 @@ impl Api {
         let transaction = txn && r.method == Method::POST;
         let master = r.ident.master();
         async move {
-            self.cells[self.cell as usize].requests.0.fetch_add(1, Ordering::Relaxed);
+            self.requests.0.fetch_add(1, Ordering::Relaxed);
             // Charge the HTTP request exactly once, including watch setup and
             // transactions that later switch from the read to the write class.
             if let Some(t) = &self.tenant
@@ -502,7 +608,7 @@ impl Api {
         if self.uid.is_empty() && master {
             return Ok(None);
         }
-        let class = &self.inflight[mutating as usize].0;
+        let class = &self.server.inflight[mutating as usize].0;
         class.acquire(&self.uid, mutating).await.map(Some)
     }
 
@@ -545,7 +651,9 @@ impl Api {
             return Err(ApiError::forbidden("invalid Mortise write scope"));
         }
         // The two watermarks are independent, even for a delegated write.
-        if !self.synced(rev).await || !Self::caught_up(&self.cells[0].rev, platform_rev).await {
+        if !self.synced(rev).await
+            || !Self::caught_up(&self.platform().cache_rev, platform_rev).await
+        {
             let msg = "RBAC cache is behind the request's authorization revision; retry later";
             return Err(ApiError::new(503, "ServiceUnavailable", msg));
         }
@@ -568,12 +676,12 @@ impl Api {
 
     /// The leader waits only for the auth objects this RBAC saw, not for this node's whole stream.
     fn ctx(&self, ident: Identity, res: &Resource, version: &str) -> Ctx {
-        let (local, auth_rev) = self.cache.read().map(|c| (c.rbac.clone(), c.rev)).unwrap();
+        let (local, auth_rev) = self.cache().read().map(|c| (c.rbac.clone(), c.rev)).unwrap();
         let (rbac, binding_roles, platform_rev) = if self.uid.is_empty() {
             (local, None, 0)
         } else {
-            let root = self.platform.read().unwrap();
-            if self.authority.is_some() {
+            let root = self.platform().root.read().unwrap();
+            if self.delegated {
                 (root.rbac.clone(), Some(local), root.rev)
             } else {
                 (local, None, root.registry_rev)
@@ -584,7 +692,7 @@ impl Api {
             seen: self.seen,
             terminating: res.terminating,
             cell: self.cell,
-            cells: self.cells.len() as u32,
+            cells: self.server.cells.len() as u32,
             platform_rev,
             access: res.access.for_scope(&self.uid),
             quota: self
@@ -592,9 +700,9 @@ impl Api {
                 .as_ref()
                 .map(|t| self.store.quota(&self.uid, t.objects, t.storage_mb))
                 .unwrap_or_default(),
-            delegated: self.authority.is_some(),
+            delegated: self.delegated,
             binding_roles,
-            reserved: self.reserved.clone(),
+            reserved: self.server.reserved.clone(),
             ident,
             rbac,
             schema,
@@ -609,7 +717,7 @@ impl Api {
 
     /// Check parents in memory. Cleanup fences stale creates before scanning children.
     fn check_namespace(&self, key: &Key) -> Result<(), ApiError> {
-        match self.cache.read().unwrap().namespaces.get(&key.ns) {
+        match self.cache().read().unwrap().namespaces.get(&key.ns) {
             None if !key.ns.is_empty() => Err(ApiError::not_found("namespaces", &key.ns)),
             Some(ns) if ns["metadata"].get("deletionTimestamp").is_some() => {
                 Err(ApiError::forbidden(format!(
@@ -622,11 +730,12 @@ impl Api {
     }
 
     pub fn registry(&self) -> tokio::sync::watch::Receiver<Arc<crate::authn::Registry>> {
-        self.platform.read().unwrap().registry.as_ref().unwrap().subscribe()
+        self.server.registry()
     }
 
     fn active(&self, uid: &str) -> bool {
-        self.platform
+        self.platform()
+            .root
             .read()
             .unwrap()
             .registry
@@ -644,7 +753,8 @@ impl Api {
         &self,
         registry: &tokio::sync::watch::Receiver<Arc<crate::authn::Registry>>,
     ) -> (u64, u64) {
-        let mut seen = self.cells[self.cell as usize].membership.lock().unwrap();
+        // All hubs, including a cold resume, share the serving cell's floor.
+        let mut seen = self.server.cells[self.cell as usize].membership.lock().unwrap();
         let rev = registry.borrow().membership(self.cell);
         if let Some(pair) = *seen
             && pair.0 == rev
@@ -666,13 +776,13 @@ impl Api {
         uid: &str,
         valid: impl FnOnce(&crate::authn::Tenant) -> bool,
     ) -> Result<Self, ApiError> {
-        let seen = *self.cells[0].rev.borrow();
-        let root = self.platform.read().unwrap();
+        let seen = *self.platform().cache_rev.borrow();
+        let root = self.platform().root.read().unwrap();
         let tenant =
             root.registry.as_ref().unwrap().borrow().tenants.get(uid).filter(|t| valid(t)).cloned();
         drop(root);
         let tenant = tenant.ok_or_else(|| ApiError::unauthorized("tenant registration changed"))?;
-        let mut api = self.clone();
+        let mut api = Self::at(self.server.clone(), 0);
         api.seen[1] = seen;
         api.uid = uid.into();
         let cell = tenant.cell;
@@ -683,23 +793,28 @@ impl Api {
     }
 
     fn scoped(&self, id: &Identity, uid: &str, delegated: bool) -> Result<Self, ApiError> {
-        let mut api = self.scoped_cell(id, uid, delegated)?;
-        if !uid.is_empty() && !api.aggregate {
-            api.select_tenant_cache();
-        }
-        Ok(api)
+        self.scoped_cell(id, uid, delegated, false)?.ok_or_else(|| {
+            ApiError::new(503, "ServiceUnavailable", "tenant registration unavailable")
+        })
     }
 
-    /// Authorize the scope and select its store. Resource requests need `scoped` to
-    /// also pin the tenant's definitions and RBAC, including for the life of a watch.
-    fn scoped_cell(&self, id: &Identity, uid: &str, delegated: bool) -> Result<Self, ApiError> {
-        let mut api = self.clone();
-        api.seen[1] = *self.cells[0].rev.borrow();
+    /// Check delegation before looking up the tenant. Only usage sweeps may skip
+    /// pinning a tenant's definitions and RBAC for the lifetime of the request.
+    fn scoped_cell(
+        &self,
+        id: &Identity,
+        uid: &str,
+        delegated: bool,
+        usage: bool,
+    ) -> Result<Option<Self>, ApiError> {
+        let mut api =
+            if uid.is_empty() { self.clone() } else { Self::at(self.server.clone(), self.cell) };
+        api.seen[1] = *self.platform().cache_rev.borrow();
         if uid.is_empty() {
-            api.seen[0] = api.seen[1];
-            return Ok(api);
+            api.seen[0] = if self.cell == 0 { api.seen[1] } else { *self.cache_rev.borrow() };
+            return Ok(Some(api));
         }
-        let root = self.platform.read().unwrap();
+        let root = self.platform().root.read().unwrap();
         api.uid = uid.into();
         api.aggregate = uid == obj::ALL_TENANTS;
         if delegated {
@@ -718,7 +833,7 @@ impl Api {
                     },
                 )
                 .map_err(|e| ApiError::forbidden(e.0))?;
-            api.authority = Some(self.platform.clone());
+            api.delegated = true;
         }
         if !api.aggregate {
             api.tenant = root.registry.as_ref().unwrap().borrow().tenants.get(uid).cloned();
@@ -730,31 +845,69 @@ impl Api {
                 {
                     self.cell
                 }
-                _ => return Err(ApiError::forbidden("unknown tenant")),
+                _ => return Ok(None),
             };
             drop(root);
             api.select_tenant_cell(cell)?;
+            if !usage {
+                api.select_tenant_cache();
+            }
         }
-        Ok(api)
+        Ok(Some(api))
     }
 
     fn select_tenant_cell(&mut self, cell: u32) -> Result<(), ApiError> {
-        if cell == 0 && self.cell == 0 {
-            // Already on the platform cell's hub and revision receiver. Still switch
-            // to the weak handle, so a watch cannot keep the node running.
-            self.store = self.cells[0].store.clone();
-        } else {
-            if cell as usize >= self.cells.len() {
-                return Err(ApiError::forbidden("unknown tenant"));
-            }
-            self.select_ready(cell)?;
-        }
-        self.seen[0] = *self.cache_rev.borrow();
+        self.select_ready(cell)?;
+        let local = *self.cache_rev.borrow();
+        self.seen[0] = local;
         Ok(())
     }
 
     fn select_tenant_cache(&mut self) {
-        self.cache = cache::child(&self.cells[self.cell as usize].cache, &self.uid);
+        self.child = Some(cache::child(&self.root, &self.uid));
+    }
+
+    /// A follower can miss a recent registration. Only a complete read from
+    /// the platform leaders can turn that miss into a definitive response.
+    /// Tenants are keyed by name, not UID; bound concurrent scans to one and
+    /// fail closed on unreadable records, repartition or partial results.
+    async fn missing_tenant(&self, uid: &str) -> ApiError {
+        let retry = || ApiError::new(503, "ServiceUnavailable", "tenant registration unavailable");
+        let platform = self.platform();
+        let Ok(_guard) = self.server.confirming.try_lock() else { return retry() };
+        let check = async {
+            let store = &platform.store;
+            let topo = store.topo().await?;
+            let epoch = topo.1;
+            let lo = obj::type_data_prefix(obj::TENANT_TYPE);
+            let mut pages = store.pages(&lo, &lo, &obj::prefix_end(&lo), 128, topo);
+            while let Some((_, rows, _)) = pages.next(usize::MAX).await? {
+                for (_, bytes) in rows {
+                    let record = obj::decode_record(&bytes).ok_or_else(retry)?;
+                    if record.is_tombstone() {
+                        continue;
+                    }
+                    let meta = &record.object().ok_or_else(retry)?["metadata"];
+                    if meta["uid"].as_str().ok_or_else(retry)? == uid
+                        && meta["deletionTimestamp"].is_null()
+                    {
+                        return Err(retry());
+                    }
+                }
+            }
+            if store.topo().await?.1 != epoch
+                || !platform.ready()
+                || self.registry().borrow().tenants.contains_key(uid)
+            {
+                return Err(retry());
+            }
+            Ok::<_, ApiError>(())
+        };
+        if matches!(tokio::time::timeout(crate::node::RETRY, check).await, Ok(Ok(()))) {
+            ApiError::new(403, "TenantGone", "unknown tenant")
+        } else {
+            retry()
+        }
     }
 
     pub fn lookup(&self, group: &str, version: &str, plural: &str) -> Option<Resource> {
@@ -763,8 +916,8 @@ impl Api {
 
     /// Pin just the matching definition across I/O. Only fleet requests rewrite it.
     fn definition(&self, group: &str, version: &str, plural: &str) -> Option<Arc<Resource>> {
-        let cache = if self.aggregate { &self.platform } else { &self.cache };
-        let mut res = cache
+        let mut res = self
+            .definition_cache()
             .read()
             .unwrap()
             .resources
@@ -783,7 +936,7 @@ impl Api {
     }
 
     fn verbs(&self, res: &Resource) -> &'static [&'static str] {
-        if !self.uid.is_empty() && self.authority.is_none() {
+        if !self.uid.is_empty() && !self.delegated {
             match res.access {
                 TenantAccess::PlatformOnly => return &[],
                 TenantAccess::CreateOnly => return obj::CREATE_ONLY_VERBS,
@@ -808,9 +961,9 @@ impl Api {
             return Err(ApiError::forbidden("resource requires platform authority"));
         }
         if !self.aggregate
-            && self.authority.is_some()
+            && self.delegated
             && res.group != obj::BUILTIN_GROUP
-            && self.platform.read().unwrap().resources.iter().any(|r| {
+            && self.platform().root.read().unwrap().resources.iter().any(|r| {
                 r.access.restricted()
                     && r.group == res.group
                     && r.plural == res.plural
@@ -845,7 +998,7 @@ struct Req {
     watch: bool,
     body: UnsyncBoxBody<Bytes, ApiError>,
     /// Decode-budget permit, held until the request ends.
-    budget: Option<MemCharge>,
+    budget: Option<fair::Charge>,
 }
 
 /// Reserve a known length before polling, then account for actual bytes before
@@ -898,8 +1051,8 @@ impl Req {
     }
 
     async fn read_limited(&mut self, api: &Api, limit: usize) -> Result<Bytes, ApiError> {
-        let mut charge = MemCharge::default();
-        let reserve = |n| charge.reserve(&api.uid, &api.budgets.bodies, &api.decode_budget, n);
+        let mut charge = api.server.budgets.bodies.charge(&api.uid);
+        let reserve = |n| charge.add(n);
         let body =
             collect_body(std::mem::take(&mut self.body), limit, BODY_READ_TIMEOUT, reserve).await?;
         self.budget = Some(charge);
@@ -907,48 +1060,23 @@ impl Req {
     }
 }
 
-/// The exact budget counts even sub-64 KiB bodies. The whole-block limits
-/// retain the API's existing decode/list settings (including small test budgets).
+/// Lazy so a point read or write doesn't allocate a list reservation.
 #[derive(Default)]
-struct MemCharge {
-    exact: Option<fair::Charge>,
-    bytes: usize,
-    held: Option<tokio::sync::OwnedSemaphorePermit>,
-}
+struct MemCharge(Option<fair::Charge>);
 
 impl MemCharge {
     /// Include list envelopes, empty pages, cursors and encoding overhead. Only
     /// read-only handlers may reject here; a delete must not fail after commit.
     fn cover(&mut self, api: &Api, resp: &Response<RespBody>) -> Result<(), ApiError> {
-        let n = resp.body().size_hint().lower() as usize;
-        self.add(api, n.saturating_sub(self.bytes))
+        self.cover_bytes(api, resp.body().size_hint().lower() as usize)
+    }
+
+    fn cover_bytes(&mut self, api: &Api, n: usize) -> Result<(), ApiError> {
+        self.add(api, n.saturating_sub(self.0.as_ref().map_or(0, fair::Charge::amount)))
     }
 
     fn add(&mut self, api: &Api, bytes: usize) -> Result<(), ApiError> {
-        self.reserve(&api.uid, &api.budgets.lists, &api.list_budget, bytes)
-    }
-
-    fn reserve(
-        &mut self,
-        uid: &str,
-        budget: &Arc<fair::Budget>,
-        blocks: &Arc<Semaphore>,
-        bytes: usize,
-    ) -> Result<(), ApiError> {
-        self.exact.get_or_insert_with(|| budget.charge(uid)).add(bytes)?;
-        let extra = ((self.bytes + bytes) >> 16) - (self.bytes >> 16);
-        if extra > 0 {
-            let more = blocks
-                .clone()
-                .try_acquire_many_owned(extra as u32)
-                .map_err(|_| ApiError::too_many(budget.why))?;
-            match &mut self.held {
-                Some(p) => p.merge(more),
-                None => self.held = Some(more),
-            }
-        }
-        self.bytes += bytes;
-        Ok(())
+        self.0.get_or_insert_with(|| api.server.budgets.lists.charge(&api.uid)).add(bytes)
     }
 }
 
@@ -965,7 +1093,7 @@ fn charged(bytes: Bytes, charge: impl Send + 'static) -> Bytes {
 
 /// Charged responses are `Full`: transfer the reservation to their single data frame.
 fn hold_charge(resp: Response<RespBody>, mut charge: MemCharge) -> Response<RespBody> {
-    if charge.bytes == 0 {
+    if charge.0.is_none() {
         return resp;
     }
     resp.map(|body| {
@@ -1054,7 +1182,7 @@ where
         }
         // Anonymous issuer discovery is public at the origin. A request on a
         // tenant connection still needs a live credential and a read turn.
-        let issuer_doc = api.issuer.as_ref().and_then(|i| match (&parts.method, path) {
+        let issuer_doc = api.server.issuer.as_ref().and_then(|i| match (&parts.method, path) {
             (&Method::GET, "/.well-known/openid-configuration") => Some(&i.discovery),
             (&Method::GET, "/openid/v1/jwks") => Some(&i.jwks),
             _ => None,
@@ -1076,7 +1204,8 @@ where
             && !parts.headers.contains_key("tenon-scope")
         {
             let tenant = api
-                .platform
+                .platform()
+                .root
                 .read()
                 .unwrap()
                 .registry
@@ -1087,12 +1216,12 @@ where
                 .get(uid)
                 .cloned();
             match tenant {
-                Some(t) => {
-                    t.bearer(&parts.headers, api.reserved.get()).await.map(|(o, verified)| {
+                Some(t) => t.bearer(&parts.headers, api.server.reserved.get()).await.map(
+                    |(o, verified)| {
                         oidc = Some((o, verified.exp));
                         verified.identity
-                    })
-                }
+                    },
+                ),
                 None => None,
             }
         } else {
@@ -1126,7 +1255,8 @@ where
         // charge before returning the admission slot, including on cancellation.
         let mut scoped;
         let _permit;
-        let query = api.extensions.as_ref().and_then(|_| parts.uri.query().map(str::to_owned));
+        let query =
+            api.server.extensions.as_ref().and_then(|_| parts.uri.query().map(str::to_owned));
         let mut r = Req { ident, method, headers, q, watch, body, budget: None, query };
         let mut hints = r.headers.get_all("tenon-scope").iter();
         let hint = hints.next();
@@ -1147,7 +1277,10 @@ where
                     && r.method == Method::GET
                     && target(segs).is_some_and(|t| t.4.is_none()) =>
                 {
-                    let n = s[5..].parse::<u32>().ok().filter(|n| (*n as usize) < api.cells.len());
+                    let n = s[5..]
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| (*n as usize) < api.server.cells.len());
                     cell = Some(n.ok_or_else(|| ApiError::bad_request("unknown cell"))?);
                     obj::ALL_TENANTS
                 }
@@ -1161,7 +1294,7 @@ where
             _permit = api.admit(&r, mutating, txn).await?;
             if segs == ["tenon", "cells"] && r.method == Method::GET {
                 api.scoped(&r.ident, obj::ALL_TENANTS, true)?;
-                let cells: Vec<_> = (0..api.cells.len()).collect();
+                let cells: Vec<_> = (0..api.server.cells.len()).collect();
                 return Ok(json_response(StatusCode::OK, &json!({"cells":cells}), cbor));
             }
             if !mutating {
@@ -1175,8 +1308,10 @@ where
                 (Some(p), _) => api.scoped_proxy(p)?,
                 (_, Some((o, _))) => api.scoped_direct(uid, |t| t.trusts(o))?,
                 _ if mortise.is_some() => api.scoped_direct(uid, |_| true)?,
-                _ if usage => api.scoped_cell(&r.ident, uid, true)?,
-                _ => api.scoped(&r.ident, uid, true)?,
+                _ => match api.scoped_cell(&r.ident, uid, true, usage)? {
+                    Some(scope) => scope,
+                    None => return Err(Box::pin(api.missing_tenant(uid)).await),
+                },
             };
             scoped.oidc = oidc;
             scoped.mortise = mortise;
@@ -1188,12 +1323,12 @@ where
                 return Ok(draining(cbor, &e));
             }
             if let Some(doc) = issuer_doc
-                && scoped.authority.is_none()
+                && !scoped.delegated
                 && !r.ident.runtime()
             {
                 return Ok(json_response(StatusCode::OK, doc, false));
             }
-            if usage && scoped.authority.is_some() {
+            if usage && scoped.delegated {
                 let usage = scoped.store.usage(uid)?;
                 return Ok(json_response(StatusCode::OK, &json!(usage), cbor));
             }
@@ -1283,10 +1418,10 @@ async fn dispatch(api: &Api, r: &mut Req, segs: &[&str], cbor: bool) -> Resp {
         ["tenon", "admin", "capacity"] => admin::capacity(api, r),
         ["tenon", "admin", "stats"] => admin::stats(api, r),
         ["healthz" | "livez"] => Ok(respond(StatusCode::OK, "text/plain", "ok")),
-        ["readyz"] if api.shutting_down.load(Ordering::Acquire) => {
+        ["readyz"] if api.server.shutting_down.load(Ordering::Acquire) => {
             Ok(respond(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "shutting down"))
         }
-        ["readyz"] if !api.store.serving_at(api.peer_advertise.as_deref()) => {
+        ["readyz"] if !api.store.serving_at(api.server.peer_advertise.as_deref()) => {
             Ok(respond(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "not ready"))
         }
         ["readyz"] => Ok(respond(StatusCode::OK, "text/plain", "ok")),
@@ -1320,7 +1455,7 @@ async fn dispatch(api: &Api, r: &mut Req, segs: &[&str], cbor: bool) -> Resp {
             ok(v)
         }
         ["apis", g, v] => {
-            let resources = api.cache.read().unwrap().resources.clone();
+            let resources = api.cache().read().unwrap().resources.clone();
             let mut resources: Vec<Value> = resources.iter()
                 .filter(|r| r.group == g && r.version == v && api.check_policy(r).is_ok())
                 .map(|r| json!({
@@ -1333,7 +1468,7 @@ async fn dispatch(api: &Api, r: &mut Req, segs: &[&str], cbor: bool) -> Resp {
                 resources.push(json!({"name":stream::RECORDS, "singularName":"",
                     "namespaced":true, "kind":"TenonStream", "verbs":["create","get"]}));
             }
-            if let Some(ext) = &api.extensions {
+            if let Some(ext) = &api.server.extensions {
                 ext.discover(&gv, &mut resources);
             }
             if resources.is_empty() {
@@ -1362,7 +1497,8 @@ async fn dispatch(api: &Api, r: &mut Req, segs: &[&str], cbor: bool) -> Resp {
                     && r.headers.get("tenon-affinity").is_some_and(|h| h == "1")
                     && !r.q.contains_key("dryRun");
                 let mut charge = MemCharge::default();
-                let mut resp = resource(api, r, t, cbor, &mut charge).await?;
+                let format = if cbor { Format::Cbor } else { Format::Json };
+                let mut resp = resource(api, r, t, format, &mut charge).await?;
                 if list {
                     charge.cover(api, &resp)?;
                 } else if hint && let Some(value) = affinity(api, t) {
@@ -1405,43 +1541,51 @@ async fn core_namespaces(api: &Api, r: &mut Req, name: Option<&str>) -> Resp {
     }
     let t = (obj::BUILTIN_GROUP, "v1", "", "tenonnamespaces", name, false);
     let mut charge = MemCharge::default();
-    let resp = resource(api, r, t, false, &mut charge).await.map_err(|e| match name {
-        Some(n) if e.code == 404 => {
-            ApiError::not_found("namespaces", n).with(json!({"name": n, "kind": "namespaces"}))
-        }
-        _ => e,
-    })?;
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let mut v: Value =
-        serde_json::from_slice(&bytes).map_err(|_| ApiError::internal("invalid stored object"))?;
-    if v["kind"] == "Table" {
-        for row in v["rows"].as_array_mut().unwrap() {
-            if row["object"]["kind"] == "TenonNamespace" {
-                row["object"]["kind"] = json!("Namespace");
-                row["object"]["apiVersion"] = json!("v1");
+    let resp =
+        resource(api, r, t, Format::CoreNamespace, &mut charge).await.map_err(|e| match name {
+            Some(n) if e.code == 404 => {
+                ApiError::not_found("namespaces", n).with(json!({"name": n, "kind": "namespaces"}))
+            }
+            _ => e,
+        })?;
+    if name.is_none() {
+        charge.cover(api, &resp)?;
+    }
+    Ok(hold_charge(resp, charge))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Json,
+    Cbor,
+    /// The core alias is JSON only, including when the client also offers CBOR.
+    CoreNamespace,
+}
+
+fn namespace(mut object: Value) -> Value {
+    object["kind"] = json!("Namespace");
+    object["apiVersion"] = json!("v1");
+    object
+}
+
+impl Format {
+    fn table(self, mut table: Value) -> Response<RespBody> {
+        if self == Self::CoreNamespace {
+            for row in table["rows"].as_array_mut().unwrap() {
+                if row["object"]["kind"] == "TenonNamespace" {
+                    row["object"] = namespace(row["object"].take());
+                }
             }
         }
-    } else if v["apiVersion"] != META_GV {
-        let list = v["kind"] == "TenonNamespaceList";
-        for o in v.get_mut("items").and_then(Value::as_array_mut).into_iter().flatten() {
-            o["kind"] = json!("Namespace");
-            o["apiVersion"] = json!("v1");
-        }
-        v["kind"] = json!(if list { "NamespaceList" } else { "Namespace" });
-        v["apiVersion"] = json!("v1");
+        json_response(StatusCode::OK, &table, false)
     }
-    let out = json_response(StatusCode::OK, &v, false);
-    if name.is_none() {
-        charge.cover(api, &out)?;
-    }
-    Ok(hold_charge(out, charge))
 }
 
 async fn resource(
     api: &Api,
     r: &mut Req,
     t: Target<'_>,
-    cbor: bool,
+    format: Format,
     charge: &mut MemCharge,
 ) -> Resp {
     let (group, version, ns, plural, name, ns_path) = t;
@@ -1480,7 +1624,7 @@ async fn resource(
     } else {
         View::Object
     };
-    let cbor = cbor && !matches!(view, View::Table(_));
+    let cbor = format == Format::Cbor && !matches!(view, View::Table(_));
     if collection {
         // Resolve only fields actually selected. Watches have no index-backed fields.
         let mut filter = Filter::parse_with(ns, name, &r.q, |path, metadata| {
@@ -1529,7 +1673,7 @@ async fn resource(
             let (mut l, items) = list(api, &res, &filter, &r.q, charge).await?;
             if let View::Table(table) = view {
                 let v = table.render(l["metadata"].take(), items.iter().map(obj::Obj::get));
-                return Ok(json_response(StatusCode::OK, &v, false));
+                return Ok(format.table(v));
             }
             l["items"] = if verb == "deletecollection" {
                 if l["metadata"].get("continue").is_some() && !r.q.contains_key("limit") {
@@ -1546,6 +1690,10 @@ async fn resource(
                 l["kind"] = json!("PartialObjectMetadataList");
                 l["apiVersion"] = json!(META_GV);
                 items.iter().map(|o| partial(o.get())).collect()
+            } else if format == Format::CoreNamespace {
+                l["kind"] = json!("NamespaceList");
+                l["apiVersion"] = json!("v1");
+                items.into_iter().map(|o| namespace(o.into_value())).collect()
             } else if cbor {
                 items.into_iter().map(obj::Obj::into_value).collect()
             } else {
@@ -1575,8 +1723,11 @@ async fn resource(
                 .with(json!({"name": name, "group": res.group, "kind": res.plural}))
         })?;
         return Ok(match view {
-            View::Table(table) => json_response(StatusCode::OK, &table.one(o.get()), false),
+            View::Table(table) => format.table(table.one(o.get())),
             View::Metadata => json_response(StatusCode::OK, &partial(o.get()), cbor),
+            View::Object if format == Format::CoreNamespace => {
+                json_response(StatusCode::OK, &namespace(o.into_value()), false)
+            }
             View::Object if cbor => json_response(StatusCode::OK, o.get(), true),
             View::Object => {
                 let body = match o.raw {
@@ -1663,7 +1814,8 @@ async fn workload_token(
     name: &str,
     cbor: bool,
 ) -> Resp {
-    let issuer = api.issuer.as_ref().ok_or_else(|| ApiError::not_found("subresource", "token"))?;
+    let issuer =
+        api.server.issuer.as_ref().ok_or_else(|| ApiError::not_found("subresource", "token"))?;
     if bad_segment(ns) || bad_segment(name) || r.q.contains_key("dryRun") {
         return Err(ApiError::bad_request("invalid token request"));
     }
@@ -1674,7 +1826,7 @@ async fn workload_token(
     let resource = format!("{plural}/token");
     let ctx = api.ctx(std::mem::take(&mut r.ident), &res, "v1alpha1");
     // Tenant-local grants cannot mint credentials on behalf of a host.
-    if (!res.tenant.is_empty() && (api.authority.is_none() || !res.access.managed()))
+    if (!res.tenant.is_empty() && (!api.delegated || !res.access.managed()))
         || !ctx.rbac.may(&ctx.ident, "create", &res.group, &resource, ns)
     {
         return Err(ApiError::forbidden("cannot issue workload tokens"));
@@ -1813,7 +1965,8 @@ fn create(api: &Api, ctx: &Ctx, res: &Resource, ns: &str, object: Value) -> Resu
             // All served versions share the same policy.
             api.check_policy(&obj::resources_from_trd(&object)?[0])?;
         } else if api
-            .platform
+            .platform()
+            .root
             .read()
             .unwrap()
             .resources
@@ -1833,7 +1986,7 @@ fn create(api: &Api, ctx: &Ctx, res: &Resource, ns: &str, object: Value) -> Resu
         && object["spec"].get("cell").is_none()
     {
         let uid = obj::random_uid();
-        let cell = api.place(&uid);
+        let cell = api.server.place(&uid);
         return Ok(Op::Register { key, object, uid, cell });
     }
     Ok(Op::Create { key, object })
@@ -1988,7 +2141,8 @@ async fn transaction(api: &Api, r: &mut Req, cbor: bool) -> Resp {
     }
     // Per-item authorization needs the body; at least refuse a caller with no permissions at
     // all before buffering it.
-    if !api.authority.as_ref().unwrap_or(&api.cache).read().unwrap().rbac.has_any_rule(&r.ident) {
+    let authority = if api.delegated { &api.platform().root } else { api.cache() };
+    if !authority.read().unwrap().rbac.has_any_rule(&r.ident) {
         let user = &r.ident.user;
         return Err(ApiError::forbidden(format!(
             "user \"{user}\" cannot use transactions: no permissions"
@@ -2008,7 +2162,7 @@ async fn transaction(api: &Api, r: &mut Req, cbor: bool) -> Resp {
         let msg = format!("a transaction has at most {MAX_TXN} items");
         return Err(ApiError::new(413, "RequestEntityTooLarge", msg));
     }
-    let mut work = api.budgets.items.charge(&api.uid);
+    let mut work = api.server.budgets.items.charge(&api.uid);
     work.add(n)?;
     let _permit = match writes.is_empty() {
         true => permit,
@@ -2167,17 +2321,10 @@ fn read_item(api: &Api, ident: &Identity, x: &Value) -> Result<ReadItem, ApiErro
         if api.cell != 0 {
             return Err(ApiError::bad_request("transactions cannot cross cells"));
         }
-        let root = api
-            .authority
-            .as_ref()
-            .ok_or_else(|| ApiError::forbidden("platform read requires delegated scope"))?;
-        platform = Api {
-            cache: root.clone(),
-            authority: None,
-            uid: String::new(),
-            tenant: None,
-            ..api.clone()
-        };
+        if !api.delegated {
+            return Err(ApiError::forbidden("platform read requires delegated scope"));
+        }
+        platform = Api { seen: api.seen, ..Api::at(api.server.clone(), 0) };
         &platform
     } else {
         api
@@ -2690,7 +2837,7 @@ fn error_response(cbor: bool, e: &ApiError) -> Response<RespBody> {
 
 /// APIGroup documents of the served groups (or of `only`), versions sorted, the first preferred.
 fn groups(api: &Api, only: Option<&str>) -> Vec<Value> {
-    let resources = api.cache.read().unwrap().resources.clone();
+    let resources = api.cache().read().unwrap().resources.clone();
     let mut by: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for r in resources
         .iter()
@@ -2729,7 +2876,7 @@ mod admin {
             old: None,
             new: None,
         };
-        let cache = api.cache.read().unwrap();
+        let cache = api.cache().read().unwrap();
         cache.rbac.check(&r.ident, &req).map_err(|e| ApiError::forbidden(e.0))?;
         Ok(())
     }
@@ -2745,9 +2892,9 @@ mod admin {
         let cell =
             r.q.get("cell")
                 .map_or(Some(0), |n| n.parse::<usize>().ok())
-                .filter(|&n| n < api.cells.len())
+                .filter(|&n| n < api.server.cells.len())
                 .ok_or_else(|| ApiError::bad_request("unknown cell"))?;
-        let store = &api.cells[cell].store;
+        let store = &api.server.cells[cell].store;
         let st = match r.method {
             Method::GET => store.state(),
             Method::POST => {
@@ -2760,7 +2907,7 @@ mod admin {
                 // the same operation after an interrupted fan-out. Repartition is local.
                 let membership = matches!(op, Admin::Add(..) | Admin::Remove(_));
                 let mut changes = Vec::new();
-                for (i, c) in api.cells.iter().enumerate() {
+                for (i, c) in api.server.cells.iter().enumerate() {
                     if !membership && i != cell {
                         continue;
                     }
@@ -2831,15 +2978,16 @@ mod admin {
         if r.method != Method::GET {
             return Err(ApiError::new(405, "MethodNotAllowed", "GET"));
         }
-        let checks = api.cells.iter().enumerate().map(|(i, c)| {
+        let checks = api.server.cells.iter().enumerate().map(|(i, c)| {
             Box::pin(async move { Ok((i, c.store.maintenance().await?)) })
                 as Join<'_, (usize, (crate::repl::coord::ClusterState, Option<String>))>
         });
         let mut reports = join_all(checks.collect()).await?;
         reports.sort_by_key(|r| r.0);
         let blocker = reports.iter().find_map(|(i, (_, b))| {
-            b.as_ref()
-                .map(|s| if api.cells.len() == 1 { s.clone() } else { format!("cell {i}: {s}") })
+            b.as_ref().map(|s| {
+                if api.server.cells.len() == 1 { s.clone() } else { format!("cell {i}: {s}") }
+            })
         });
         let mut v = serde_json::json!({"ready": blocker.is_none()});
         if members {
@@ -2867,7 +3015,8 @@ mod admin {
         if !r.ident.master() {
             permit(api, r, "get", "nodecapacity")?;
         }
-        let mut report: std::collections::BTreeMap<_, _> = api.capacity().into_iter().collect();
+        let mut report: std::collections::BTreeMap<_, _> =
+            api.server.capacity().into_iter().collect();
         report.insert(
             "shared_queue",
             crate::stats::API_QUEUE_FULL.load(std::sync::atomic::Ordering::Relaxed),

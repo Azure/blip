@@ -286,13 +286,15 @@ impl Drop for Permit<'_> {
 pub(super) struct Budget {
     limit: usize,
     per_uid: usize,
-    pub(super) why: &'static str,
+    max_blocks: Option<usize>,
+    why: &'static str,
     used: Mutex<Used>,
 }
 
 #[derive(Default)]
 struct Used {
     total: usize,
+    blocks: usize,
     tenants: HashMap<Arc<str>, usize>,
 }
 
@@ -304,7 +306,7 @@ pub(super) struct Charge {
 
 impl Budget {
     fn new(limit: usize, why: &'static str) -> Self {
-        Self { limit, per_uid: limit / 2, why, used: Mutex::default() }
+        Self { limit, per_uid: limit / 2, max_blocks: None, why, used: Mutex::default() }
     }
 
     pub(super) fn charge(self: &Arc<Self>, uid: &str) -> Charge {
@@ -313,6 +315,10 @@ impl Budget {
 }
 
 impl Charge {
+    pub(super) fn amount(&self) -> usize {
+        self.amount
+    }
+
     pub(super) fn add(&mut self, n: usize) -> Result<(), ApiError> {
         if n == 0 {
             return Ok(());
@@ -322,6 +328,15 @@ impl Charge {
         if n > limit - used.total {
             return Err(ApiError::too_many(self.budget.why));
         }
+        let blocks = if let Some(max) = self.budget.max_blocks {
+            let extra = (self.amount + n) / BLOCK - self.amount / BLOCK;
+            if extra > max - used.blocks {
+                return Err(ApiError::too_many(self.budget.why));
+            }
+            extra
+        } else {
+            0
+        };
         if !self.uid.is_empty() {
             let mine = used.tenants.get(&self.uid).copied().unwrap_or(0);
             if n > self.budget.per_uid - mine {
@@ -330,6 +345,7 @@ impl Charge {
             used.tenants.insert(self.uid.clone(), mine + n);
         }
         used.total += n;
+        used.blocks += blocks;
         self.amount += n;
         Ok(())
     }
@@ -342,6 +358,9 @@ impl Drop for Charge {
         }
         let mut used = self.budget.used.lock().unwrap();
         used.total -= self.amount;
+        if self.budget.max_blocks.is_some() {
+            used.blocks -= self.amount / BLOCK;
+        }
         if !self.uid.is_empty() {
             let mine = used.tenants.get_mut(&self.uid).unwrap();
             *mine -= self.amount;
@@ -356,6 +375,7 @@ pub(super) const BODY_FULL: &str =
     "request bodies being decoded exceed this server's memory budget";
 pub(super) const LIST_FULL: &str =
     "list and index responses exceed this server's memory budget; use limit and continue to page";
+const BLOCK: usize = 64 << 10;
 
 pub(super) struct Budgets {
     pub bodies: Arc<Budget>,
@@ -366,10 +386,16 @@ pub(super) struct Budgets {
 impl Budgets {
     pub(super) fn new(list_budget: usize) -> Self {
         let mut lists = Budget::new(list_budget, LIST_FULL);
-        // Smaller custom block budgets historically allowed a final partial
-        // block. Share one tail across responses, never one per request.
+        // Sum(floor(bytes_i / BLOCK)) <= floor(total / BLOCK): exact accounting
+        // implies the old block ceiling for both production budgets. Small custom
+        // lists allow one shared tail, but keep the original per-UID ceiling. Only
+        // an unaligned limit can then admit an extra whole block; check it under
+        // the same lock so a failed reservation never needs a partial refund.
         if list_budget < LIST_BUDGET {
-            lists.limit = (list_budget + 65_535).min(LIST_BUDGET);
+            lists.limit = (list_budget + BLOCK - 1).min(LIST_BUDGET);
+            if lists.limit / BLOCK > list_budget / BLOCK {
+                lists.max_blocks = Some(list_budget / BLOCK);
+            }
         }
         Self {
             bodies: Arc::new(Budget::new(DECODE_BUDGET, BODY_FULL)),

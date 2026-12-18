@@ -108,7 +108,7 @@ pub(super) async fn serve(api: &Api, r: &mut Req, ns: &str, name: &str, cbor: bo
     let rv = authorize(api, &ctx, &key, verb).await?;
     let wake = |uid: &str| {
         let hash = xxhash_rust::xxh3::xxh3_64(uid.as_bytes());
-        &api.stream_wake[hash as usize % api.stream_wake.len()]
+        &api.server.stream_wake[hash as usize % api.server.stream_wake.len()]
     };
     if r.method == Method::POST {
         api.check_namespace(&key)?;
@@ -136,11 +136,8 @@ pub(super) async fn serve(api: &Api, r: &mut Req, ns: &str, name: &str, cbor: bo
 
     let read = options(&r.q)?;
     let mut charge = MemCharge::default();
-    let mut fetch = async || {
-        api.store
-            .records(&key, rv, &read, |bytes| charge.add(api, bytes.saturating_sub(charge.bytes)))
-            .await
-    };
+    let mut fetch =
+        async || api.store.records(&key, rv, &read, |bytes| charge.cover_bytes(api, bytes)).await;
     let mut page = if read.follow {
         let mut wake = wake(&read.uid).subscribe();
         let mut last = None;
@@ -170,7 +167,7 @@ pub(super) async fn serve(api: &Api, r: &mut Req, ns: &str, name: &str, cbor: bo
         fetch().await?
     };
     let encoded = page_bytes(&mut page, cbor, MAX_BYTES)?;
-    charge.add(api, encoded.saturating_sub(charge.bytes))?;
+    charge.cover_bytes(api, encoded)?;
     let response = json_response(StatusCode::OK, &page, cbor);
     charge.cover(api, &response)?;
     Ok(hold_charge(response, charge))

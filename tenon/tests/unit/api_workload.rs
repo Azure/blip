@@ -933,7 +933,7 @@ mod managed {
         let release = json!({"metadata":{"finalizers":[]}});
         assert_eq!(call_json(&platform, Method::PATCH, ITEM, release).await.0, 200);
         let mut rev = local.cache_rev.clone();
-        let gone = rev.wait_for(|_| !local.cache.read().unwrap().namespaces.contains_key("demo"));
+        let gone = rev.wait_for(|_| !local.cache().read().unwrap().namespaces.contains_key("demo"));
         tokio::time::timeout(Duration::from_secs(5), gone).await.unwrap().unwrap();
     }
 
@@ -2208,7 +2208,7 @@ mod transactions {
         let api = api().await;
         setup(&api).await;
         let (ns, other) = names(&api, 1);
-        let mut occupied = api.budgets.items.charge("");
+        let mut occupied = api.server.budgets.items.charge("");
         occupied.add(8 * crate::api::MAX_TXN - 2).unwrap();
         let body = json!({"reads": [key(&other)], "writes": [create(&ns[0], 1)]});
         // On this current-thread runtime the first poll spawns the cross-group driver

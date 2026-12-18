@@ -69,7 +69,8 @@ async fn storage_policy_is_installed_on_boot_and_removed_on_revocation() {
     let obj = json!({"spec":{"throughput":{"storagePercent":1}}});
     let r = create(&store, registration.clone(), obj).await;
     let uid = r.object().unwrap()["metadata"]["uid"].as_str().unwrap();
-    let (_root, mut rx) = start(&store, 0, None, None).await;
+    let mut tasks = JoinSet::new();
+    let (_root, mut rx) = start(&mut tasks, &store, 0, None, None).await;
     // A single group read costing more than 1% but less than the default 25%.
     let keys = vec![key(UNRELATED, uid, "absent").data(); 3000];
     let err = store.get_rows(keys.clone()).await.unwrap_err();
@@ -93,7 +94,7 @@ async fn fleet_list_skips_unregistered_rows_before_charging_response_bytes() {
     let object = json!({"spec":{"blob":"x".repeat(1024)}});
     let ctx = Ctx { access: obj::TenantAccess::Managed, ..controller() };
     api.store.op(Op::Create { key, object }, ctx).await.unwrap();
-    let mut held = api.budgets.lists.charge(obj::ALL_TENANTS);
+    let mut held = api.server.budgets.lists.charge(obj::ALL_TENANTS);
     held.add(LIST_BUDGET / 2 - 512).unwrap();
     let req = hyper::Request::get("/apis/demo.tenon.io/v1/widgets")
         .header("tenon-scope", "cell/0")
@@ -129,14 +130,15 @@ async fn usage_checks_delegation_and_limits_without_creating_a_snapshot() {
     let usage: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(usage, json!({"objects":0,"bytes":0}));
     assert_eq!(get(ident()).await.0, 429);
-    let root = api.cache.read().unwrap();
+    let root = api.cache().read().unwrap();
     assert!(root.tenants.is_empty() && root.early.is_empty());
 }
 
 #[tokio::test]
 async fn empty_registration_and_incremental_definitions() {
     let store = Store::spawn(None, Duration::from_secs(60));
-    let (root, mut rx) = start(&store, 0, None, None).await;
+    let mut tasks = JoinSet::new();
+    let (root, mut rx) = start(&mut tasks, &store, 0, None, None).await;
     let key0 = key(obj::TENANT_TYPE, "", "tenant");
     let r = create(&store, key0, json!({"spec":{"cell":0}})).await;
     let uid = r.object().unwrap()["metadata"]["uid"].as_str().unwrap();
@@ -324,7 +326,8 @@ async fn definition_cleanup_resumes_across_namespaces() {
     let op = Op::Delete { key: trd.clone(), uid: None, rv: None };
     let out = store.op(op, controller()).await.unwrap();
     assert!(!out.record.is_tombstone());
-    let (root, mut rx) = start(&store, 0, None, None).await;
+    let mut tasks = JoinSet::new();
+    let (root, mut rx) = start(&mut tasks, &store, 0, None, None).await;
     let space = child(&root, uid);
     let gone =
         rx.wait_for(|_| space.read().unwrap().resources.iter().all(|r| r.plural != "widgets"));
@@ -389,12 +392,16 @@ async fn tenant_cleanup_resumes_in_its_cell() {
     store.txn(vec![], writes.collect()).await.unwrap();
     let op = Op::Delete { key: registration.clone(), uid: None, rv: None };
     platform.op(op, controller()).await.unwrap();
-    let (root, mut rx) = start(&platform, 0, None, None).await;
-    let (local, _) = start(&store, 1, Some(root.clone()), None).await;
+    let mut tasks = JoinSet::new();
+    let (root, mut rx) = start(&mut tasks, &platform, 0, None, None).await;
+    let (local, _) = start(&mut tasks, &store, 1, Some(root.clone()), None).await;
     assert!(root.read().unwrap().terminating.contains_key(uid));
     assert!(!root.read().unwrap().tenants.contains_key(uid));
     assert!(local.read().unwrap().tenants.contains_key(uid));
-    spawn_tenant_controller(vec![(platform.clone(), root.clone()), (store.clone(), local.clone())]);
+    spawn_tenant_controller(
+        &mut tasks,
+        Arc::from([(platform.clone(), root.clone()), (store.clone(), local.clone())]),
+    );
     tokio::time::timeout(Duration::from_secs(10), async {
         while root.read().unwrap().terminating.contains_key(uid) {
             rx.changed().await.unwrap();

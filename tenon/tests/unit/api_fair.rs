@@ -337,16 +337,68 @@ async fn scoped_master_and_watch_setup_still_need_read_turns() {
 async fn streaming_body_keeps_exact_uid_charge() {
     let mut api = requests::api().await;
     api.uid = "a".into();
-    let mut occupied = api.budgets.bodies.charge("a");
+    let mut occupied = api.server.budgets.bodies.charge("a");
     occupied.add(DECODE_BUDGET / 2 - 1).unwrap();
     let mut req = trickle();
     let pending = queue(req.read(&api));
     assert_eq!(trickle().read(&api).await.unwrap_err().code, 429);
-    api.budgets.bodies.charge("b").add(1).unwrap();
+    api.server.budgets.bodies.charge("b").add(1).unwrap();
     drop(pending);
     occupied.add(1).unwrap();
     drop(occupied);
-    assert!(api.budgets.bodies.used.lock().unwrap().tenants.is_empty());
+    assert!(api.server.budgets.bodies.used.lock().unwrap().tenants.is_empty());
+}
+
+#[test]
+fn exact_budgets_reject_one_extra_byte_and_refund_every_fragment() {
+    let budgets = Budgets::new(LIST_BUDGET);
+    for (budget, limit) in [(&budgets.bodies, DECODE_BUDGET), (&budgets.lists, LIST_BUDGET)] {
+        let mut a = budget.charge("a");
+        let mut b = budget.charge("b");
+        a.add(BLOCK - 1).unwrap();
+        a.add(limit / 2 - BLOCK + 1).unwrap();
+        assert_eq!(a.add(1).unwrap_err().code, 429);
+        b.add(limit / 2 - 1).unwrap();
+        let mut last = budget.charge("");
+        last.add(1).unwrap();
+        assert_eq!(b.add(1).unwrap_err().code, 429);
+        drop(last);
+        b.add(1).unwrap();
+        drop((a, b));
+        budget.charge("").add(limit).unwrap();
+        let used = budget.used.lock().unwrap();
+        assert_eq!(used.total, 0);
+        assert!(used.tenants.is_empty());
+    }
+}
+
+#[test]
+fn custom_lists_share_one_tail_and_keep_the_original_uid_limit() {
+    for limit in [0, BLOCK, 2 * BLOCK, LIST_BUDGET - BLOCK] {
+        let budget = Budgets::new(limit).lists;
+        let mut tenant = budget.charge("a");
+        tenant.add(limit / 2).unwrap();
+        assert_eq!(tenant.add(1).unwrap_err().code, 429);
+        let mut platform = budget.charge("");
+        platform.add(limit / 2 + BLOCK - 1).unwrap();
+        assert_eq!(budget.charge("").add(1).unwrap_err().code, 429);
+    }
+
+    // Both layouts below use exactly two blocks of bytes. For a budget of
+    // 64 KiB + 1, only one response can own a whole block at a time.
+    let budget = Budgets::new(BLOCK + 1).lists;
+    let mut first = budget.charge("");
+    let mut second = budget.charge("");
+    first.add(BLOCK).unwrap();
+    second.add(BLOCK - 1).unwrap();
+    assert_eq!(second.add(1).unwrap_err().code, 429);
+    let mut tail = budget.charge("");
+    tail.add(1).unwrap(); // the rejected growth didn't leak a byte
+    drop(first);
+    second.add(1).unwrap();
+    drop((second, tail));
+    let used = budget.used.lock().unwrap();
+    assert_eq!((used.total, used.blocks), (0, 0));
 }
 
 #[tokio::test]
@@ -368,16 +420,16 @@ async fn cancelling_tenant_upload_returns_body_budget_and_write_turn() {
     let body = Bytes::from_static(br#"{"metadata":{"name":"next"}}"#);
     // The queued upload needs every remaining byte, including the one
     // reserved by the stalled reader.
-    let mut held = api.budgets.bodies.charge(uid);
+    let mut held = api.server.budgets.bodies.charge(uid);
     held.add(DECODE_BUDGET / 2 - body.len()).unwrap();
     let first =
         queue(route(&api, requests::ident(), post().body(requests::Trickle(true)).unwrap()));
     let next = queue(route(&api, requests::ident(), post().body(Full::new(body)).unwrap()));
-    assert_eq!(api.inflight[1].0.state.lock().unwrap().queued, 1);
+    assert_eq!(api.server.inflight[1].0.state.lock().unwrap().queued, 1);
     drop(first);
     assert_eq!(next.await.status(), 201);
     drop(held);
-    assert_eq!(api.budgets.bodies.used.lock().unwrap().total, 0);
+    assert_eq!(api.server.budgets.bodies.used.lock().unwrap().total, 0);
 }
 
 #[tokio::test]
@@ -389,9 +441,9 @@ async fn list_charge_follows_the_last_response_slice() {
     let resp = respond(hyper::StatusCode::OK, "application/json", "[]");
     charge.cover(&api, &resp).unwrap();
     let resp = hold_charge(resp, charge);
-    let mut held = api.budgets.lists.charge("a");
+    let mut held = api.server.budgets.lists.charge("a");
     assert_eq!(held.add(LIST_BUDGET / 2).unwrap_err().code, 429);
-    api.budgets.lists.charge("b").add(LIST_BUDGET / 2).unwrap();
+    api.server.budgets.lists.charge("b").add(LIST_BUDGET / 2).unwrap();
     // Hyper can drop the body while the transport still owns part of its frame.
     let tail = resp.into_body().collect().await.unwrap().to_bytes().slice(1..);
     assert_eq!(held.add(LIST_BUDGET / 2).unwrap_err().code, 429);
@@ -403,7 +455,7 @@ async fn list_charge_follows_the_last_response_slice() {
 async fn watch_parameter_cannot_bypass_transaction_work_limit() {
     use http_body_util::Full;
     let api = requests::api().await;
-    let mut occupied = api.budgets.items.charge("");
+    let mut occupied = api.server.budgets.items.charge("");
     occupied.add(8 * MAX_TXN).unwrap();
     for items in [r#"{"reads":[{}]}"#, r#"{"writes":[{}]}"#] {
         let req = hyper::Request::post("/apis/tenon.io/v1/transactions?watch=1")

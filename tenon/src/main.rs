@@ -208,19 +208,17 @@ async fn run_node(args: &[String]) -> Result<(), Box<dyn Error>> {
     // First: as a container's PID 1, it would ignore a SIGTERM that has no handler yet.
     let mut term = signal(SignalKind::terminate())?;
     let mut listen = "127.0.0.1:6443".to_string();
-    let mut bookmark = Duration::from_secs(3);
+    let mut settings = api::Config::default();
     let mut retention = Duration::from_secs(3600);
-    let (mut max_read, mut max_write) = (400usize, 200usize);
     let (mut cert, mut key, mut client_ca, mut data) = (None, None, None, Vec::<PathBuf>::new());
     let mut service_ca = None;
     let (mut issuer, mut signing_key, mut extra_keys) = (None, None, vec![]);
-    let mut extensions = None;
     let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
     let (mut id, mut cores, mut coords, mut nodes) = (1u32, None, vec![], vec![]);
     let (mut cells, mut groups) = (1, None);
     let (mut peer_listen, mut peer_tls) = (None, Tls::default());
     let mut peers = PeerFlags::default();
-    let (mut ordinal, mut advertise, mut probes) = (None, None, None);
+    let (mut ordinal, mut probes) = (None, None);
     let mut shutdown_delay = Duration::from_secs(0);
     let mut restart = false;
     for (flag, value) in flags(args).map_err(|e| format!("{e}\n{USAGE}"))? {
@@ -230,15 +228,19 @@ async fn run_node(args: &[String]) -> Result<(), Box<dyn Error>> {
             "--key" => key = Some(value),
             "--client-ca" => client_ca = Some(value),
             "--service-ca" => service_ca = Some(value),
-            "--extensions" => extensions = Some(Arc::new(api::Extensions::load(&value)?)),
+            "--extensions" => settings.extensions = Some(api::Extensions::load(&value)?),
             "--workload-issuer" => issuer = Some(value),
             "--workload-signing-key" => signing_key = Some(value),
             "--workload-public-key" => extra_keys.push(value),
             "--data" => data.push(value.into()),
-            "--bookmark-interval" => bookmark = pflag(&flag, &value, parse_duration(&value))?,
+            "--bookmark-interval" => {
+                settings.bookmark = pflag(&flag, &value, parse_duration(&value))?
+            }
             "--tombstone-retention" => retention = pflag(&flag, &value, parse_duration(&value))?,
-            "--max-requests-inflight" => max_read = pflag(&flag, &value, value.parse())?,
-            "--max-mutating-requests-inflight" => max_write = pflag(&flag, &value, value.parse())?,
+            "--max-requests-inflight" => settings.max_read = pflag(&flag, &value, value.parse())?,
+            "--max-mutating-requests-inflight" => {
+                settings.max_write = pflag(&flag, &value, value.parse())?
+            }
             "--id" => id = pflag(&flag, &value, value.parse())?,
             "--ordinal" => {
                 let n = value.parse().ok().filter(|&n: &u32| n < 1000);
@@ -257,7 +259,8 @@ async fn run_node(args: &[String]) -> Result<(), Box<dyn Error>> {
             f if f.starts_with("--peer-") && f != "--peer-advertise" => peers.set(f, value)?,
             "--peer-advertise" => {
                 let a = Some(value.clone()).filter(|a| coord::host_port(a));
-                advertise = Some(pflag(&flag, &value, a.ok_or("expected HOST:PORT"))?);
+                settings.peer_advertise =
+                    Some(pflag(&flag, &value, a.ok_or("expected HOST:PORT"))?);
             }
             "--shutdown-delay-duration" => {
                 shutdown_delay = pflag(&flag, &value, parse_duration(&value))?;
@@ -278,11 +281,9 @@ async fn run_node(args: &[String]) -> Result<(), Box<dyn Error>> {
     let cert = cert.ok_or("--cert is required")?;
     let key = key.ok_or("--key is required")?;
     let client_ca = client_ca.ok_or("--client-ca is required")?;
-    let issuer = match (issuer, signing_key) {
+    settings.issuer = match (issuer, signing_key) {
         (None, None) if extra_keys.is_empty() => None,
-        (Some(url), Some(path)) => {
-            Some(Arc::new(tenon::issuer::Issuer::load(url, &path, &extra_keys)?))
-        }
+        (Some(url), Some(path)) => Some(tenon::issuer::Issuer::load(url, &path, &extra_keys)?),
         _ => {
             return Err("--workload-issuer and --workload-signing-key are required together".into());
         }
@@ -309,7 +310,7 @@ async fn run_node(args: &[String]) -> Result<(), Box<dyn Error>> {
         }
         anchors.extend(keys);
     }
-    let reserved = authn::Reserved { anchors, peer_oidc: peers.audience() };
+    settings.reserved = authn::Reserved { anchors, peer_oidc: peers.audience() };
     let generation = ordinal.map(|n| Generation::load(n, &mut data)).transpose()?;
     if let Some(g) = &generation {
         id = g.id;
@@ -339,16 +340,19 @@ async fn run_node(args: &[String]) -> Result<(), Box<dyn Error>> {
     // VM operators can sample the same counters as /tenon/admin/stats without
     // provisioning a system:masters certificate or adding a periodic reporter.
     let mut stats = signal(SignalKind::user_defined2())?;
-    let stats_api = Arc::<std::sync::OnceLock<Arc<Api>>>::default();
+    let stats_api = Arc::<std::sync::OnceLock<std::sync::Weak<Api>>>::default();
     let sample = stats_api.clone();
     tokio::spawn(async move {
         while stats.recv().await.is_some() {
-            let v = sample.get().map_or_else(tenon::stats::json, |api| api.stats());
+            let v = sample
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .map_or_else(tenon::stats::json, |api| api.stats());
             eprintln!("tenon: stats {v}");
         }
     });
     for s in &stores {
-        if let Some(a) = advertise.clone() {
+        if let Some(a) = settings.peer_advertise.clone() {
             let s = s.clone();
             tokio::spawn(async move { s.advertise(a).await });
         }
@@ -359,13 +363,12 @@ async fn run_node(args: &[String]) -> Result<(), Box<dyn Error>> {
     // /readyz waits for the current peer address and cache scan; the listener starts before that scan
     // so a blocked cache remains observable. Other health paths keep the old serving-only result.
     let api_ready = Arc::new(AtomicBool::new(false));
-    let shutting_down = Arc::new(AtomicBool::new(false));
-    let shutdown_signal = shutting_down.clone();
+    let shutdown_signal = settings.shutting_down.clone();
     if let Some(a) = probes {
         let s = stores[0].clone();
         let api_ready = api_ready.clone();
-        let shutting_down = shutting_down.clone();
-        let advertise = advertise.clone();
+        let shutting_down = settings.shutting_down.clone();
+        let advertise = settings.peer_advertise.clone();
         tenon::coordinator::health_by(a, move |path| {
             // During --shutdown-delay-duration only /readyz fails (so the LB drains us).
             if path != "/readyz" {
@@ -413,20 +416,16 @@ async fn run_node(args: &[String]) -> Result<(), Box<dyn Error>> {
         }
     };
     tokio::pin!(shutdown);
-    // One shared `Api`: cloning its fields per request is a dozen contended atomics.
-    let mut api = tokio::select! {
-        api = Api::with_cells(&stores, bookmark, max_read, max_write, api::LIST_BUDGET) => api,
+    let api = tokio::select! {
+        api = Api::start(&stores, settings) => Arc::new(api?),
         _ = &mut shutdown => {
             drop(listener);
             for s in &stores { s.shutdown().await; }
             return Ok(());
         }
     };
-    let registry = api.registry();
-    registry.borrow().check_reserved(&reserved)?;
-    api.reserved.set(reserved).unwrap();
     let client_auth = Arc::new(authn::ClientAuth {
-        registry,
+        registry: api.registry(),
         direct: Some(client_verifier),
         services: service_roots.as_deref().map(authn::verifier).transpose()?,
         peer: peer_verifier,
@@ -438,14 +437,13 @@ async fn run_node(args: &[String]) -> Result<(), Box<dyn Error>> {
     config.ticketer = rustls::crypto::ring::Ticketer::new()?;
     config.session_storage = rustls::server::ServerSessionMemoryCache::new(16384);
     let acceptor = TlsAcceptor::from(Arc::new(config));
-    api.issuer = issuer;
-    api.extensions = extensions;
-    api.shutting_down = shutting_down;
-    api.peer_advertise = advertise;
-    let api = Arc::new(api);
-    let metrics = api.clone();
-    tenon_client::metrics::serve(move |out| metrics.metrics(out))?;
-    let _ = stats_api.set(api.clone());
+    let metrics = Arc::downgrade(&api);
+    tenon_client::metrics::serve(move |out| {
+        if let Some(api) = metrics.upgrade() {
+            api.metrics(out);
+        }
+    })?;
+    let _ = stats_api.set(Arc::downgrade(&api));
     api_ready.store(true, Ordering::Release);
     eprintln!("tenon node listening on https://{listen}");
     // Every connection holds an fd, as does every SST: keep half the limit for storage.

@@ -18,6 +18,27 @@ pub(super) async fn api() -> Api {
     Api::new(Store::spawn(None, Duration::from_secs(3600)), Duration::from_millis(40)).await
 }
 
+async fn configured(config: Config) -> Api {
+    let store = Store::spawn(None, Duration::from_secs(3600));
+    Api::start(&[store], config).await.unwrap()
+}
+
+impl Api {
+    // Give just this reader a cold hub or an intercepted store. Other readers
+    // and the actual forwarding callbacks keep using the live cell.
+    pub(super) fn test_cell(&mut self) -> &mut Cell {
+        self.test_cell = Some(Arc::new(Cell {
+            store: self.store.clone(),
+            root: self.root.clone(),
+            cache_rev: self.cache_rev.clone(),
+            watches: self.watches.clone(),
+            requests: Default::default(),
+            membership: Default::default(),
+        }));
+        Arc::get_mut(self.test_cell.as_mut().unwrap()).unwrap()
+    }
+}
+
 pub(super) async fn call(
     api: &Api,
     method: Method,
@@ -276,7 +297,7 @@ fn deletecollection_retry_requires_rejection_of_all_writes() {
 }
 
 #[tokio::test]
-async fn exhausted_decode_budget_rejects_large_writes_but_allows_small_writes() {
+async fn decode_budget_rejects_large_writes_but_allows_small_writes_in_remaining_bytes() {
     let api = api().await;
     let request = |name: &str, large: bool| {
         let mut body = serde_json::to_vec(
@@ -293,8 +314,8 @@ async fn exhausted_decode_budget_rejects_large_writes_but_allows_small_writes() 
             .body(Full::new(Bytes::from(body)))
             .unwrap()
     };
-    let held =
-        api.decode_budget.clone().acquire_many_owned((DECODE_BUDGET >> 16) as u32).await.unwrap();
+    let mut held = api.server.budgets.bodies.charge("");
+    held.add(DECODE_BUDGET - 1024).unwrap();
     let resp = route(&api, ident(), request("large", true)).await;
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(resp.headers()[RETRY_AFTER], "1");
@@ -310,7 +331,7 @@ async fn exhausted_decode_budget_rejects_large_writes_but_allows_small_writes() 
     assert_eq!(route(&api, ident(), request("small", false)).await.status(), StatusCode::CREATED);
     drop(held);
     assert_eq!(route(&api, ident(), request("large", true)).await.status(), StatusCode::CREATED);
-    assert_eq!(api.decode_budget.available_permits(), DECODE_BUDGET >> 16);
+    api.server.budgets.bodies.charge("").add(DECODE_BUDGET).unwrap();
 }
 
 struct Boom;
@@ -463,6 +484,120 @@ async fn guest_tenant(api: &Api) -> Api {
     api.scoped_direct(t["metadata"]["uid"].as_str().unwrap(), |_| true).unwrap()
 }
 
+#[tokio::test]
+async fn only_confirmed_registration_absence_reports_tenant_gone() {
+    let api = api().await;
+    let tenant = guest_tenant(&api).await;
+    let uid = &tenant.uid;
+    let registry = api.root.read().unwrap().registry.clone().unwrap();
+    let request = |uid: &str| Request::post(NS).header("tenon-scope", format!("tenant/{uid}"));
+    let check = async |uid: &str, who: Option<Identity>, code: u16, reason: &str| {
+        let response = route(&api, who, request(uid).body(Boom).unwrap()).await;
+        assert_eq!(response.status(), code);
+        if code == 503 {
+            assert_eq!(response.headers()[RETRY_AFTER], "0");
+        } else {
+            assert!(!response.headers().contains_key(RETRY_AFTER));
+        }
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let status: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status["reason"], reason, "{status}");
+    };
+    check("missing", plain(), 403, "Forbidden").await;
+    check("missing", ident(), 403, "TenantGone").await;
+
+    // Simulate a replica with a live UID but no store for its assigned cell.
+    let moved = json!({"metadata":{"name":"guest","uid":uid},"spec":{"cell":9}});
+    registry.send_modify(|r| {
+        *r = Arc::new(crate::authn::Registry::build([&moved].into_iter(), r));
+    });
+    assert_eq!(registry.borrow().tenants[uid].cell, 9);
+    check(uid, ident(), 503, "ServiceUnavailable").await;
+    // An older replica has not seen the registration at all. A leader read
+    // must still find it, even without the name in the request.
+    registry.send_modify(|r| {
+        Arc::make_mut(r).tenants.remove(uid);
+    });
+    check(uid, ident(), 503, "ServiceUnavailable").await;
+    let _busy = api.server.confirming.lock().await;
+    check("missing", ident(), 503, "ServiceUnavailable").await;
+}
+
+#[tokio::test]
+async fn forwarded_context_and_scopes_share_one_server_and_stop_with_it() {
+    let store = Store::spawn(None, Duration::from_secs(3600));
+    let mut reserved = crate::authn::Reserved::default();
+    reserved.anchors.insert("test-anchor".into());
+    let config = Config { reserved, ..Default::default() };
+    let api = Api::start(std::slice::from_ref(&store), config).await.unwrap();
+    let server = Arc::downgrade(&api.server);
+    let cache = Arc::downgrade(&api.root);
+    let mut changes = api.cache_rev.clone();
+    let mut state = store.state_changes();
+    let direct = guest_tenant(&api).await;
+    let id = ident().unwrap();
+    let delegated = api.scoped(&id, &direct.uid, true).unwrap();
+    assert!(Arc::ptr_eq(direct.cache(), delegated.cache()));
+    assert!(std::ptr::eq(&direct.store, &api.store));
+    assert!(std::ptr::eq(&direct.watches, &delegated.watches));
+    let key = direct.lookup("tenon.io", "v1", "tenonnamespaces").unwrap().key("", "demo");
+    let forward = Api::forwarder(&api.server, 0);
+    let ctx = forward(id.clone(), &key, "v1".into(), (0, delegated.seen[1]), true).await.unwrap();
+    assert!(ctx.delegated && ctx.binding_roles.is_some());
+    assert!(ctx.reserved.get().unwrap().anchors.contains("test-anchor"));
+    drop((api, direct));
+    assert!(server.upgrade().is_some());
+    drop(delegated);
+    // Even a live store, an outstanding Ctx and a retained forwarding hook
+    // must not own the server, its workers or the platform metadata.
+    assert!(server.upgrade().is_none());
+    let err = forward(id, &key, "v1".into(), (0, 0), true).await.err().unwrap();
+    assert_eq!(err.code, 503);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while changes.changed().await.is_ok() {}
+        while cache.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+        drop(store);
+        while state.changed().await.is_ok() {}
+    })
+    .await
+    .expect("API or store workers survived teardown");
+}
+
+#[tokio::test]
+async fn idle_watch_bodies_do_not_keep_the_listener_or_stores_alive() {
+    let api = api().await;
+    let server = Arc::downgrade(&api.server);
+    let mut state = api.store.state_changes();
+    let tenant = guest_tenant(&api).await;
+    let scoped = format!("/tenants/{}{NS}", tenant.uid);
+    drop(tenant);
+    let mut streams = vec![];
+    for path in [NS, &scoped] {
+        let (status, mut stream) = watch_as(
+            &api,
+            ident(),
+            path,
+            "watch=1&sendInitialEvents=true&resourceVersionMatch=NotOlderThan",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(event(&mut stream).await["type"], "BOOKMARK");
+        streams.push(stream);
+    }
+    drop(api);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for stream in &mut streams {
+            assert!(stream.frame().await.is_none());
+        }
+        while state.changed().await.is_ok() {}
+    })
+    .await
+    .expect("a detached watch kept the node running");
+    assert!(server.upgrade().is_none());
+}
+
 async fn event(body: &mut RespBody) -> Value {
     next_event(body).await.expect("stream closed")
 }
@@ -507,7 +642,7 @@ async fn tenant_cell_placement_and_failure_isolation() {
     let api = Api::with_cells(&stores, Duration::from_secs(60), 400, 200, LIST_BUDGET).await;
     let wait = async |objects| {
         tokio::time::timeout(Duration::from_secs(10), async {
-            while !api.cells.iter().all(Cell::ready)
+            while !api.server.cells.iter().all(Cell::ready)
                 || stores[1].cell_usage().is_none_or(|u| u.objects != objects)
                 || stores[2].cell_usage().is_none()
             {
@@ -536,8 +671,29 @@ async fn tenant_cell_placement_and_failure_isolation() {
     let ns = json!({"metadata":{"name":"same"}});
     let first = tenant_post(&api, &a, NS, ns.clone()).await;
     wait(1).await;
+    let scoped = api.scoped(&ident().unwrap(), &a, true).unwrap();
+    let cell = &api.server.cells[1];
+    assert!(std::ptr::eq(&scoped.store, &cell.store));
+    assert!(std::ptr::eq(&scoped.watches, &cell.watches));
+    assert!(std::ptr::eq(&scoped.cache_rev, &cell.cache_rev));
+    let res = scoped.lookup("tenon.io", "v1", "tenonnamespaces").unwrap();
+    let key = res.key("", "same");
+    let ctx = scoped.ctx(ident().unwrap(), &res, "v1");
+    let clocks = (ctx.auth_rev, ctx.platform_rev);
+    let forwarded =
+        Api::forwarder(&api.server, 1)(ident().unwrap(), &key, "v1".into(), clocks, true)
+            .await
+            .unwrap();
+    assert_eq!((forwarded.cell, forwarded.auth_rev), (1, ctx.auth_rev));
+    assert!(forwarded.platform_rev >= ctx.platform_rev);
+    assert!(forwarded.delegated && forwarded.binding_roles.is_some());
+    let wrong = Api::forwarder(&api.server, 0)(ident().unwrap(), &key, "v1".into(), (0, 0), true)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(wrong.code, 403);
     for uid in ["one", "two", "three", "four"] {
-        assert_eq!(api.place(uid), 2);
+        assert_eq!(api.server.place(uid), 2);
     }
     let (b, cell) = create("b", json!({})).await;
     assert_eq!(cell, 2);
@@ -815,16 +971,18 @@ async fn tenant_requests_recheck_the_connection_credential() {
     tls::cert(&dir, "ca", "user", "u");
     let ca = std::fs::read_to_string(dir.join("ca.crt")).unwrap();
     let leaf = authn::load_certs(dir.join("user.crt").to_str().unwrap()).unwrap();
-    let mut api = api().await;
-    api.issuer = Some(
-        crate::issuer::Issuer::load(
-            "https://tenon.example".into(),
-            dir.join("user.key").to_str().unwrap(),
-            &[],
-        )
-        .unwrap()
-        .into(),
-    );
+    let api = configured(Config {
+        issuer: Some(
+            crate::issuer::Issuer::load(
+                "https://tenon.example".into(),
+                dir.join("user.key").to_str().unwrap(),
+                &[],
+            )
+            .unwrap(),
+        ),
+        ..Default::default()
+    })
+    .await;
     std::fs::remove_dir_all(dir).unwrap();
     let update = async |method, path: &str, obj| {
         let (s, t) = call_json(&api, method, path, obj).await;
@@ -889,7 +1047,7 @@ async fn inflight_limits_count_watch_setup_but_exempt_unscoped_masters() {
         1,
     )
     .await;
-    let _write = api.inflight[1].0.try_acquire().unwrap();
+    let _write = api.server.inflight[1].0.try_acquire().unwrap();
     let req = Request::builder()
         .method("POST")
         .uri("http://x/apis")
@@ -925,7 +1083,7 @@ async fn inflight_limits_count_watch_setup_but_exempt_unscoped_masters() {
     };
     // A delegated watch needs the tenant's read slot only until the response opens.
     let watch = format!("{}?watch=1", NS);
-    let read = api.inflight[0].0.acquire(uid, false).await.unwrap();
+    let read = api.server.inflight[0].0.acquire(uid, false).await.unwrap();
     let refused = get(&watch).await;
     assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(refused.headers()[RETRY_AFTER], "1");
@@ -1002,7 +1160,7 @@ async fn transactions_take_a_write_slot_only_with_writes() {
         {"apiGroups":["*"],"resources":["*"],"verbs":["*"]}]});
     let binding = json!({"metadata":{"name":"any-u"},"roleRef":{"name":"any"},
         "subjects":[{"kind":"User","name":"u"}]});
-    api.cache.write().unwrap().rbac = Arc::new(crate::authz::Rbac::new(&[role], &[binding]));
+    api.cache().write().unwrap().rbac = Arc::new(crate::authz::Rbac::new(&[role], &[binding]));
     let txn = |body: Value| {
         let req = Request::builder()
             .method("POST")
@@ -1015,7 +1173,7 @@ async fn transactions_take_a_write_slot_only_with_writes() {
         "name": "x"}]});
     let write = json!({"writes": [{"verb": "delete", "apiVersion": "tenon.io/v1",
         "resource": "tenonnamespaces", "name": "x"}]});
-    let held = api.inflight[1].0.try_acquire().unwrap();
+    let held = api.server.inflight[1].0.try_acquire().unwrap();
     let resp = txn(read.clone()).await;
     assert_ne!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     let resp = txn(write).await;
@@ -1027,7 +1185,7 @@ async fn transactions_take_a_write_slot_only_with_writes() {
     let msg = v["message"].as_str().unwrap();
     assert!(msg.contains("concurrent writes"), "{v}");
     drop(held);
-    let _held = api.inflight[0].0.try_acquire().unwrap();
+    let _held = api.server.inflight[0].0.try_acquire().unwrap();
     let resp = txn(read).await;
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(resp.headers()[hyper::header::CONNECTION], "close");
@@ -1043,7 +1201,7 @@ async fn watch_param_does_not_exempt_writes() {
         1,
     )
     .await;
-    let _held = api.inflight[1].0.try_acquire().unwrap();
+    let _held = api.server.inflight[1].0.try_acquire().unwrap();
     let req = Request::builder()
         .method("POST")
         .uri("http://x/apis/tenon.io/v1/tenonnamespaces?watch=1")
@@ -1064,12 +1222,14 @@ async fn stale_auth_rev_fails_closed() {
         name: "x".into(),
     };
     tokio::time::pause();
-    let t = tokio::time::Instant::now();
-    match api.ctx_for(Identity::default(), &key, "v1".into(), (u64::MAX, 0), false).await {
-        Ok(_) => panic!("stale RBAC must not build a Ctx"),
-        Err(e) => assert_eq!(e.code, 503, "{e}"),
+    for clocks in [(u64::MAX, 0), (0, u64::MAX)] {
+        let t = tokio::time::Instant::now();
+        match api.ctx_for(Identity::default(), &key, "v1".into(), clocks, false).await {
+            Ok(_) => panic!("stale RBAC must not build a Ctx"),
+            Err(e) => assert_eq!(e.code, 503, "{e}"),
+        }
+        assert!((Duration::from_secs(5)..Duration::from_secs(6)).contains(&t.elapsed()));
     }
-    assert!((Duration::from_secs(5)..Duration::from_secs(6)).contains(&t.elapsed()));
 }
 
 #[tokio::test]
@@ -1218,11 +1378,63 @@ async fn platform_controller_access_is_immutable() {
 
 #[tokio::test]
 async fn api_readiness_waits_for_advertised_address() {
-    let mut api = api().await;
-    assert_eq!(call(&api, Method::GET, "/readyz", "", b"", "").await.0, 200);
-    api.peer_advertise = Some("new:7000".into());
+    assert_eq!(call(&api().await, Method::GET, "/readyz", "", b"", "").await.0, 200);
+    let api =
+        configured(Config { peer_advertise: Some("new:7000".into()), ..Default::default() }).await;
     assert_eq!(call(&api, Method::GET, "/readyz", "", b"", "").await.0, 503);
     assert_eq!(call(&api, Method::GET, "/livez", "", b"", "").await.0, 200);
+}
+
+#[tokio::test]
+async fn core_namespace_views_preserve_metadata_tables_pagination_and_normal_json() {
+    let api = api().await;
+    for name in ["a", "b"] {
+        assert_eq!(ns(&api, name).await, 201);
+    }
+    let get = async |path: &str, accept: &str| {
+        let (status, content, body) = call(&api, Method::GET, path, "", &[], accept).await;
+        assert_eq!(status, 200, "{path}");
+        assert_eq!(content, "application/json");
+        serde_json::from_slice::<Value>(&body).unwrap()
+    };
+    let path = "/api/v1/namespaces";
+    let a = get(&format!("{path}/a"), "application/cbor, application/json").await;
+    let normal = get(&format!("{NS}/a"), "").await;
+    assert_eq!(normal["kind"], "TenonNamespace");
+    assert_eq!(normal["apiVersion"], "tenon.io/v1");
+    assert_eq!(a, namespace(normal));
+    let meta = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1";
+    assert_eq!(get(&format!("{path}/a"), meta).await, partial(&a));
+    let list = get(path, meta).await;
+    assert_eq!(list["kind"], "PartialObjectMetadataList");
+    assert_eq!(list["apiVersion"], META_GV);
+    assert!(list["items"].as_array().unwrap().contains(&partial(&a)));
+    let table = "application/json;as=Table;g=meta.k8s.io;v=v1";
+    for target in [path, "/api/v1/namespaces/a"] {
+        for include in ["Metadata", "Object", "None"] {
+            let v = get(&format!("{target}?includeObject={include}"), table).await;
+            assert_eq!(v["kind"], "Table");
+            assert_eq!(v["apiVersion"], META_GV);
+            let rows = v["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), if target == path { 2 } else { 1 });
+            let row = rows.iter().find(|r| r["cells"][0] == "a").unwrap();
+            match include {
+                "Object" => assert_eq!(row["object"], a),
+                "Metadata" => assert_eq!(row["object"], partial(&a)),
+                _ => assert!(row.get("object").is_none()),
+            }
+        }
+    }
+    let first = get(&format!("{path}?limit=1"), "").await;
+    let cursor = first["metadata"]["continue"].as_str().unwrap();
+    let last = get(&format!("{path}?limit=1&continue={cursor}"), "").await;
+    assert_eq!(first["metadata"]["resourceVersion"], last["metadata"]["resourceVersion"]);
+    assert_ne!(first["items"], last["items"]);
+    for page in [first, last] {
+        assert_eq!(page["kind"], "NamespaceList");
+        assert_eq!(page["items"][0]["kind"], "Namespace");
+        assert_eq!(page["items"][0]["apiVersion"], "v1");
+    }
 }
 
 #[tokio::test]
@@ -1231,7 +1443,6 @@ async fn workload_tokens_require_live_placement_and_verify_with_public_jwks() {
     use ring::signature::{
         ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, UnparsedPublicKey,
     };
-    let mut api = api().await;
     // Forking here can briefly pin storage locks owned by parallel tests.
     let key = std::env::temp_dir().join(format!("tenon-issuer-{}.pem", obj::rand64()));
     let der = EcdsaKeyPair::generate_pkcs8(
@@ -1247,9 +1458,13 @@ async fn workload_tokens_require_live_placement_and_verify_with_public_jwks() {
     )
     .unwrap();
     let issuer = "https://tenon.example";
-    api.issuer = Some(
-        crate::issuer::Issuer::load(issuer.into(), key.to_str().unwrap(), &[]).unwrap().into(),
-    );
+    let api = configured(Config {
+        issuer: Some(
+            crate::issuer::Issuer::load(issuer.into(), key.to_str().unwrap(), &[]).unwrap(),
+        ),
+        ..Default::default()
+    })
+    .await;
     std::fs::remove_file(key).unwrap();
     let public = |path| call_json_as(&api, None, Method::GET, path, Value::Null);
     let (_, discovery) = public("/.well-known/openid-configuration").await;
@@ -1329,7 +1544,7 @@ async fn workload_tokens_require_live_placement_and_verify_with_public_jwks() {
     for tenant in ["alpha", "beta"] {
         let vm =
             crate::issuer::Workload { tenant, uid, namespace: "demo", name: "app", node: "n1" };
-        let v = api.issuer.as_ref().unwrap().sign(vm, "payments").unwrap();
+        let v = api.server.issuer.as_ref().unwrap().sign(vm, "payments").unwrap();
         let (_, claims, _) = parse_jwt(v["token"].as_str().unwrap()).unwrap();
         assert_eq!(claims["sub"], format!("tenant/{tenant}/virtualmachines/{uid}"));
         assert_eq!(claims["tenon"]["tenantUID"], tenant);
@@ -1600,7 +1815,7 @@ mod pagination {
             Duration::from_millis(40),
             400,
             200,
-            1 << 16, // one 64 KiB permit
+            1 << 16, // 64 KiB plus the shared partial block
         )
         .await;
         setup(&api).await;
@@ -1618,7 +1833,7 @@ mod pagination {
         let v: Value = serde_json::from_slice(&b).unwrap();
         assert_eq!(s, 429, "{v}");
         assert!(v["message"].as_str().unwrap().contains("memory budget"), "{v}");
-        // Each page is one 64 KiB permit; dropping the body releases it for the next page.
+        // One page fits with the tail; dropping its body frees the next page.
         for _ in 0..3 {
             let (s, _, b) =
                 call(&api, Method::GET, &format!("{WIDGETS}?limit=1"), "", b"", "").await;
@@ -1770,7 +1985,8 @@ mod pagination {
         // is on its way to the leader, after any pre-scan version check.
         let value = obj::value_key("example.io", "zone", &["east".into()]).unwrap();
         let (store, paused, resume) = api.store.pause_index_scan(&value);
-        let reader = Api { store, ..api.clone() };
+        let mut reader = api.clone();
+        reader.test_cell().store = store;
         let continuation = call_json(&reader, Method::POST, tx, json!({"reads":[read]}));
         let insert = async {
             paused.await.unwrap();
