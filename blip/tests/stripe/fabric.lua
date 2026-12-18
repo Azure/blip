@@ -54,7 +54,10 @@ function begin(tenant)
     return copy(row.snapshot), copy(row.host)
   end
   function tx:get(w, key)
-    if w == "snapshots" and key == "default/" .. parent_name then return copy(row.parent) end
+    if w == "snapshots" and key == "default/" .. parent_name then
+      row.parentReads = (row.parentReads or 0) + 1
+      return copy(row.parent)
+    end
     assert(w == "volumes" and key == "default/" .. rows.d.snapshot.spec.volume and n == "d")
     return copy(row.volume)
   end
@@ -69,6 +72,7 @@ function begin(tenant)
   end
   function tx:patch(w, key, patch)
     assert(w == "snapshots" and key == k)
+    self.patch = patch.status -- retain the submitted references across the entire fan-out
     self.value = merge(copy(row.snapshot), patch)
   end
   function tx:delete(w, key)
@@ -78,7 +82,7 @@ function begin(tenant)
   end
   function tx:commit()
     if conflict == n then conflict = nil; return false, 409 end
-    row.snapshot = copy(self.value)
+    row.snapshot, row.patch = copy(self.value), self.patch
     commits = commits + 1
     return true
   end
@@ -126,6 +130,8 @@ function start(volume)
   reconcile(k)
   assert(rows.a.snapshot.status.striping.reuse.uid == "parent-uid")
   assert(rows.c.snapshot.status.striping.reuse.uid == "parent-c")
+  assert(rows.a.patch.striping.reuse.uid == "parent-uid" and rows.c.patch.striping.reuse.uid == "parent-c")
+  assert(rows.d.snapshot.status.striping.reuse.uid == "parent-d")
   assert(not rows.b.snapshot.status.striping.reuse)
   rows.b.parent.metadata.labels[owner] = "parent-uid"
   rows.b.parent.status.striping.uid = "replacement"
@@ -154,6 +160,49 @@ function tick(n, phase)
   reconcile(k)
   assert(before == commits, "projection must quiesce")
   return rows[n].snapshot
+end
+
+function redistribute()
+  join("e")
+  rows.e.pool.status.freeMiB = 200
+  local hashes = string.rep("ff", 1024 * 1024)
+  rows.d.snapshot.status.striping.reuse.hashes = hashes
+  local spare = tick("e", "Distributing")
+  assert(spare.status.parentUID == "parent-e" and not spare.status.striping.reuse)
+  assert(rows.e.parentReads == 1, "a spare only needs to pin its parent once")
+  spare.metadata.finalizers[2] = host .. "e"
+  for _, n in ipairs({"a", "b", "c", "d"}) do
+    local st = rows[n].snapshot.status
+    assert(st.striping.reuse.hashes == hashes and st.striping.reuse.uid == rows[n].parent.metadata.uid)
+  end
+
+  -- The replacement must not see the proof or the slot before the source commits.
+  rows.b.host.status.ready, conflict = false, "d"
+  assert(not pcall(reconcile, k))
+  assert(rows.b.snapshot.status.striping.reuse and not rows.e.snapshot.status.striping.reuse)
+  local layout = tick("d", "Distributing").status.striping
+  assert(layout.slots[2].node == "e" and layout.slots[2].generation == 2)
+  local proof = rows.e.snapshot.status.striping.reuse
+  assert(proof.uid == "parent-e" and proof.hashes == hashes)
+  assert(rows.b.snapshot.status.parentUID == "parent-b" and not rows.b.snapshot.status.striping.reuse)
+
+  -- A stale acknowledgement can't close the save, nor can a missing local
+  -- name on a non-owner after an interrupted fan-out.
+  for _, n in ipairs({"a", "e", "c"}) do
+    rows[n].snapshot.status.hosts[n] = {phase="Stored", shardPool=n, shard=1}
+  end
+  tick("d", "Distributing")
+  rows.e.snapshot.status.hosts.e.shard, rows.b.snapshot = 2, nil
+  reconcile(k)
+  local late = rows.b.snapshot.status
+  assert(late.striping.phase == "Distributing" and late.parentUID == "parent-b" and not late.striping.reuse)
+  tick("d", "Ready")
+  rows.d.snapshot.status.striping.reuse = nil
+  tick("d", "Ready")
+  for _, row in pairs(rows) do
+    local st = row.snapshot.status
+    assert(not st.striping.reuse and st.parentUID == row.parent.metadata.uid)
+  end
 end
 
 function evacuate()

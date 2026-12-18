@@ -32,9 +32,10 @@ all interfaces; authentication does not encrypt traffic. Preflight checks
 local tools and drivers. Test a disposable copy to verify connectivity and
 mutual authentication.
 
-[Striped Snapshots](../../README.md#striped-snapshots) need at least
-three storage hosts in the same tenant. Striping a local DiskPool across
-devices is independent.
+[Striped Snapshots](../../README.md#striped-snapshots) need at least three
+distinct storage hosts. [Fabric storage](../fabric.md#fabric-storage) uses
+separate host tenants. Standalone striping uses hosts in one storage tenant.
+Striping a local DiskPool across devices is independent.
 
 ## Standalone Blip after Azure deallocation
 
@@ -47,8 +48,9 @@ keep the OS disk and keys, and **disable blip.service offline** before a
 recovery-only cold boot. Keep it disabled across reboots.
 
 Inspect the reported objects, including deleting ones. Never infer that a
-Snapshot is disposable from its name. The sandbox `default/seed` is
-non-striped: `--retire-pool` **refuses** its local records, even if deleting.
+Snapshot is disposable from its name. Check `spec.striping`: an existing
+`default/seed` can still be local after the fleet grows to three hosts.
+`--retire-pool` **refuses** non-striped records, even if deleting.
 An empty inventory without a matching archive is also refused. Stop in these
 cases; recover from backups or rebuild a confirmed disposable deployment.
 Don't remove finalizers or move records to force retirement.

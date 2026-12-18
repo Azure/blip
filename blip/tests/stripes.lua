@@ -375,3 +375,5 @@ for _, width in ipairs({32, 64, 96, 101}) do
   child.status.hosts[key(hosts[1])] = {phase="Stored", shardPool=key(hosts[1]), shard=3}
   assert(tick().phase == "Ready")
 end
+
+dofile(controllers .. "../tests/fabric-stripes.lua")

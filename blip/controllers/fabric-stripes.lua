@@ -60,6 +60,12 @@ local function has(m, finalizer)
   for _, f in ipairs(m.finalizers or {}) do if f == finalizer then return true end end
 end
 
+local function shallow(t)
+  local out = {}
+  for field, value in pairs(t or {}) do out[field] = value end
+  return out
+end
+
 -- JSON merge patch must explicitly withdraw stale keys, exports, offline
 -- peers and temporary reuse records. Arrays are replaced as a unit.
 local function diff(old, new)
@@ -70,10 +76,21 @@ local function diff(old, new)
     if json_encode(old) ~= json_encode(new) then return new end
     return
   end
-  local patch = {}
-  for k, v in pairs(new) do patch[k] = diff(old[k], v) end
-  for k in pairs(old) do if new[k] == nil then patch[k] = null end end
-  if next(patch) then return patch end
+  local patch
+  for k, v in pairs(new) do
+    local field = diff(old[k], v)
+    if field ~= nil then
+      patch = patch or {}
+      patch[k] = field
+    end
+  end
+  for k in pairs(old) do
+    if new[k] == nil then
+      patch = patch or {}
+      patch[k] = null
+    end
+  end
+  return patch
 end
 
 local function read(k)
@@ -103,12 +120,13 @@ local function read(k)
   if not root then disks[k] = nil; return end
   disks[k] = true
   local source = root.snapshot
+  local spec = json_encode(source.spec)
   local hosts, peers, automatic = {}, {}, {}
   for node, row in pairs(rows) do
     local s = row.snapshot
     if s then
       assert(row == root or replica(s) == source.metadata.uid and ((s.status or {}).striping or {}).uid == source.metadata.uid
-        and json_encode(s.spec) == json_encode(source.spec),
+        and json_encode(s.spec) == spec,
         "conflicting Snapshot " .. k .. " on " .. node)
       if has(s.metadata, HOST .. node) then hosts[node] = ((s.status or {}).hosts or {})[node] end
     end
@@ -180,26 +198,46 @@ local function parent(root, st)
     if not shared or uid and uid ~= shared then return end
     uid, st.striping.parentUID = shared, shared
   end
-  return {key=k, uid=uid, proof=proof and proof.uid == st.parentUID and proof}
+  -- Only current shard owners can use the comparison during distribution.
+  -- Readers and spares still need the local parent pin for lineage and GC.
+  local proofs = {}
+  if proof and proof.uid == st.parentUID then
+    for _, slot in ipairs(st.striping.slots or {}) do proofs[slot.node] = proof end
+  end
+  return {key=k, uid=uid, proofs=proofs}
+end
+
+local function projection(row, status, base)
+  local s = row.snapshot
+  local uid = s and s.status.parentUID
+  local hint = base and not (s and s.metadata.deletionTimestamp) and base.proofs[row.name]
+  local proof
+  if base and (hint or not uid) then
+    local p = row.tx:get("snapshots", base.key)
+    if p and not p.metadata.deletionTimestamp and identity(p) == base.uid then
+      uid = p.metadata.uid
+      if hint then
+        proof = shallow(hint)
+        proof.uid = uid
+      end
+    end
+  end
+  -- All reports, peers, slots and proof strings are read-only. Detach only
+  -- the maps that carry a tenant-local UID or need to drop the source proof.
+  if uid == status.parentUID and not status.striping.reuse then return status end
+  local out = shallow(status)
+  out.parentUID = uid
+  if status.striping.reuse then
+    out.striping = shallow(status.striping)
+    out.striping.reuse = proof
+  end
+  return out
 end
 
 local function project(k, root, row, status, base, release)
   local tx, s = row.tx, row.snapshot
   local labels = {[HOST .. row.name] = "true"}
-  if row ~= root then
-    status = copy(status)
-    status.parentUID, status.striping.reuse = (s and s.status or {}).parentUID, nil
-    if base and (base.proof or not status.parentUID) then
-      local p = tx:get("snapshots", base.key)
-      if p and not p.metadata.deletionTimestamp and identity(p) == base.uid then
-        status.parentUID = p.metadata.uid
-        if base.proof then
-          status.striping.reuse = copy(base.proof)
-          status.striping.reuse.uid = p.metadata.uid
-        end
-      end
-    end
-  end
+  if row ~= root then status = projection(row, status, base) end
   if not s then
     labels[REPLICA] = root.snapshot.metadata.uid
     tx:create("snapshots", {apiVersion="compute.tenon.io/v1alpha1", kind="Snapshot",
@@ -248,8 +286,8 @@ function reconcile(k)
   local root, rows, hosts, peers, automatic = read(k)
   if not root then return end
   local s = root.snapshot
-  local st = copy(s.status or {})
-  st.hosts, st.striping = hosts, st.striping or {}
+  local st = shallow(s.status)
+  st.hosts, st.striping = hosts, shallow(st.striping)
   local deleting = s.metadata.deletionTimestamp
   if deleting then
     if not has(s.metadata, FINAL) then disks[k] = nil; return end

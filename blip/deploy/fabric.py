@@ -112,13 +112,17 @@ def named(k, keys):
     return live
 
 
-def ensure(k, objects, *, create=True):
+def ensure(k, objects, *, create=True, known=None):
+    # An inventory entry can also record a confirmed absence. Always read
+    # newly created objects back from the server, without this inventory.
+    known = known or {}
     for start in range(0, len(objects), 100):
         batch = objects[start:start + 100]
-        live = named(k, [f"{o['kind']}/{o['metadata']['name']}" for o in batch])
+        keys = [(o['kind'], o['metadata']['name']) for o in batch]
+        live = named(k, [f'{kind}/{name}' for kind, name in keys if (kind, name) not in known])
         missing = []
-        for obj in batch:
-            old = live.get((obj['kind'], obj['metadata']['name']))
+        for key, obj in zip(keys, batch):
+            old = known.get(key, live.get(key))
             if (old and obj['kind'] == 'VirtualMachinePool' and obj['spec'].get('sandboxStriping')
                     and not old['spec'].get('sandboxStriping')):
                 # Crossing three hosts changes only future save policy. Check
@@ -327,53 +331,61 @@ def publish(k, parts):
     return stage(key, root)
 
 
-def stripe_seeds(delegated, hosts, images, work, workers):
+def stripe_seed(key, sources, live):
+    # routes() requires one source across a striped fleet. Existing local
+    # imports may have running clones; keep making local copies for that name.
+    source = next(iter(sources.values()))
+    present = {node: rows['Snapshot', key] for node, rows in live.items() if ('Snapshot', key) in rows}
+    if present and all(s['spec'] == source and not s['metadata'].get('deletionTimestamp')
+                       and REPLICA not in s['metadata'].get('labels', {}) for s in present.values()):
+        return sources
+
     # Keep the first import's UID even if activation is retried before the
     # controller starts, or a newly enrolled host sorts before its source.
-    keys = ['Snapshot/' + key for key in images]
-
-    def inspect(node):
-        return node, named(delegated(hosts[node]['uid']), keys)
-
-    live = dict(workers.map(inspect, hosts))
-    for key, (source, nodes) in images.items():
-        present = {node: rows['Snapshot', key] for node, rows in live.items() if ('Snapshot', key) in rows}
-        # Existing local seeds may already have running clones. Don't
-        # reinterpret their bytes as shards when a third host joins.
-        if present and all(s['spec'] == source and not s['metadata'].get('deletionTimestamp')
-                           and REPLICA not in s['metadata'].get('labels', {}) for s in present.values()):
-            continue
-        spec = dict(source, striping={'cachePolicy': 'OnDemand'})
-        roots = [node for node, s in present.items() if s['metadata'].get('labels', {}).get(SEED) == 'true']
-        require(not present or len(roots) == 1, f'{key}: conflicting or missing stripe source')
-        owner = roots[0] if roots else min(nodes)
-        for node, s in present.items():
-            m = s['metadata']
-            require(s['spec'] == spec and not m.get('deletionTimestamp') and
-                    (node == owner or m.get('labels', {}).get(REPLICA) == present[owner]['metadata']['uid']),
-                    f'{key}: conflicting Snapshot on {node}')
-        for node in nodes:
-            del work[node]['seed', key]
-        snap = resource('Snapshot', key, spec=spec)
-        snap['metadata'].update(namespace='default', labels={SEED: 'true', HOST + owner: 'true'})
-        work.setdefault(owner, {})['seed', key] = snap
+    spec = dict(source, striping={'cachePolicy': 'OnDemand'})
+    roots = [node for node, s in present.items() if s['metadata'].get('labels', {}).get(SEED) == 'true']
+    require(not present or len(roots) == 1, f'{key}: conflicting or missing stripe source')
+    owner = roots[0] if roots else min(sources)
+    for node, s in present.items():
+        m = s['metadata']
+        require(s['spec'] == spec and not m.get('deletionTimestamp') and
+                (node == owner or m.get('labels', {}).get(REPLICA) == present[owner]['metadata']['uid']),
+                f'{key}: conflicting Snapshot on {node}')
+    return {owner: spec}
 
 
 def provision(delegated, hosts, tenants, networks, pool, skip):
-    # Build the sparse reverse index once, then batch by destination, never host × tenant.
-    work, images = {}, {}
+    # Index only requested pools and distinct image destinations. Below the
+    # striping threshold the same name can mean different images on two hosts.
+    pools, images = {}, {}
     striped = len(hosts) >= 3
     for key, t in tenants.items():
         if key in skip:
             continue
-        for node, cidr in t['networks'].items():
-            objects = work.setdefault(node, {})
-            source = networks[key]['spec']['source']
-            images.setdefault(t['image'], (source, set()))[1].add(node)
-            snap = resource('Snapshot', t['image'], spec=source)
-            snap['metadata'].update(namespace='default', labels={HOST + node: 'true'})
-            objects['seed', t['image']] = snap
-            net = {**pool.get('network', {}), 'cidr': cidr}
+        sources = images.setdefault(t['image'], {})
+        for node in t['networks']:
+            sources[node] = networks[key]['spec']['source']
+            pools.setdefault(node, []).append(key)
+    if not images:
+        return
+
+    def inspect(node):
+        return node, named(delegated(hosts[node]['uid']), keys)
+
+    def seed(node):
+        objects, known = [], {}
+        for key, spec in seeds.get(node, {}).items():
+            labels = {HOST + node: 'true'}
+            if 'striping' in spec:
+                labels[SEED] = 'true'
+            snap = resource('Snapshot', key, spec=spec)
+            snap['metadata'].update(namespace='default', labels=labels)
+            objects.append(snap)
+            if striped:
+                known['Snapshot', key] = live[node].get(('Snapshot', key))
+        for key in pools.get(node, ()):
+            t = tenants[key]
+            net = {**pool.get('network', {}), 'cidr': t['networks'][node]}
             if t['egress'] == 'Isolated':
                 net.pop('dns', None)
             spec = dict(pool, network=net, hostSelector={NODE: node}, sandboxTenantUID=t['uid'],
@@ -382,16 +394,20 @@ def provision(delegated, hosts, tenants, networks, pool, skip):
                 spec['sandboxStriping'] = True
             obj = resource('VirtualMachinePool', key, spec=spec)
             obj['metadata']['namespace'] = 'default'
-            objects['pool', key] = obj
-
-    def seed(node):
-        target = delegated(hosts[node]['uid'])
-        ensure(target, list(work[node].values()))
+            objects.append(obj)
+        ensure(delegated(hosts[node]['uid']), objects, known=known)
 
     with ThreadPoolExecutor(max_workers=4) as workers:
-        if striped and images:
-            stripe_seeds(delegated, hosts, images, work, workers)
-        list(workers.map(seed, work))
+        if striped:
+            keys = ['Snapshot/' + key for key in images]
+            live = dict(workers.map(inspect, hosts))
+        seeds = {}
+        for image, sources in images.items():
+            if striped:
+                sources = stripe_seed(image, sources, live)
+            for node, spec in sources.items():
+                seeds.setdefault(node, {})[image] = spec
+        list(workers.map(seed, pools.keys() | seeds.keys()))
 
 
 def activate(k, delegated, candidate=None):
