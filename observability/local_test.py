@@ -9,6 +9,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+from threading import Event, Thread
 import time
 from urllib.request import urlopen
 
@@ -82,8 +83,16 @@ def run(tmp, stack):
                                         status=dict(readyReplicas=3, autoscaling=dict(recommendation=dict(replicas=5))))],
                      azureoperations=[], azurecontrolplanes=[dict(status=dict(phase='Ready'))])
     os.environ['BLIP_METRICS_PORT'] = addresses['azurevm'].split(':')[1]
-    metrics.serve(lambda path: inventory[path.rsplit('/', 1)[1]])
+    fleet = metrics.serve(lambda path: inventory[path.rsplit('/', 1)[1]])
     del os.environ['BLIP_METRICS_PORT']
+    # Feed the collector completed probe rounds, just like the live executor.
+    done = Event()
+    stack.callback(done.set)
+    def probe():
+        while not done.is_set():
+            fleet.observe(time.time(), inventory['azurevms'], 'mortise-4', {'mortise-4': {'metrics': True}})
+            done.wait(10)
+    Thread(target=probe, daemon=True).start()
     for line in monitoring.install(azure, slot).splitlines():
         if line.startswith('ExecStart='):
             cmd, *args = shlex.split(line[10:])
@@ -96,7 +105,9 @@ def run(tmp, stack):
     subprocess.run(['bash', '-ec', 'source "$1"\ntenon_certs certs', 'bash', ROOT / 'tenon/scripts/lib.sh'], cwd=tmp, check=True)
     certs = tmp / 'certs'
     address = '127.0.0.1:' + port()
-    node = start(Path(os.environ.get('TENON', ROOT / 'tenon/target/debug/tenon')).resolve(), 'node', '--listen', address,
+    target = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target'))
+    binary = os.environ.get('TENON_BIN') or os.environ.get('TENON') or target / 'debug/tenon'
+    node = start(Path(binary).resolve(), 'node', '--listen', address,
                  '--cert', 'certs/server.crt', '--key', 'certs/server.key', '--client-ca', 'certs/ca.crt', '--data', 'tenon',
                  BLIP_METRICS_PORT=addresses['tenon-node'].split(':')[1])
     tls = ssl.create_default_context(cafile=certs / 'ca.crt')

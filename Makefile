@@ -43,6 +43,8 @@ test:
 	cargo build --profile ci --locked -p tenon --bin tenon
 	TENON_BIN="$(CARGO_TARGET_DIR)/ci/tenon" cargo test --workspace --locked --profile ci
 	python3 -B -m unittest test_generation
+	python3 -B -m unittest discover -s observability
+	python3 -B -m unittest discover -s smoke
 	TENON_BIN="$(CARGO_TARGET_DIR)/ci/tenon" ./test-api-discovery.sh
 	$(MAKE) -C mortise test-tools
 	$(MAKE) -C blip test-tools
