@@ -44,7 +44,7 @@ spec:
             required: [role, replicas, size]
             properties:
               role: {type: string, enum: [tenon, mortise, blip]}
-              replicas: {type: integer, minimum: 0, maximum: 1000, description: Desired total serving instances, excluding surge.}
+              replicas: {type: integer, minimum: 0, maximum: 1000, description: "Desired total serving instances, excluding surge."}
               maxSurge: {type: integer, minimum: 1, maximum: 16}
               maxUnavailable: {type: integer, enum: [0]}
               minReadySeconds: {type: integer, minimum: 2, maximum: 600}
