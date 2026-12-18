@@ -54,7 +54,7 @@ Bind a Role to the User `tenon:tenant/<tenant-uid>/virtualmachines/<vm-uid>`.
 For platform VMs match `""` instead and bind `tenon:platform/virtualmachines/<vm-uid>`.
 
 In `client/`, run `cargo build --release --example token`. Install
-`target/release/examples/token` in the VM. The [example](examples/token.rs)
+`../target/release/examples/token` in the VM. The [example](examples/token.rs)
 prints a JWT for `token AUDIENCE` or acts as a kubeconfig plugin:
 
 ```yaml

@@ -22,7 +22,7 @@ tenon_certs "$T/certs"
 export KUBECONFIG="$T/kubeconfig"
 tenon_kubeconfig "$T/certs" "$ADDR" "$KUBECONFIG"
 tenon_client_config "$T/certs" "$ADDR" "$T/client.toml"
-"${CARGO_TARGET_DIR:-target}/release/tenon" node --listen "$ADDR" \
+"${CARGO_TARGET_DIR:-../target}/release/tenon" node --listen "$ADDR" \
   --cert "$T/certs/server.crt" --key "$T/certs/server.key" \
   --client-ca "$T/certs/ca.crt" --data "$T/data" &
 TENON_PID=$!
@@ -45,7 +45,7 @@ tenon_leaf "$T/certs" m1 /CN=mortise:m1/O=mortise ca \
   'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
 tenon_client_config "$T/certs" "$ADDR" "$T/m1.toml" m1
 echo 'fleet = true' >>"$T/m1.toml"
-"${CARGO_TARGET_DIR:-../mortise/target}/release/mortise" --name m1 --config "$T/m1.toml"
+"${CARGO_TARGET_DIR:-../target}/release/mortise" --name m1 --config "$T/m1.toml"
 ```
 
 Stop Mortise with Ctrl-C. To stop Tenon, run `kill "$TENON_PID"` then
@@ -516,7 +516,7 @@ Use a different prefix on each driver. Keep the same keys when resuming a run.
 ```bash
 set -euo pipefail
 cargo build --release --example tenantbench
-bench=$PWD/target/release/examples/tenantbench
+bench=${CARGO_TARGET_DIR:-$PWD/../target}/release/examples/tenantbench
 source scripts/lib.sh
 cd "${WORKDIR:?}"
 for tenant in east-{0..999}; do

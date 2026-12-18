@@ -17,10 +17,10 @@ msrv: ## Check all targets with the minimum supported Rust toolchain
 	cargo +1.89.0 check --locked --all-targets
 
 fmt: ## Format Rust sources in place
-	cargo fmt --all
+	cargo fmt
 
 fmt-check: ## Check Rust formatting without editing files
-	cargo fmt --all --check
+	cargo fmt --check
 
 lint: fmt-check ## Check formatting, Clippy and project scripts where applicable
 	cargo clippy --locked --all-targets -- -D warnings

@@ -1,27 +1,27 @@
 [package]
 name = "tenon-client"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 description = "HTTP/2 client for the Tenon API"
-rust-version = "1.89"
-publish = false
+rust-version.workspace = true
+publish.workspace = true
 
 [dependencies]
-bytes = "1"
-ciborium = "0.2"
+bytes.workspace = true
+ciborium.workspace = true
 h2 = "0.4"
-http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1", "http2"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-serde = { version = "1", features = ["derive"] }
-serde_bytes = "0.11"
-serde_json = { version = "1", features = ["raw_value"] }
-socket2 = { version = "0.6", features = ["all"] }
-tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1", "http2"] }
+hyper-util.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+socket2.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+tokio-rustls = { workspace = true, features = ["ring"] }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]
-hyper = { version = "1", features = ["server"] }
-tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "test-util"] }
+hyper = { workspace = true, features = ["server"] }
+tokio = { workspace = true, features = ["process", "rt-multi-thread", "test-util"] }

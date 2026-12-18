@@ -13,7 +13,7 @@ install -m 644 "$ca" "$tmp/ca.crt"
 install -m 644 "$dir"/{Dockerfile,mortise.service} "$tmp/"
 if [[ -z ${MORTISE_BIN:-} ]]; then
   cargo build --locked --release --manifest-path "$dir/../Cargo.toml"
-  MORTISE_BIN=${CARGO_TARGET_DIR:-$dir/../target}/release/mortise
+  MORTISE_BIN=${CARGO_TARGET_DIR:-$dir/../../target}/release/mortise
 fi
 install -m 755 "$MORTISE_BIN" "$tmp/mortise"
 strip "$tmp/mortise"

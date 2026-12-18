@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Noisy-neighbor benchmark on a temporary local Tenon dev node. Emits JSON lines.
 
-  TENON_BIN=target/debug/tenon python3 scripts/tenant_load.py --quick
+  TENON_BIN=../target/debug/tenon python3 scripts/tenant_load.py --quick
   python3 scripts/tenant_load.py --idle 10000 --mixed 12 --large 2 --objects 5000 --seconds 15
   python3 scripts/tenant_load.py --mixed-workers 8 --large-throughput '{"requestsPerSecond":100,"burst":20}'
 
@@ -47,7 +47,7 @@ def throughput(value):
 
 def options():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    binary = Path(os.environ.get('CARGO_TARGET_DIR', root / 'target')) / 'release/tenon'
+    binary = Path(os.environ.get('CARGO_TARGET_DIR', root.parent / 'target')) / 'release/tenon'
     parser.add_argument('--bin', default=os.environ.get('TENON_BIN', str(binary)), help='prebuilt node (default: TENON_BIN or release/tenon)')
     parser.add_argument('--quick', action='store_true', help='small fixture and one second per phase')
     parser.add_argument('--idle', type=int, help='registration-only tenants (default 1000)')

@@ -55,8 +55,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 cargo build --release --locked --bin tenon --example loadgen --quiet
-BIN="${TENON_BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/release/tenon}"
-LG="${LOADGEN_BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/release/examples/loadgen}"
+BIN="${TENON_BIN:-${CARGO_TARGET_DIR:-$ROOT/../target}/release/tenon}"
+LG="${LOADGEN_BIN:-${CARGO_TARGET_DIR:-$ROOT/../target}/release/examples/loadgen}"
 tenon_certs "$WORK"
 read -r -a PORTS <<<"$(tenon_ports "$((3 + 2 * NODES))")"
 coords=(); nodes=(); ADDRS=()

@@ -4,10 +4,9 @@
 //! Each step runs to the next read response or commit request. Use the real
 //! client write buffer, including its elision of no-op patches and deletes.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use std::rc::Rc;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use mlua::serde::SerializeOptions;
 use mlua::{
@@ -118,8 +117,23 @@ struct Worker {
     commit_error: Option<u16>,
 }
 
+// Workspace tests also enable Mortise's thread-safe Lua callbacks. Keep
+// reentrant writes a test failure rather than blocking the simulated worker.
+#[derive(Default)]
+struct Database(RwLock<Store>);
+
+impl Database {
+    fn borrow(&self) -> RwLockReadGuard<'_, Store> {
+        self.0.try_read().unwrap()
+    }
+
+    fn borrow_mut(&self) -> RwLockWriteGuard<'_, Store> {
+        self.0.try_write().unwrap()
+    }
+}
+
 struct Transaction {
-    store: Rc<RefCell<Store>>,
+    store: Arc<Database>,
     tenant: String,
     tx: Tx,
 }
@@ -531,7 +545,7 @@ fn cidr(t: &str, i: usize) -> String {
 }
 
 struct Client {
-    store: Rc<RefCell<Store>>,
+    store: Arc<Database>,
     lua: Lua,
     fabric: Table,
     start: Function,
@@ -545,7 +559,7 @@ struct Job {
 
 impl Client {
     fn new() -> mlua::Result<Self> {
-        let store = Rc::new(RefCell::new(Store::default()));
+        let store = Arc::new(Database::default());
         let lua = Lua::new();
         let g = lua.globals();
         let db = store.clone();

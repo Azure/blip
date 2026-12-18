@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source ../../tenon/scripts/lib.sh
 cargo build --quiet --locked --manifest-path ../../tenon/Cargo.toml --bin tenon
-bin=${CARGO_TARGET_DIR:-../../tenon/target}/debug/tenon
+bin=${CARGO_TARGET_DIR:-../../target}/debug/tenon
 tmp=$(mktemp -d)
 declare -a voters=() storage=() coords=() genesis=()
 cleanup() {

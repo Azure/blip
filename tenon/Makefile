@@ -17,8 +17,8 @@ smoke-help: ## List integration suites and their prerequisites
 test-ci: ## Run optimized tests and both CI smoke suites with debug assertions
 	cargo test --profile ci --locked
 	cargo build --profile ci --locked --bin tenon
-	TENON_BIN="$${CARGO_TARGET_DIR:-$$PWD/target}/ci/tenon" ./smoke.sh
-	TENON_BIN="$${CARGO_TARGET_DIR:-$$PWD/target}/ci/tenon" ./smoke.sh tenants
+	TENON_BIN="$${CARGO_TARGET_DIR:-$$PWD/../target}/ci/tenon" ./smoke.sh
+	TENON_BIN="$${CARGO_TARGET_DIR:-$$PWD/../target}/ci/tenon" ./smoke.sh tenants
 
 MODEL ?= cluster
 explore: ## Run a full model check (MODEL=cluster, coord, group, lsm, memloss, register or stream)

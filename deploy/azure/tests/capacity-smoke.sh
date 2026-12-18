@@ -25,7 +25,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=services -addext bas
   -keyout "$tmp/services.key" -out "$tmp/services.crt" 2>/dev/null
 export KUBECONFIG="$tmp/kubeconfig"
 tenon_kubeconfig "$tmp" "$addr" "$KUBECONFIG"
-"${CARGO_TARGET_DIR:-../../tenon/target}/debug/tenon" node --listen "$addr" --cert "$tmp/server.crt" \
+"${CARGO_TARGET_DIR:-../../target}/debug/tenon" node --listen "$addr" --cert "$tmp/server.crt" \
   --key "$tmp/server.key" --client-ca "$tmp/ca.crt" --service-ca "$tmp/services.crt" --data "$tmp/data" >"$tmp/tenon.log" 2>&1 &
 pids+=("$!")
 tenon_wait "$tmp" "$addr" "${pids[0]}"
@@ -154,7 +154,7 @@ start_member() {
   tenon_leaf "$tmp" "$p" "/CN=mortise:$p/O=mortise" services 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
   tenon_client_config "$tmp" "$addr" "$tmp/$p.toml" "$p"
   echo 'fleet = true' >>"$tmp/$p.toml"
-  "${CARGO_TARGET_DIR:-../../mortise/target}/debug/mortise" --config "$tmp/$p.toml" --name "$p" --heartbeat 2s "${extensions[@]}" >"$tmp/$p.log" 2>&1 &
+  "${CARGO_TARGET_DIR:-../../target}/debug/mortise" --config "$tmp/$p.toml" --name "$p" --heartbeat 2s "${extensions[@]}" >"$tmp/$p.log" 2>&1 &
   pids+=("$!")
   workers[$p]=$!
 }
