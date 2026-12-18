@@ -1,5 +1,6 @@
 """Release publication against named in-memory objects and a write-only blob sink."""
 
+from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -29,6 +30,7 @@ class PublicationTest(unittest.TestCase):
                       'spec': {'release': 'old', 'blipCapacity': 0},
                       'status': {'currentRelease': 'old', 'currentUID': 'old-uid', 'phase': 'Ready'}}
         self.releases = {}
+        self.controllers = {'azure-blip-health': cli.fleet.health_controller({'blip-0': 'fixed'})}
         self.uploaded = []
         self.writes = []
         self.kube = self.enterContext(patch.object(cli.fabric, 'kubectl', side_effect=self.kubectl))
@@ -41,6 +43,15 @@ class PublicationTest(unittest.TestCase):
         self.apply = self.enterContext(patch.object(cli.admin, '_kubectl'))
         self.pools = self.enterContext(patch.object(cli, 'first_pools'))
         self.current()
+
+    def workloads(self):
+        for name, spec in cli.fleet.workload_controllers(2).items():
+            for watch in spec['watches']:
+                watch.setdefault('scope', 'shard')
+            meta = dict(name=name, uid='uid-' + name, resourceVersion='17')
+            self.controllers[name] = dict(kind='Controller', metadata=meta, spec=spec)
+        self.controllers['mortise-replicas']['spec']['settings'].update(origin='tenant-uid', image='runtime',
+                                                                        maxReplicas=7)
 
     def current(self, name='old', *, blip=False):
         self.plane['spec'].update(release=name, blipCapacity=4 if blip else 0)
@@ -66,12 +77,14 @@ class PublicationTest(unittest.TestCase):
         dry = '--dry-run=server' in args
         if verb == 'get':
             kind, name = args[:2]
+            if kind.startswith('Controller/'):
+                return json.dumps({'items': [self.controllers[key.split('/')[1]] for key in args
+                                             if key.startswith('Controller/')]})
             if kind == 'azurecontrolplane':
                 self.assertEqual(name, 'default')
                 return json.dumps(self.plane)
             if kind == 'controller':
-                self.assertEqual(name, 'azure-blip-health')
-                return json.dumps({'spec': {'settings': {'hosts': {'blip-0': 'fixed'}}}})
+                return json.dumps(self.controllers.get(name))
             self.assertEqual(kind, 'componentrelease')
             return json.dumps(self.releases.get(name))
         self.writes.append((verb, dry))
@@ -82,6 +95,14 @@ class PublicationTest(unittest.TestCase):
                 self.assertNotIn(name, self.releases)
                 obj['metadata']['uid'] = name + '-uid'
                 self.releases[name] = obj
+        elif verb == 'replace':
+            for item in objects:
+                name = item['metadata']['name']
+                old = self.controllers[name]
+                self.assertNotEqual(item['spec']['script'], old['spec']['script'])
+                self.assertEqual(dict(item, spec=dict(item['spec'], script=old['spec']['script'])), old)
+                if not dry:
+                    self.controllers[name] = item
         else:
             self.assertEqual((verb, *args[:2]), ('patch', 'azurecontrolplane', 'default'))
             change = json.loads(args[args.index('-p') + 1])
@@ -123,6 +144,73 @@ class PublicationTest(unittest.TestCase):
         self.apply.assert_not_called()
         self.pools.assert_not_called()
 
+    def test_upgrade_67dba3f_preserves_guest_and_executable_pins_and_updates_workloads_once(self):
+        self.workloads()
+        changed = {'blip-scheduler', 'blip-scheduler-1', 'vm-pools', 'mortise-replicas', 'blip-agent-control',
+                   'snapshot-gc', 'blip-fabric-stripes'}
+        for name in changed:
+            self.controllers[name]['spec']['script'] = 'previous'
+        old = self.current(blip=True)
+        pins = dict(self.config['assets'], crane_sha='5' * 64, **{'base-rootfs_sha': '6' * 64})
+        # Actual executor, controller and unit hashes from the pre-workspace publisher.
+        old.update(azurevm='d230c192de72224fdac4e2ccf5ff3497238205a27dfcd0fb869bb1e609856bd8',
+                   controllers='95017b90988b69fa1917a6eea4d7cf81987fa14ab14b4516e746c4a22e4f4f8a',
+                   assets=dict(pins, workerIdentity='uri',
+                               unit_sha='2cc17c5a2bfe2fee0c9e7fccf90c2f8c331eb8118ec3879aa87435efbbb247b3'))
+        before = deepcopy((self.plane, self.releases, self.controllers))
+        self.args.dry_run = True
+        self.publish()
+        self.assertEqual((self.plane, self.releases, self.controllers), before)
+        self.assertEqual(self.writes, [('create', True), ('patch', True)])
+        self.assertFalse(self.uploaded)
+        self.apply.assert_not_called()
+        self.args.dry_run = False
+        self.writes.clear()
+        spec = self.publish()
+        self.assertEqual(spec['from'], 'old')
+        for binary in ('tenon', 'mortise', 'blip'):
+            self.assertEqual(spec[binary], old[binary])
+        self.assertEqual(spec['assets'], dict(pins, workerIdentity='uri', tenonInstall=node.install_digest('tenon'),
+                                              blipInstall=node.install_digest('blip')))
+        self.assertEqual(spec['azurevm'], node.bundle()[0])
+        self.assertEqual(self.releases['old'], before[1]['old'])
+        self.assertEqual({n for n in self.controllers if self.controllers[n] != before[2][n]}, changed)
+        self.assertEqual(self.publish(), spec)
+        self.assertEqual(self.uploaded, ['azurevm'])
+        self.assertEqual(self.writes, [('create', False), ('replace', False), ('patch', False)])
+        self.install.assert_not_called()
+        self.pools.assert_not_called()
+
+    def test_only_workload_script_changed_requires_admin_but_no_reenrollment(self):
+        old = self.current(blip=True)
+        self.workloads()
+        templates = cli.fleet.workload_controllers
+
+        def changed(shards=1):
+            result = templates(shards)
+            result['vm-pools']['script'] += '\n-- upgrade\n'
+            return result
+
+        with patch.object(cli.fleet, 'workload_controllers', changed):
+            spec = self.publish()
+        self.assertNotEqual(spec['controllers'], old['controllers'])
+        self.assertEqual(spec['assets'], old['assets'])
+        self.assertTrue(self.controllers['vm-pools']['spec']['script'].endswith('-- upgrade\n'))
+        self.assertFalse(self.uploaded)
+        self.assertEqual(self.writes, [('create', False), ('replace', False), ('patch', False)])
+        self.install.assert_not_called()
+
+    def test_missing_or_invalid_guest_pins_stop_publication_before_build(self):
+        old = self.current(blip=True)
+        del old['assets']['kernel_sha']
+        with self.assertRaisesRegex(RuntimeError, 'missing current Blip'):
+            self.publish()
+        old['assets']['kernel_sha'] = 'unverified'
+        with self.assertRaisesRegex(ValueError, 'SHA-256'):
+            self.publish()
+        self.build.assert_not_called()
+        self.assertEqual((self.uploaded, self.writes), ([], []))
+
     def test_only_install_inputs_changed_reuses_binaries_and_guest_blobs(self):
         old = self.current(blip=True)
         old['assets']['blipInstall'] = '0' * 64
@@ -136,19 +224,21 @@ class PublicationTest(unittest.TestCase):
 
     def test_retry_after_controller_failure_reuses_release_and_host_bindings(self):
         self.current(blip=True)['controllers'] = '0' * 64
+        self.workloads()
+        self.controllers['vm-pools']['spec']['script'] = 'previous'
         (self.bin / 'mortise').write_bytes(b'mortise upgrade')
         self.apply.side_effect = RuntimeError('failed applying controller')
         with patch.object(cli.fleet, 'install_health') as health:
             with self.assertRaisesRegex(RuntimeError, 'failed applying'):
                 self.publish()
-            self.assertEqual(self.writes, [('create', False)])
+            self.assertEqual(self.writes, [('create', False), ('replace', False)])
             self.apply.side_effect = None
             self.apply.reset_mock()
             self.publish()
             health.assert_called_with(Path('operator'), {'blip-0': 'fixed'})
         self.assertEqual({Path(c.args[-1]).name for c in self.apply.call_args_list}, set(cli.CONTROLLERS))
         self.assertEqual(self.uploaded, ['mortise'])
-        self.assertEqual(self.writes, [('create', False), ('patch', False)])
+        self.assertEqual(self.writes, [('create', False), ('replace', False), ('patch', False)])
         self.install.assert_not_called()
         self.pools.assert_not_called()
 
@@ -158,6 +248,64 @@ class PublicationTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'already selected'):
             self.publish()
         self.assertEqual((self.uploaded, self.writes), ([], []))
+
+    def test_workspace_rebuild_cannot_overwrite_blob_under_planned_sha(self):
+        binary = self.bin / 'tenon'
+        binary.write_bytes(b'first build')
+
+        def race(k, verb, *args, **kwargs):
+            if verb == 'get' and args[0] == 'componentrelease' and args[1] != 'old':
+                binary.write_bytes(b'concurrent build')
+            return self.kubectl(k, verb, *args, **kwargs)
+
+        self.kube.side_effect = race
+        with self.assertRaisesRegex(RuntimeError, 'tenon changed'):
+            self.publish()
+        self.assertEqual((self.uploaded, self.writes), ([], []))
+
+    def test_guest_build_cannot_publish_install_inputs_from_a_different_bundle(self):
+        self.guest_setup()
+        rules = self.bin / '59-blip.rules'
+        rules.write_bytes(node.UDEV.read_bytes())
+        self.enterContext(patch.object(node, 'UDEV', rules))
+
+        def build(cmd, **kwargs):
+            if cmd[-1] == 'guest-assets':
+                rules.write_text('concurrent change')
+
+        self.build.side_effect = build
+        self.args.dry_run = True
+        with self.assertRaisesRegex(RuntimeError, 'installer inputs changed'):
+            self.publish()
+        self.assertEqual((self.uploaded, self.writes), ([], []))
+
+    def test_concurrent_selection_before_admin_updates_leaves_controllers_alone(self):
+        self.releases['old']['spec']['controllers'] = '0' * 64
+
+        def race(k, verb, *args, **kwargs):
+            result = self.kubectl(k, verb, *args, **kwargs)
+            if verb == 'create':
+                self.plane['spec']['release'] = 'other'
+            return result
+
+        self.kube.side_effect = race
+        with self.assertRaisesRegex(RuntimeError, 'control plane changed'):
+            self.publish()
+        self.assertEqual(self.writes, [('create', False)])
+        self.apply.assert_not_called()
+
+    def test_replaced_release_never_counts_as_ready(self):
+        (self.bin / 'mortise').write_bytes(b'new build')
+
+        def race(k, verb, *args, **kwargs):
+            result = self.kubectl(k, verb, *args, **kwargs)
+            if verb == 'patch':
+                self.plane['status']['currentUID'] = 'replacement'
+            return result
+
+        self.kube.side_effect = race
+        with self.assertRaisesRegex(RuntimeError, 'replaced during rollout'):
+            self.publish()
 
     def test_first_control_only_release_always_hands_off_even_with_identical_bits(self):
         self.current('bootstrap')
@@ -177,7 +325,7 @@ class PublicationTest(unittest.TestCase):
         self.current('bootstrap')
         self.plane['spec']['blipCapacity'] = 4
         self.secret.side_effect = None
-        self.secret.return_value = dict(vault=self.args.vault, rg_id=self.args.rg_id,
+        self.secret.return_value = dict(self.config, vault=self.args.vault, rg_id=self.args.rg_id, capacity=4,
                                         pools={'blip': {'replicas': 3}}, guest={'tag': None})
         assets = {'kernel': self.bin / 'tenon', 'initramfs': self.bin / 'blip', 'cloud-hypervisor': self.bin / 'mortise'}
         self.enterContext(patch.object(cli.fleet, 'assets', return_value=assets))
@@ -185,9 +333,12 @@ class PublicationTest(unittest.TestCase):
     def test_first_dry_run_uses_only_server_dry_writes(self):
         self.guest_setup()
         self.args.dry_run = True
+        self.secret.return_value['assets'] = {'kernel_sha': '0' * 64}
+        before = deepcopy((self.plane, self.releases, self.secret.return_value))
         with patch.object(cli, 'guest_images') as images:
             self.publish()
             images.assert_not_called()
+        self.assertEqual((self.plane, self.releases, self.secret.return_value), before)
         self.assertEqual(self.writes, [('create', True), ('patch', True)])
         self.assertFalse(self.uploaded)
         self.install.assert_not_called()
@@ -209,6 +360,8 @@ class PublicationTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'interrupted'):
                 self.publish()
             self.secret.return_value = json.loads(saved['secrets/tenon-config']['value'])
+            self.assertNotIn('blip_sha', self.secret.return_value)
+            self.assertEqual(self.writes, [])
             self.install.side_effect = RuntimeError('fabric not ready')
             with self.assertRaisesRegex(RuntimeError, 'fabric not ready'):
                 self.publish()
@@ -232,6 +385,34 @@ class PublicationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'artifacts differ'):
                 cli.artifacts(config, pending)
             key.assert_not_called()
+        self.assertFalse(self.uploaded)
+
+    def test_bootstrap_resume_checks_immutable_controller_pin(self):
+        pending = self.bin / 'pending'
+        saved = dict(target=self.config, trust={'server_ca': 'ca'}, bootstrap=['cert', 'key'],
+                     controllers=cli.controller_digest(False))
+        pending.write_text(json.dumps(saved))
+        self.assertEqual(cli.trust(self.config.copy(), pending), saved['bootstrap'])
+        with patch.object(cli, 'controller_digest', return_value='0' * 64):
+            with self.assertRaisesRegex(ValueError, 'bootstrap settings differ'):
+                cli.trust(self.config.copy(), pending)
+
+    def test_bootstrap_lost_final_vault_response_removes_only_matching_checkpoint(self):
+        self.args.location = 'eastus'
+        self.args.pending = self.bin / 'pending'
+        target = dict(vault=self.args.vault, rg_id=self.args.rg_id, public_ip='192.0.2.1')
+        trust = dict(server_ca='server', client_ca='client', client_key_id='key')
+        self.args.pending.write_text(json.dumps(dict(target=target, trust=trust, bootstrap=['cert', 'private'])))
+        self.enterContext(patch.object(cli.cloud, 'get_resource', return_value={'location': self.args.location}))
+        self.enterContext(patch.object(cli.admin, 'kubeconfig', return_value='admin'))
+        self.enterContext(patch('builtins.print'))
+        self.vault.side_effect = None
+        for ca in ('different', 'server'):
+            connection = dict(trust, server_ca=ca, public_ip=target['public_ip'])
+            self.vault.return_value = {'value': json.dumps(connection)}
+            cli.deploy(self.args, {})
+            self.assertEqual(self.args.pending.exists(), ca == 'different')
+        self.build.assert_not_called()
         self.assertFalse(self.uploaded)
 
 

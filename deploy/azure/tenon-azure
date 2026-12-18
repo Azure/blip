@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -151,6 +152,19 @@ def upload_blob(name, sha, path, env, *options):
        '--overwrite', 'true', '--no-progress', *options, env=env)
 
 
+def upload_workspace_blob(name, source, env, *options, expected=None):
+    # Another build can replace workspace outputs even while the CLI reads
+    # them. Hash and upload the same private copy under the content address.
+    with tempfile.NamedTemporaryFile() as f:
+        path = Path(f.name)
+        shutil.copyfile(source, path)
+        sha = file_digest(path)
+        if expected is not None and expected != sha:
+            raise RuntimeError(f'{name} changed during publication')
+        upload_blob(name, sha, path, env, *options)
+        return sha
+
+
 def upload_artifacts(config, previous, files, env, *options, dry_run=False):
     """Prepare uploads; commit them only after checking the immutable release."""
     if previous is not None:
@@ -161,6 +175,10 @@ def upload_artifacts(config, previous, files, env, *options, dry_run=False):
     changed = {name: sha for name, sha in digests.items() if not previous or previous.get(name) != sha}
 
     def upload():
+        # Guest preparation can be lengthy. Don't publish newer install
+        # digests alongside the executor we packed before it started.
+        if node.bundle()[0] != digests['azurevm']:
+            raise RuntimeError('installer inputs changed during publication')
         for name, sha in changed.items():
             if dry_run:
                 log(f'Would upload {name} ({sha[:12]})')
@@ -170,9 +188,9 @@ def upload_artifacts(config, previous, files, env, *options, dry_run=False):
                     f.flush()
                     upload_blob(name, sha, Path(f.name), env, *options)
             else:
-                upload_blob(name, sha, files[name], env, *options)
+                upload_workspace_blob(name, files[name], env, *options, expected=sha)
 
-    return upload if changed else None
+    return upload
 
 
 def guest_images(config, crane, upload):
@@ -234,9 +252,11 @@ def vault(config, caller, account):
 def trust(config, pending):
     # Only an interrupted bootstrap needs a local checkpoint. Never place the temporary
     # system:masters private key on a seed, in the vault or in a permanent kubeconfig.
+    controllers = controller_digest(False)
     if pending.exists():
         saved = json.loads(pending.read_text())
-        if saved['target'] != config:
+        # The immutable bootstrap release may already have been applied.
+        if saved['target'] != config or saved.get('controllers', controllers) != controllers:
             raise ValueError(f'bootstrap settings differ from {pending}')
         config.update(saved['trust'])
         return saved['bootstrap']
@@ -275,7 +295,8 @@ def trust(config, pending):
     pending.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Never expose a partial credential file or overwrite another bootstrap.
     with tempfile.NamedTemporaryFile('w', dir=pending.parent) as f:
-        json.dump(dict(target=target, trust={k: v for k, v in config.items() if k not in target}, bootstrap=boot), f)
+        json.dump(dict(target=target, trust={k: v for k, v in config.items() if k not in target},
+                       controllers=controllers, bootstrap=boot), f)
         f.flush()
         os.link(f.name, pending)
     return boot
@@ -301,17 +322,28 @@ def resource(kind, name, **spec):
 CONTROLLERS = ('capacity.yaml', 'rollout.yaml')
 
 
+def controller_digest(blip):
+    digest = hashlib.sha256(b''.join((HERE / 'manifests' / f).read_bytes() for f in CONTROLLERS))
+    if blip:
+        digest.update(fabric.compact(fleet.health_controller({})).encode())
+        # One template per controller. Live shard placement, image bindings
+        # and operator limits are installation settings, not release inputs.
+        templates = {name: {k: v for k, v in spec.items() if k != 'settings'}
+                     for name, spec in fleet.workload_controllers().items()}
+        digest.update(fabric.compact(templates).encode())
+    return digest.hexdigest()
+
+
 def release(config, name, **extra):
     artifacts = {c: config[c + '_sha'] for c in ('tenon', 'mortise', 'azurevm', 'blip') if c + '_sha' in config}
     # Mortise already pins the complete, self-hashed executor. Other roles
     # need separate install inputs without changing executable SHA-256s.
     assets = dict(config.get('assets') or {})
-    controllers = hashlib.sha256(b''.join((HERE / 'manifests' / f).read_bytes() for f in CONTROLLERS))
+    controllers = controller_digest(bool(assets))
     if assets:
         assets.update(blipInstall=node.install_digest('blip'), workerIdentity='uri')
-        controllers.update(fabric.compact(fleet.health_controller({})).encode())
     assets['tenonInstall'] = node.install_digest('tenon')
-    return resource('ComponentRelease', name, assets=assets, controllers=controllers.hexdigest(), **artifacts, **extra)
+    return resource('ComponentRelease', name, assets=assets, controllers=controllers, **artifacts, **extra)
 
 
 def rollout_api(config, apply):
@@ -360,6 +392,10 @@ def ensure_group(config, name):
         raise ValueError('resource group does not match the requested deployment')
 
 
+def cluster_connection(config):
+    return {k: config[k] for k in ('public_ip', 'server_ca', 'client_ca', 'client_key_id')}
+
+
 def up(args, account):
     for role, pool in args.fleet['pools'].items():
         node.local_size(pool['size'], args.blip_storage if role == 'blip' else 0)
@@ -396,8 +432,7 @@ def up(args, account):
     install_api(config, boot, {caller, *args.admin})
     config.pop('bootstrap_ca', None)
     vault_request(config, 'secrets/tenon-config', {'value': json.dumps(config)})
-    connection = {k: config[k] for k in ('public_ip', 'server_ca', 'client_ca', 'client_key_id')}
-    vault_request(config, 'secrets/tenon-cluster', {'value': json.dumps(connection)})
+    vault_request(config, 'secrets/tenon-cluster', {'value': json.dumps(cluster_connection(config))})
     args.pending.unlink()
     path = admin.kubeconfig(args.vault)
     print(path)
@@ -484,9 +519,14 @@ def release_inputs(args, plane, previous):
     if plane['status']['currentRelease'] == 'bootstrap':
         if plane['status']['phase'] != 'Ready' or plane['status'].get('targetRelease'):
             raise RuntimeError('bootstrap control plane is not Ready')
-        config = node.secret({'vault': args.vault}, 'config')
+        config = node.secret({'vault': args.vault}, 'config').copy()
         if config['rg_id'].lower() != args.rg_id.lower() or config['vault'] != args.vault:
             raise RuntimeError('bootstrap config does not match deployment')
+        capacity = plane['spec'].get('blipCapacity', 0)
+        if capacity != config.get('capacity', 0) or bool(capacity) != ('guest' in config):
+            raise RuntimeError('bootstrap guest settings do not match the control plane')
+        if 'guest' in config:
+            config['assets'] = dict(config.get('assets') or {})
         return config
 
     # Older publishers included an unused Blip binary on control-only
@@ -496,21 +536,35 @@ def release_inputs(args, plane, previous):
     assets.pop('unit_sha', None)
     if not plane['spec'].get('blipCapacity', assets):
         return {}
-    if not assets:
-        raise RuntimeError('missing current Blip guest assets')
+    check_guest_pins(assets)
     return {'assets': assets}
+
+
+def check_guest_pins(assets):
+    # ComponentRelease.assets is unstructured. Check the inputs consumed by
+    # node.blip_assets before selecting a release that workers cannot install.
+    if not {'kernel_sha', 'initramfs_sha', 'cloud-hypervisor_sha'} <= assets.keys() or not (
+            'mortise-rootfs_sha' in assets or 'crane_sha' in assets):
+        raise RuntimeError('missing current Blip guest assets')
+    for key, value in assets.items():
+        if key.endswith('_sha'):
+            node.digest(value)
 
 
 def prepare_guests(config, env, options, dry_run):
     """First release only. Checkpoint blobs before publishing the fabric that references them."""
     guest = config['guest']
-    if config.get('assets') and config.get('execution_image'):
+    if config.get('execution_image'):
+        check_guest_pins(config['assets'])
         return
     subprocess.run(['make', '-C', HERE, 'guest-assets'], check=True)
     paths = fleet.assets(guest_paths(config['pools']['blip']['replicas'], guest['tag']))
     assets = config.setdefault('assets', {})
 
     def upload(name, path):
+        if not dry_run and name in paths:
+            return upload_workspace_blob(name, path, env, *options)
+        # Docker exports are already private temporary files.
         sha = file_digest(path)
         if dry_run:
             log(f'Would upload {name} ({sha[:12]})')
@@ -531,17 +585,20 @@ def prepare_guests(config, env, options, dry_run):
     if 'base' in guest and not vault_request(config, 'secrets/tenon-base'):
         subprocess.run([REPO / 'blip/deploy/agent/build.sh', guest['base']], check=True)
     guest_images(config, paths.get('crane'), upload)
+    check_guest_pins(assets)
     vault_request(config, 'secrets/tenon-config', {'value': json.dumps(config)})
 
 
 def prepare_platform(k, get, config, old, spec, initial):
-    changed = old['spec'].get('controllers') != spec['controllers']
-    if not initial and not changed:
-        return
     kube = Path(k[k.index('--kubeconfig') + 1])
-    if changed:
+    if old['spec'].get('controllers') != spec['controllers']:
+        if controller_digest(bool(config.get('assets'))) != spec['controllers']:
+            raise RuntimeError('controller inputs changed during publication')
         if not initial and config.get('assets'):
             health = get('controller', 'azure-blip-health')
+            if not health or health['metadata'].get('deletionTimestamp'):
+                raise RuntimeError('missing or deleting controller azure-blip-health')
+            fleet.update_workload_scripts(k)
             fleet.install_health(kube, health['spec']['settings']['hosts'])
         for filename in CONTROLLERS:
             admin._kubectl(kube, 'apply', '--validate=false', '-f', str(HERE / 'manifests' / filename))
@@ -577,20 +634,24 @@ def rollout(k, args):
     if initial and active != current:
         selected = get('componentrelease', active)
         if (not selected or selected['metadata'].get('deletionTimestamp') or selected['spec'].get('from') != current
-                or start['status'].get('targetUID', selected['metadata']['uid']) != selected['metadata']['uid']):
+                or start['status'].get('targetRelease') not in (None, active)
+                or start['status'].get('targetUID') not in (None, selected['metadata']['uid'])):
             raise RuntimeError('missing or replaced initial release')
         log(f'Resuming first release {active}')
         if not args.dry_run:
-            wait_release(plane, start['metadata']['uid'], active, args.timeout)
+            wait_release(plane, start['metadata']['uid'], active, selected['metadata']['uid'], args.timeout)
         return
     config = release_inputs(args, start, old['spec'])
     blip = 'guest' in config or 'assets' in config
     env = storage_env()
     options = ('--auth-mode', 'login', '--account-name', args.vault.replace('-', ''))
-    upload = upload_artifacts(config, old['spec'], binaries(blip), env, *options, dry_run=args.dry_run)
+    # Guest checkpoints must never advertise candidate binaries whose upload
+    # is still pending. Leave the bootstrap executable pins in the secret.
+    built = {}
+    upload = upload_artifacts(built, old['spec'], binaries(blip), env, *options, dry_run=args.dry_run)
     if 'guest' in config:
         prepare_guests(config, env, options, args.dry_run)
-    candidate = json.loads(release(config, '', **{'from': current}))
+    candidate = json.loads(release(config | built, '', **{'from': current}))
     spec = candidate['spec']
     # Include the compatibility edge: the same bits may be rolled back to from a different source.
     name = 'r-' + hashlib.sha256(fabric.compact(spec).encode()).hexdigest()[:24]
@@ -600,10 +661,12 @@ def rollout(k, args):
     if start['status'].get('targetRelease') not in (None, name):
         raise RuntimeError('another release is in progress')
     dry = ['--dry-run=server'] if args.dry_run else []
+    release_uid = None
     matches = not initial and all(old['spec'].get(key) == value for key, value in spec.items() if key != 'from')
     if active == current and not args.dry_run and matches:
         log('Artifact digests already match the current release')
         name = current
+        release_uid = old['metadata']['uid']
     else:
         if active == current and start['status']['phase'] != 'Ready':
             raise RuntimeError('control plane is not Ready; check its status before releasing')
@@ -613,6 +676,7 @@ def rollout(k, args):
             if (existing_release['spec'] != spec or meta.get('deletionTimestamp')
                     or start['status'].get('targetUID') not in (None, meta['uid'])):
                 raise RuntimeError(f'conflicting immutable release {name}')
+            release_uid = meta['uid']
         elif active != current:
             raise RuntimeError(f'missing selected release {name}')
         else:
@@ -621,14 +685,26 @@ def rollout(k, args):
             log(f'Publishing {name} compatible from {current}')
             fabric.kubectl(k, 'create', *dry, objects=[candidate])
     if active == current and name != current:
-        if not args.dry_run:
+        def unchanged_plane():
+            latest = plane()
+            if (latest['metadata']['uid'] != start['metadata']['uid'] or latest['spec']['release'] != current
+                    or latest['status']['currentUID'] != start['status']['currentUID']
+                    or latest['status'].get('targetRelease') or latest['status']['phase'] != 'Ready'):
+                raise RuntimeError('control plane changed during publication; release not selected')
+            return latest
+
+        # Check for a concurrent selection before admin writes as well as
+        # fencing the final patch after a potentially long fabric install.
+        if not args.dry_run and (initial or old['spec'].get('controllers') != spec['controllers']):
+            unchanged_plane()
             prepare_platform(k, get, config, old, spec, initial)
-        # Re-read after uploads, then fence the patch against a concurrent rollout or pause.
-        latest = plane()
-        if (latest['metadata']['uid'] != start['metadata']['uid'] or latest['spec']['release'] != current
-                or latest['status']['currentUID'] != start['status']['currentUID']
-                or latest['status'].get('targetRelease') or latest['status']['phase'] != 'Ready'):
-            raise RuntimeError('control plane changed during publication; release not selected')
+        latest = unchanged_plane()
+        if not args.dry_run:
+            live = get('componentrelease', name)
+            if (not live or live['metadata'].get('deletionTimestamp') or live['spec'] != spec
+                    or release_uid not in (None, live['metadata']['uid'])):
+                raise RuntimeError(f'missing or replaced release {name}')
+            release_uid = live['metadata']['uid']
         patch = {'metadata': {'resourceVersion': latest['metadata']['resourceVersion']}, 'spec': {'release': name}}
         log(f'Selecting {name}')
         fabric.kubectl(k, 'patch', 'azurecontrolplane', 'default', '--type=merge', '-p', fabric.compact(patch), *dry)
@@ -636,10 +712,10 @@ def rollout(k, args):
         log('Dry run complete; no blobs uploaded or release activated')
         return
 
-    wait_release(plane, start['metadata']['uid'], name, args.timeout)
+    wait_release(plane, start['metadata']['uid'], name, release_uid, args.timeout)
 
 
-def wait_release(plane, uid, name, timeout):
+def wait_release(plane, uid, name, release_uid, timeout):
     deadline = time.monotonic() + timeout
     previous = None
     while True:
@@ -647,6 +723,9 @@ def wait_release(plane, uid, name, timeout):
         if obj['metadata']['uid'] != uid or obj['spec']['release'] != name:
             raise RuntimeError(f'control plane replaced or {name} superseded')
         status = obj['status']
+        if (status.get('targetRelease') not in (None, name) or status.get('targetUID') not in (None, release_uid)
+                or status['currentRelease'] == name and status['currentUID'] != release_uid):
+            raise RuntimeError(f'{name} replaced during rollout')
         progress = ' '.join(str(status.get(key) or '') for key in ('phase', 'node', 'component', 'message')).strip()
         if progress != previous:
             log(progress)
@@ -854,6 +933,14 @@ def deploy(args, account):
                           rg_id=args.rg_id, defer_grants=False)
             connection = vault(config, admin.caller_oid(), account)
         if connection:
+            # A lost response to the last vault write can strand the temporary
+            # credentials. Only discard the checkpoint for this exact cluster.
+            if args.pending.exists():
+                saved = json.loads(args.pending.read_text())
+                target = saved['target']
+                if (target['rg_id'].lower() == args.rg_id.lower() and target['vault'] == args.vault
+                        and cluster_connection(target | saved['trust']) == json.loads(connection['value'])):
+                    args.pending.unlink()
             log(f'{args.vault} already bootstrapped; refreshing admin access and checking live state')
             print(admin.kubeconfig(args.vault))
             return
