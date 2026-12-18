@@ -33,6 +33,7 @@ use std::time::Duration;
 use tenon_client::{Api, Cached, Client, Config, Informer, Key, Resource};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::{Id, JoinSet};
 
 use crate::controller::Controller;
 
@@ -166,15 +167,18 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     });
     let beat = Duration::from_secs(heartbeat);
     let bin = (!storage_only).then(|| vm::hypervisor(bin));
-    let (startup, progress) = watch::channel(Some("diskpools"));
-    tokio::spawn(host::run(
-        client.clone(),
-        node.clone(),
-        beat,
-        fixed,
-        bin.clone(),
-        progress,
-    ));
+    let (mut loops, progress) = Loops::new();
+    loops.spawn(
+        "heartbeat",
+        host::run(
+            client.clone(),
+            node.clone(),
+            beat,
+            fixed,
+            bin.clone(),
+            progress,
+        ),
+    );
 
     let on_node = format!("{NODE}={node}");
     let pools = Controller::new(Api::new(&client, API_VERSION, "diskpools"), &on_node, &node);
@@ -185,10 +189,12 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let hosts_api = Api::new(&client, API_VERSION, "bliphosts");
     let hosts = Informer::start(hosts_api.clone(), "", "", tx);
     // Each loop reads the cache of the one before it, so all start from a full view.
-    initial_sync(&startup, "diskpools", pools.cache.inf.synced()).await;
-    initial_sync(&startup, "volumes", volumes.cache.inf.synced()).await;
-    initial_sync(&startup, "snapshots", snapshots.cache.inf.synced()).await;
-    initial_sync(&startup, "bliphosts", hosts.synced()).await;
+    loops.sync("diskpools", pools.cache.inf.synced()).await?;
+    loops.sync("volumes", volumes.cache.inf.synced()).await?;
+    loops
+        .sync("snapshots", snapshots.cache.inf.synced())
+        .await?;
+    loops.sync("bliphosts", hosts.synced()).await?;
     let (resync, workers) = (Duration::from_secs(resync), workers as usize);
     // One stalled member probe must leave a worker for the other pools.
     let pool_workers = workers.max(2);
@@ -224,7 +230,6 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     // The VM loop reads the same volume cache that provisions its disks. A
     // storage-only node needs neither VM/interface watches nor the overlay.
     let mut on_host = None;
-    let mut net_task = None;
     let mut wake_vm = None;
     let mut compute = None;
     let inventory = hosts.clone();
@@ -259,20 +264,27 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             }
             // Wait for the first complete projection, not a key grant: the
             // fabric controller needs a Ready host to grant its key.
-            initial_sync(
-                &startup,
-                "blipnodenetworks",
-                grants.wait_for(|p| p.status.is_some()),
-            )
-            .await?;
+            loops
+                .sync("blipnodenetworks", grants.wait_for(|p| p.status.is_some()))
+                .await??;
+            // A lost projection invalidates the network even if other watches are healthy.
+            let mut watch = grants.clone();
+            loops.spawn("blipnodenetworks", async move {
+                while watch.changed().await.is_ok() {}
+            });
             (net::Mode::Fabric(grants.clone()), Some(grants))
         } else {
             (net::Mode::Overlay, None)
         };
-        initial_sync(&startup, "virtualmachines", vms.cache.inf.synced()).await;
-        initial_sync(&startup, "networkinterfaces", ifaces.cache.inf.synced()).await;
+        loops
+            .sync("virtualmachines", vms.cache.inf.synced())
+            .await?;
+        loops
+            .sync("networkinterfaces", ifaces.cache.inf.synced())
+            .await?;
         compute = Some((vms.cache.inf.clone(), ifaces.cache.inf.clone()));
         let identity = guest::Proxy::new(client.clone(), relay, config.servers);
+        loops.spawn("boot cache", boot::sweep_periodically(dir.join("boot")));
         let vm_loop = vm::Vms {
             local: local.clone(),
             dir,
@@ -296,7 +308,7 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             ifaces: ifaces.cache.inf.clone(),
         };
         let network = Arc::new(Notify::new());
-        net_task = Some(tokio::spawn(net.run(network.clone(), resync)));
+        loops.spawn("network", net.run(network.clone(), resync));
         on_host = Some((local.changes(), vms.cache.kick.clone(), network.clone()));
         let iface_loop = iface::Ifaces {
             node: node.clone(),
@@ -311,9 +323,12 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         ifaces
             .cache
             .on_change(vms.cache.kick_matching(vm::Vm::uses_interface));
-        tokio::spawn(ifaces.run(iface_loop, workers, resync, after));
+        loops.spawn(
+            "networkinterfaces",
+            ifaces.run(iface_loop, workers, resync, after),
+        );
         wake_vm = Some(vms.cache.kick_matching(vm::Vm::uses_volume));
-        tokio::spawn(vms.run(vm_loop, workers, resync, vec![]));
+        loops.spawn("virtualmachines", vms.run(vm_loop, workers, resync, vec![]));
     }
     let disks = pools.cache.inf.clone();
     let vols = volumes.cache.inf.clone();
@@ -404,7 +419,7 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     // Host changes in this tenant affect replica placement. Only a local
     // session change invalidates VM reports.
     let replicas = snapshots.cache.kick.clone();
-    tokio::spawn(async move {
+    loops.spawn("bliphosts", async move {
         while let Some(key) = host_changes.recv().await {
             replicas.notify_one();
             if let Some((changed, vms, network)) = &mut on_host {
@@ -415,7 +430,10 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             }
         }
     });
-    tokio::spawn(pools.run(pool_loop, pool_workers, resync, after));
+    loops.spawn(
+        "diskpools",
+        pools.run(pool_loop, pool_workers, resync, after),
+    );
     let captures = snapshots
         .cache
         .kick_matching(|s, (ns, name)| s.metadata.namespace == *ns && capture(s) == name);
@@ -437,41 +455,82 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         descendants(key);
         volume(key);
     });
-    tokio::spawn(volumes.run(volume_loop, workers, resync, vec![]));
+    loops.spawn("volumes", volumes.run(volume_loop, workers, resync, vec![]));
+    loops.spawn(
+        "snapshots",
+        snapshots.run(snapshot_loop, workers, resync, vec![]),
+    );
     let mut term = signal(SignalKind::terminate())?;
-    startup.send_replace(None);
     eprintln!("blip: node {node}: running");
-    tokio::select! {
-        _ = snapshots.run(snapshot_loop, workers, resync, vec![]) => {}
-        _ = term.recv() => {}
-    }
-    // VMs outlive the agent.
-    if let Some(net_task) = net_task {
-        // After block_in_place the network loop can poll a timer before yielding
-        // to cancellation. Join it while the runtime's timer driver is still live.
-        net_task.abort();
-        if let Err(e) = net_task.await
-            && !e.is_cancelled()
-        {
-            return Err(e.into());
-        }
-    }
-    Ok(())
+    loops.run(term.recv()).await
 }
 
-// Keep reporting the blocking watch even if the stream never sends a bookmark.
-async fn initial_sync<T>(
-    startup: &watch::Sender<Option<&'static str>>,
-    resource: &'static str,
-    sync: impl Future<Output = T>,
-) -> T {
-    startup.send_replace(Some(resource));
-    tokio::pin!(sync);
-    tokio::select! {
-        result = &mut sync => result,
-        _ = tokio::time::sleep(Duration::from_secs(5)) => {
-            eprintln!("blip: waiting for initial {resource} watch synchronization");
-            sync.await
+/// A healthy heartbeat must not outlive a failed controller, or vice versa.
+struct Loops {
+    startup: watch::Sender<Option<&'static str>>,
+    tasks: JoinSet<()>,
+    names: HashMap<Id, &'static str>,
+}
+
+impl Loops {
+    fn new() -> (Self, watch::Receiver<Option<&'static str>>) {
+        let (startup, progress) = watch::channel(Some("diskpools"));
+        (
+            Self {
+                startup,
+                tasks: JoinSet::new(),
+                names: HashMap::new(),
+            },
+            progress,
+        )
+    }
+
+    fn spawn(&mut self, name: &'static str, task: impl Future<Output = ()> + Send + 'static) {
+        self.names.insert(self.tasks.spawn(task).id(), name);
+    }
+
+    async fn run(mut self, stop: impl Future) -> Result<(), Box<dyn Error>> {
+        self.startup.send_replace(None);
+        let result = tokio::select! {
+            error = self.failure() => Err(error),
+            _ = stop => Ok(()),
+        };
+        // VMs outlive the agent. The network loop can poll a timer on return from
+        // block_in_place, so join it while the runtime's timer driver is still live.
+        self.tasks.shutdown().await;
+        result
+    }
+
+    async fn failure(&mut self) -> Box<dyn Error> {
+        let exit = self.tasks.join_next_with_id().await;
+        // After takeover the heartbeat and network intentionally stop. Stay
+        // fenced until SIGTERM; restarting would contest the new registration.
+        if host::displaced() {
+            return std::future::pending().await;
+        }
+        match exit.expect("at least the heartbeat is running") {
+            Ok((id, ())) => format!("{} loop exited unexpectedly", self.names[&id]).into(),
+            Err(e) => format!("{} loop failed: {e}", self.names[&e.id()]).into(),
+        }
+    }
+
+    // Keep reporting the blocking watch even if it never sends a bookmark.
+    async fn sync<T>(
+        &mut self,
+        resource: &'static str,
+        sync: impl Future<Output = T>,
+    ) -> Result<T, Box<dyn Error>> {
+        self.startup.send_replace(Some(resource));
+        tokio::pin!(sync);
+        tokio::select! {
+            error = self.failure() => Err(error),
+            result = async {
+                if let Ok(result) = tokio::time::timeout(Duration::from_secs(5), &mut sync).await {
+                    return result;
+                }
+                eprintln!("blip: waiting for initial {resource} watch synchronization");
+                sync.await
+            } => Ok(result),
         }
     }
 }
@@ -647,3 +706,33 @@ pub fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 #[path = "../tests/unit/root.rs"]
 mod tests;
+
+#[cfg(test)]
+mod supervision {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_heartbeat_interrupts_initial_sync() {
+        let (mut loops, progress) = Loops::new();
+        loops.spawn("heartbeat", async { panic!("lost heartbeat") });
+        let error = loops
+            .sync("volumes", std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        assert_eq!(*progress.borrow(), Some("volumes"));
+        assert!(error.to_string().contains("heartbeat loop failed"));
+    }
+
+    #[tokio::test]
+    async fn closed_controller_watch_stops_healthy_siblings() {
+        let (mut loops, _) = Loops::new();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        loops.spawn("heartbeat", async move {
+            let _ = rx.await;
+        });
+        loops.spawn("snapshots", async {});
+        let error = loops.run(std::future::pending::<()>()).await.unwrap_err();
+        assert_eq!(error.to_string(), "snapshots loop exited unexpectedly");
+        assert!(tx.is_closed());
+    }
+}
