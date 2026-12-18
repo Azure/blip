@@ -57,6 +57,10 @@ class IssuerTest(unittest.TestCase):
         self.assertEqual(cert.subject, x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, cn)]))
         self.assertEqual(cert.not_valid_after - cert.not_valid_before, dt.timedelta(days=90, minutes=5))
         ext = cert.extensions.get_extension_for_class
+        self.assertEqual(ext(x509.SubjectKeyIdentifier).value,
+                         x509.SubjectKeyIdentifier.from_public_key(self.key.public_key()))
+        self.assertEqual(ext(x509.AuthorityKeyIdentifier).value,
+                         x509.AuthorityKeyIdentifier.from_issuer_public_key(self.vault.public()))
         self.assertFalse(ext(x509.BasicConstraints).value.ca)
         self.assertTrue(ext(x509.KeyUsage).value.digital_signature)
         self.assertFalse(ext(x509.KeyUsage).value.key_cert_sign)
@@ -91,6 +95,13 @@ class IssuerTest(unittest.TestCase):
                         [x509.UniformResourceIdentifier('urn:tenon:blip:blip-42')])
         for name in ('blip:blip-01', 'blip:blip-1000', 'blip:*', 'mortise:mortise-0'):
             self.assertRaises(ValueError, self.invoke, 'worker', name)
+
+    def test_service_signer_cannot_issue_admin_or_peer_credentials(self):
+        self.invoke('service')
+        self.check_leaf('service', ['azurevm:executor'], 'azurevm:executor', {EKU.CLIENT_AUTH}, [])
+        self.check_leaf('service', ['blip:blip-42'], 'blip:blip-42', {EKU.CLIENT_AUTH}, [])
+        for cn in ('entra:' + OID, 'tenon:coordinator:2', 'tenon:node:@5', 'azurevm:other', 'mortise:mortise-1003'):
+            self.assertRaises(ValueError, self.invoke, 'service', cn)
 
     def test_peer(self):
         self.invoke('peer')

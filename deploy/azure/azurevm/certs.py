@@ -25,16 +25,6 @@ def spki(key):
                                                    serialization.PublicFormat.SubjectPublicKeyInfo))
 
 
-def client(signer, root, cn, domain='client'):
-    key = ec.generate_private_key(ec.SECP256R1())
-    csr = certs.CertificateSigningRequestBuilder().subject_name(certs.Name([])).sign(key, hashes.SHA256())
-    return {
-        'crt': issue(signer, root, domain, csr, [cn]).decode(),
-        'key': key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                 serialization.NoEncryption()).decode(),
-    }
-
-
 def leaf_profile(domain, args):
     if domain == 'server' and len(args) in (2, 5):
         names = [x509.GeneralName('dns_name', API_DNS), x509.GeneralName('dns_name', API_DNS + '.cluster.local')]
@@ -66,12 +56,14 @@ def issue(vault, root, domain, csr=None, args=(), *, admin=False):
     if not ca and (not isinstance(public, ec.EllipticCurvePublicKey)
                    or not isinstance(public.curve, ec.SECP256R1) or not csr.is_signature_valid):
         raise ValueError('expected a signed P-256 CSR')
+    subject_key = spki(public)
+    issuer_key = subject_key if ca else spki(root)
     issuer = subject = x509.Name.build({'common_name': CA_NAMES[domain]})
     extensions = [
         ('basic_constraints', True, {'ca': True, 'path_len_constraint': 0} if ca else {'ca': False}),
         ('key_usage', True, {'key_cert_sign', 'crl_sign'} if ca else {'digital_signature'}),
-        ('key_identifier', False, spki(public).sha1),
-        ('authority_key_identifier', False, {'key_identifier': spki(root).sha1}),
+        ('key_identifier', False, subject_key.sha1),
+        ('authority_key_identifier', False, {'key_identifier': issuer_key.sha1}),
     ]
     if not ca:
         cn, usage, names = leaf_profile(domain, args)
@@ -96,12 +88,13 @@ def issue(vault, root, domain, csr=None, args=(), *, admin=False):
         'version': 'v3', 'serial_number': certs.random_serial_number(), 'signature': alg,
         'issuer': issuer, 'subject': subject,
         'validity': {'not_before': x509.Time('utc_time', start), 'not_after': x509.Time('utc_time', end)},
-        'subject_public_key_info': spki(public),
+        'subject_public_key_info': subject_key,
         'extensions': [{'extn_id': key, 'critical': critical, 'extn_value': value}
                        for key, critical, value in extensions],
     })
-    signature = vault.sign(tbs.dump())
-    root.verify(signature, tbs.dump(), padding.PKCS1v15(), hashes.SHA256())
+    data = tbs.dump()
+    signature = vault.sign(data)
+    root.verify(signature, data, padding.PKCS1v15(), hashes.SHA256())
     cert = x509.Certificate({'tbs_certificate': tbs, 'signature_algorithm': alg, 'signature_value': signature})
     return pem.armor('CERTIFICATE', cert.dump())
 

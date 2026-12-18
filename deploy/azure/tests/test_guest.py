@@ -95,6 +95,59 @@ curl() {
                                                      padding.PKCS1v15(), hashes.SHA256())
         return cert
 
+    def test_one_csr_reply_per_instance_with_distinct_guest_keys(self):
+        self.signers = dict(self.signers, edge=Signer(), worker=Signer())
+        self.config['extension_pool'] = 'internal'
+        for domain in ('edge', 'worker'):
+            signer = self.signers[domain]
+            self.config[domain + '_ca'] = certs.issue(signer, signer.key.public_key(), domain).decode()
+        base = self.root
+        for slot, bootstrap, expected in [
+                (0, True, {'tenon/server': certs.API_DNS, 'tenon/node': 'tenon:node:@0',
+                           'tenon/coordinator': 'tenon:coordinator:1', 'azurevm/client': 'azurevm:executor',
+                           'mortise/client': 'mortise:mortise-1000'}),
+                ('tenon-6', False, {'tenon/server': certs.API_DNS, 'tenon/node': 'tenon:node:@6', 'tenon/edge': 'tenon'}),
+                ('mortise-6', False, {'azurevm/client': 'azurevm:executor', 'mortise/client': 'mortise:mortise-6',
+                                      'mortise/edge': 'mortise-edge', 'mortise/worker': 'mortise-worker'}),
+                ('blip-6', False, {'blip/worker': 'blip:blip-6', 'blip/client': 'blip:blip-6'})]:
+            with self.subTest(slot=slot):
+                self.root = base / str(slot)
+                self.root.mkdir()
+                run = Mock(side_effect=self.run_guest)
+                config = dict(self.config, genesis=bootstrap)
+                files = guest.enrollment_certificates(config, slot, run)
+                run.assert_called_once()
+                self.assertEqual(set(files), {f'etc/{leaf}.crt' for leaf in expected})
+                keys = {leaf: (self.root / f'etc/{leaf}.key').read_bytes() for leaf in expected}
+                self.assertEqual(len(set(keys.values())), len(expected))
+                for leaf, cn in expected.items():
+                    cert = x509.load_pem_x509_certificate(files[f'etc/{leaf}.crt'].encode())
+                    self.assertEqual(cert.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)[0].value, cn)
+                    public = serialization.load_pem_private_key(keys[leaf], None).public_key()
+                    self.assertEqual(public.public_numbers(), cert.public_key().public_numbers())
+                # Recover from losing a signed reply before the file bundle was delivered.
+                guest.enrollment_certificates(config, slot, run)
+                for leaf, pem in keys.items():
+                    self.assertEqual((self.root / f'etc/{leaf}.key').read_bytes(), pem)
+
+    def test_csr_batch_rejects_partial_or_mislabelled_reply_before_signing(self):
+        saved = []
+
+        def truncated(script):
+            saved.extend(self.run_guest(script).splitlines())
+            return saved[0]
+
+        with self.assertRaisesRegex(ValueError, 'CSR response'):
+            guest.enrollment_certificates(self.config, 'mortise-2', truncated)
+        for rows in (saved[::-1], saved * 2, [saved[0], saved[0]]):
+            with self.assertRaisesRegex(ValueError, 'CSR response'):
+                guest.enrollment_certificates(self.config, 'mortise-2', lambda _: '\n'.join(rows))
+        node.cloud.signer.assert_not_called()
+        run = Mock()
+        with self.assertRaisesRegex(ValueError, 'bootstrap voter'):
+            guest.enrollment_certificates(dict(self.config, genesis=True), 'blip-0', run)
+        run.assert_not_called()
+
     def test_seed_zero_and_retry(self):
         # Include a large controller to exercise multi-command delivery.
         src = shutil.copytree(node.HERE, self.root / 'src')

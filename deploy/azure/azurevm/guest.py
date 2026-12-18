@@ -22,6 +22,25 @@ def artifact(component):
     return 'tenon' if component in ('node', 'coordinator') else component
 
 
+def enrollment_certificates(config, slot, run):
+    """Request every leaf for this VM in one invocation of its fenced runner."""
+    role, ordinal = node.slot_id(slot)
+    bootstrap = config.get('genesis')
+    if bootstrap and (role != 'tenon' or ordinal + 1 not in node.VOTERS):
+        raise ValueError('expected a bootstrap voter slot')
+    roles = node.tenon_roles(config, ordinal) if role == 'tenon' else {}
+    if bootstrap or role == 'mortise':
+        member = f'mortise-{1000 + ordinal}' if bootstrap else slot
+        roles['azurevm/client'] = ('service', ['azurevm:executor'])
+        roles['mortise/client'] = ('service', ['mortise:' + member])
+        if not bootstrap and 'extension_pool' in config:
+            roles.update(node.mortise_roles(node.private_ip(slot)))
+    elif role == 'blip':
+        roles['blip/worker'] = ('worker', ['blip:' + slot])
+        roles['blip/client'] = ('service', ['blip:' + slot])
+    return node.certificates(config, roles, run)
+
+
 def fence(instance, sequence, op):
     # Run Command may be delivered after the submitter has lost its lease.
     # Check both the physical VM and the monotonically increasing slot journal.
