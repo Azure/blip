@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 from threading import Barrier, get_ident
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[3]), *sys.path]):
     from blip.deploy import fabric, sandboxes
@@ -58,7 +58,7 @@ class EnrollmentTest(unittest.TestCase):
             else:
                 self.objects[key] = deepcopy(obj)
 
-    def test_batch_reuses_schema_and_gates_grants_on_ready_registrations(self):
+    def test_batch_reuses_schema_and_returns_ready_registrations(self):
         barrier = Barrier(4, timeout=5)
         threads = set()
 
@@ -67,17 +67,12 @@ class EnrollmentTest(unittest.TestCase):
             barrier.wait()
             return uid
 
-        def grant(name, uid):
-            tenant = self.tenants[fabric.HOST_PREFIX + name]
-            self.assertEqual(uid, fabric.host(tenant, name)['uid'])
-
-        callback = Mock(side_effect=grant)
-        live = sandboxes.add_hosts('platform', delegated, self.hosts, grant=callback)
+        live = sandboxes.add_hosts('platform', delegated, self.hosts)
         self.assertEqual(len(threads), 4)
         self.listing.assert_called_once_with('platform', 'tenonresourcedefinitions')
         self.assertEqual(live, {h.name: 'uid-' + fabric.HOST_PREFIX + h.name for h in self.hosts})
-        self.assertCountEqual([c.args for c in callback.call_args_list], live.items())
         for name, uid in live.items():
+            self.assertEqual(uid, fabric.host(self.tenants[fabric.HOST_PREFIX + name], name)['uid'])
             self.assertEqual(self.objects[uid, 'DiskPool', name]['spec']['devices'], [{'sizeGiB': 40}])
         self.write.reset_mock()
         self.assertEqual(sandboxes.add_hosts('platform', str, self.hosts), live)
@@ -89,11 +84,9 @@ class EnrollmentTest(unittest.TestCase):
                 raise RuntimeError('interrupted')
             self.seed(k, objects)
 
-        grant = Mock()
         self.ensure.side_effect = interrupted
         with self.assertRaisesRegex(RuntimeError, 'interrupted'):
-            sandboxes.add_hosts('platform', str, self.hosts[:2], grant=grant)
-        grant.assert_not_called()
+            sandboxes.add_hosts('platform', str, self.hosts[:2])
         first = self.tenants[fabric.HOST_PREFIX + 'host-1']['metadata']
         self.assertNotIn(fabric.INFRA, first.get('labels', {}))
         self.ensure.side_effect = self.seed
@@ -101,13 +94,12 @@ class EnrollmentTest(unittest.TestCase):
         self.assertEqual(live['host-1'], first['uid'])
         for changed in [dict(storage=41), dict(ring='other'), dict(cell=0)]:
             with self.subTest(changed=changed), self.assertRaises(ValueError):
-                sandboxes.add_hosts('platform', str, [replace(self.hosts[0], **changed)], grant=grant)
+                sandboxes.add_hosts('platform', str, [replace(self.hosts[0], **changed)])
         meta = self.tenants[fabric.HOST_PREFIX + 'host-1']['metadata']
         meta['uid'] = 'replacement'
         meta.pop('labels')
         with self.assertRaisesRegex(ValueError, 'host configuration changed'):
-            sandboxes.add_hosts('platform', str, self.hosts[:1], grant=grant)
-        grant.assert_not_called()
+            sandboxes.add_hosts('platform', str, self.hosts[:1])
 
     def test_duplicate_hosts_and_incompatible_definitions_fail_before_registration(self):
         with self.assertRaisesRegex(ValueError, 'duplicate host'):

@@ -2,7 +2,6 @@
 
 from copy import deepcopy
 from pathlib import Path
-import sys
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -10,7 +9,9 @@ from uuid import uuid4
 
 import yaml
 
+import fleet
 from azurevm import cloud, controller, drain, node, operations
+from blip.deploy import fabric
 from tests.test_controller import operation
 
 
@@ -396,20 +397,17 @@ class DrainTest(unittest.TestCase):
         self.assertIn(self.instance, self.host['metadata']['annotations'][drain.DRAIN])
 
     def test_delegation_is_uid_scoped_and_only_the_local_pool_can_be_recreated(self):
-        with patch.object(sys, 'path', [str(AZURE.parents[1]), *sys.path]):
-            from blip.deploy import fabric
-        principal = 'azurevm:executor'
         text = (AZURE / 'manifests/platform.yaml').read_text()
         installed = {obj['kind']: obj for obj in yaml.safe_load_all(text)
                      if obj['metadata']['name'] == ROLE}
         binding = installed['TenonRoleBinding']
         with patch.object(fabric, 'get', return_value=binding), patch.object(fabric, 'ensure') as ensure:
             with self.assertRaises(ValueError):
-                fabric.grant_azure_drain([], 'other', 'customer', principal)
-            with self.assertRaises(ValueError):
-                fabric.grant_azure_drain([], NAME, 'infra', 'other')
+                fleet.grant_drain([], {'other': 'customer'})
+            with patch.dict(binding, subjects=[dict(kind='User', name='other')]), self.assertRaises(ValueError):
+                fleet.grant_drain([], {NAME: 'infra'})
             ensure.assert_not_called()
-            fabric.grant_azure_drain([], NAME, 'infra', principal)
+            fleet.grant_drain([], {NAME: 'infra'})
         role, grant = ensure.call_args.args[1]
         self.assertEqual(grant['subjects'], binding['subjects'])
         scope, = [r for r in role['rules'] if 'use' in r['verbs']]

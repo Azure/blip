@@ -125,6 +125,29 @@ def image(config, crane, upload):
     return tag.rsplit(':', 1)[0] + '@' + digest
 
 
+def grant_drain(k, hosts):
+    # Delegation checks the registration UID, not its name or labels. Never
+    # give the Azure executor an unqualified `use` grant (customer tenants).
+    subjects = [dict(kind='User', name='azurevm:executor')]
+    grants = []
+    for name, uid in hosts.items():
+        fabric.require(re.fullmatch(r'blip-(0|[1-9][0-9]{0,2})', name) and uid, 'expected an Azure Blip slot')
+        key = 'azure-drain-' + name
+        local = dict(apiGroups=['compute.tenon.io'], resourceNames=[name], labelSelector={'matchLabels': {fabric.NODE: name}})
+        rules = [dict(apiGroups=['tenon.io'], resources=['tenontenants'], verbs=['get'], resourceNames=[fabric.HOST_PREFIX + name]),
+                 dict(apiGroups=['tenon.io'], resources=['tenontenants'], verbs=['use'], resourceNames=[uid]),
+                 dict(local, resources=['blipnodenetworks'], verbs=['get']),
+                 dict(local, resources=['bliphosts'], verbs=['get', 'patch']),
+                 dict(local, resources=['diskpools'], verbs=['get', 'create', 'delete'])]
+        grants.append(fabric.resource('TenonRole', key, rules=rules))
+        grants.append(fabric.resource('TenonRoleBinding', key, roleRef={'name': key}, subjects=subjects))
+    for start in range(0, len(grants), 100):
+        controller = fabric.get(k, 'tenonrolebindings', 'azurevm-controller')
+        fabric.require(controller and controller['roleRef']['name'] == 'azurevm-controller'
+                       and controller['subjects'] == subjects, 'unexpected Azure controller binding')
+        fabric.ensure(k, grants[start:start + 100])
+
+
 def install(config, kube):
     k, delegated = fabric.platform(str(kube))
     guest = config['guest']
@@ -144,11 +167,9 @@ def install(config, kube):
         slots.append(sandboxes.Host(name, str(address), node.private_ip(name), ring=f'zone-{n % 3 + 1}',
                                     cell=cell, storage=config['storage_gib']))
 
-    def grant(name, uid):
-        fabric.grant_azure_drain(k, name, uid, 'azurevm:executor')
-
     # Pin both the grants and the isolated allocation to this deployment's slots.
-    hosts = sandboxes.add_hosts(k, delegated, slots, defs=defs, grant=grant)
+    hosts = sandboxes.add_hosts(k, delegated, slots, defs=defs)
+    grant_drain(k, hosts)
     with redirect_stdout(sys.stderr):
         sandboxes.enable(k, delegated, 'mortise-system', isolated=True, cell=0, cidr=guest['cidr'],
                          snapshot='runtime', image=config['execution_image'], hosts=hosts, defs=defs)

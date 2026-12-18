@@ -358,6 +358,63 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(config['execution_image'], 'local/mortise@sha256:' + sha256(b'runtime').hexdigest())
         self.assertEqual(stored['secrets/tenon-base']['value'], 'local/base@sha256:' + sha256(b'base').hexdigest())
 
+    def test_drain_grant_batches_read_back_and_retry_partial_writes(self):
+        binding = dict(metadata={}, roleRef={'name': 'azurevm-controller'}, subjects=[dict(kind='User', name='azurevm:executor')])
+        live = {}
+        interrupt = False
+
+        def kubectl(k, verb, *args, objects=None):
+            if verb == 'get':
+                if args[:2] == ('tenonrolebindings', 'azurevm-controller'):
+                    return json.dumps(binding)
+                return json.dumps({'items': [live[key] for key in args if key in live]})
+            self.assertEqual(verb, 'create')
+            self.assertLessEqual(len(objects), 100)
+            for obj in objects:
+                key = obj['kind'] + '/' + obj['metadata']['name']
+                self.assertNotIn(key, live)
+                live[key] = obj
+                if interrupt and len(live) == 101:
+                    raise RuntimeError('interrupted')
+
+        run = self.enterContext(patch.object(fabric, 'kubectl', side_effect=kubectl))
+        for count, batches in [(1, 1), (100, 2), (1000, 20)]:
+            with self.subTest(count=count):
+                hosts = {f'blip-{n}': f'uid-{n}' for n in range(count)}
+                live.clear()
+                run.reset_mock()
+                fleet.grant_drain([], hosts)
+                self.assertEqual(len(live), 2 * count)
+                # Controller check + inventory per batch, create + readback for missing grants.
+                self.assertEqual(run.call_count, 4 * batches)
+                for name, uid in hosts.items():
+                    role = live['TenonRole/azure-drain-' + name]
+                    self.assertEqual([r['resourceNames'] for r in role['rules'] if 'use' in r['verbs']], [[uid]])
+                run.reset_mock()
+                fleet.grant_drain([], hosts)
+                self.assertEqual(run.call_count, 2 * batches)
+                with self.assertRaisesRegex(ValueError, 'refusing to change'):
+                    fleet.grant_drain([], {name: 'replacement'})
+        live.clear()
+        interrupt = True
+        hosts = {f'blip-{n}': f'uid-{n}' for n in range(100)}
+        with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+            fleet.grant_drain([], hosts)
+        self.assertEqual(len(live), 101)
+        run.reset_mock()
+        fleet.grant_drain([], hosts)
+        self.assertEqual(len(live), 200)
+        self.assertEqual(run.call_count, 6)
+
+    def test_drain_grants_stop_on_controller_change(self):
+        hosts = {f'blip-{n}': f'uid-{n}' for n in range(100)}
+        binding = dict(roleRef={'name': 'azurevm-controller'}, subjects=[dict(kind='User', name='azurevm:executor')])
+        with patch.object(fabric, 'get', side_effect=[binding, dict(binding, subjects=[])]), patch.object(fabric, 'ensure') as ensure:
+            with self.assertRaisesRegex(ValueError, 'controller binding'):
+                fleet.grant_drain([], hosts)
+            ensure.assert_called_once()
+            self.assertEqual(len(ensure.call_args.args[1]), 100)
+
     def test_install_before_pool_launch(self):
         with self.assertRaisesRegex(ValueError, 'three active'):
             self.parse(blip_replicas=2, blip_capacity=3)
@@ -403,7 +460,7 @@ class FleetTest(unittest.TestCase):
         self.enterContext(patch.object(fabric, 'kubectl', tenant))
         self.enterContext(patch.object(fabric, 'ensure'))
         listing = self.enterContext(patch.object(fabric, 'listing', side_effect=replies))
-        grant = self.enterContext(patch.object(fabric, 'grant_azure_drain'))
+        grant = self.enterContext(patch.object(fleet, 'grant_drain'))
         setup = self.enterContext(patch.object(sandboxes, 'install'))
         activate = self.enterContext(patch.object(fabric, 'activate', return_value={}))
         kubectl = self.enterContext(patch.object(admin, '_kubectl'))
@@ -417,8 +474,7 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(pool['resources']['memoryMiB'], 2048)
         self.assertEqual(pool['parkedPerHost'], 2)
         self.assertEqual(pool['boot']['kernel'], {'url': f'file://{node.BOOT_DIR}/kernel', 'sha256': 'a' * 64})
-        self.assertCountEqual([c.args for c in grant.call_args_list], [
-            (k, name, uid, 'azurevm:executor') for name, uid in hosts.items()])
+        grant.assert_called_once_with(k, hosts)
         for n, name in enumerate(hosts):
             host = fabric.host(registered[name], name)
             self.assertEqual(host, dict(name=name, uid=hosts[name], cell=1 + n % 2, ring=f'zone-{1 + n % 3}',
@@ -444,6 +500,11 @@ class FleetTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'network projections'):
             fleet.install(config, 'admin')
         kubectl.assert_not_called()
+        listing.side_effect = [defs]
+        grant.side_effect = RuntimeError('partial grants')
+        with patch.object(sandboxes, 'enable') as enable, self.assertRaisesRegex(RuntimeError, 'partial grants'):
+            fleet.install(config, 'admin')
+        enable.assert_not_called()
 
     def test_controller_can_install_workers_without_reading_secrets(self):
         config = dict(rg_id='rg', vault_id='vault', dns='zone', worker_ca='worker', identity_id='identity',

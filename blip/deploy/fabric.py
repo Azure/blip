@@ -190,25 +190,6 @@ def user_binding(role, user):
     return resource('TenonRoleBinding', key, roleRef={'name': role}, subjects=[{'kind': 'User', 'name': user}])
 
 
-def grant_azure_drain(k, node, uid, principal):
-    # Delegation checks the registration UID, not its name or labels. Never
-    # give the Azure executor an unqualified `use` grant (customer tenants).
-    require(re.fullmatch(r'blip-(0|[1-9][0-9]{0,2})', node) and uid, 'expected an Azure Blip slot')
-    controller = get(k, 'tenonrolebindings', 'azurevm-controller')
-    subjects = [dict(kind='User', name=principal)]
-    require(controller and controller['roleRef']['name'] == 'azurevm-controller' and controller['subjects'] == subjects,
-            'unexpected Azure controller binding')
-    key = 'azure-drain-' + node
-    local = dict(apiGroups=['compute.tenon.io'], resourceNames=[node], labelSelector={'matchLabels': {NODE: node}})
-    rules = [dict(apiGroups=['tenon.io'], resources=['tenontenants'], verbs=['get'], resourceNames=[HOST_PREFIX + node]),
-             dict(apiGroups=['tenon.io'], resources=['tenontenants'], verbs=['use'], resourceNames=[uid]),
-             dict(local, resources=['blipnodenetworks'], verbs=['get']),
-             dict(local, resources=['bliphosts'], verbs=['get', 'patch']),
-             dict(local, resources=['diskpools'], verbs=['get', 'create', 'delete'])]
-    ensure(k, [resource('TenonRole', key, rules=rules),
-               resource('TenonRoleBinding', key, roleRef={'name': key}, subjects=subjects)])
-
-
 def enrollment(k, key):
     obj = get(k, NETWORK, name(key))
     require(obj, f'{key}: not enrolled')

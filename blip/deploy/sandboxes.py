@@ -126,7 +126,7 @@ class Host:
     external_storage: bool = False
 
 
-def add_hosts(k, delegated, hosts, *, defs=None, grant=None):
+def add_hosts(k, delegated, hosts, *, defs=None):
     """Prepare only the supplied hosts, returning their checked infrastructure UIDs."""
     hosts = list(hosts)
     fabric.require(len({fabric.name(h.name) for h in hosts}) == len(hosts), 'duplicate host')
@@ -172,8 +172,6 @@ def add_hosts(k, delegated, hosts, *, defs=None, grant=None):
             obj = json.loads(fabric.kubectl(k, 'replace', '-o', 'json', objects=[obj]))
         uid = fabric.host(obj, h.name)['uid']
         fabric.require(config.items() <= obj['metadata']['annotations'].items(), f'{h.name}: host configuration changed')
-        if grant:
-            grant(h.name, uid)
         return h.name, uid
 
     with ThreadPoolExecutor(max_workers=4) as workers:
