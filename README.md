@@ -10,6 +10,25 @@ Blip provides a Kubernetes-native platform for running workloads in isolated vir
 
 For [Azure deployment](deploy/azure/README.md#deploy-from-the-repo-root), configure `.deploy.env`, run `make bootstrap` once, then `make release` for the first and subsequent releases.
 
+## Development
+
+On Linux, install Rust (1.89 or newer, with rustfmt and Clippy), a C/C++
+toolchain, Make, OpenSSL, curl, jq, kubectl, ShellCheck, Lua 5.4 and Python
+3.11+. Run `make -C deploy/azure venv` and activate the local test dependencies
+with `source deploy/azure/.local/venv/bin/activate`.
+
+- `make build` builds the Rust workspace in `target/`. The static guest shim
+  and Tenon fuzz harness have their own builds.
+- `make check` checks formatting, lint and generated files. Edit controller
+  sources in `controllers/` under each component, then run `make api-docs`
+  to regenerate the bundles and API reference.
+- `make test` runs the workspace tests, including client tests against a local
+  Tenon server, and the Lua and Python suites. `make verify` adds the checks
+  and both local Tenon smoke suites. These commands need no Azure settings.
+
+For performance and fault testing see [Tenon](tenon/README.md#integration-tests),
+[scheduler scale](blip/SCHEDULING.md) and `make -C blip smoke-help`.
+
 ## Contributing
 
 This project welcomes contributions and suggestions.  Most contributions require you to agree to a

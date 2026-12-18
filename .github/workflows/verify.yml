@@ -1,0 +1,16 @@
+name: Verify
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lua5.4 shellcheck
+          make -C deploy/azure venv
+          echo "$PWD/deploy/azure/.local/venv/bin" >> "$GITHUB_PATH"
+      - run: make verify
