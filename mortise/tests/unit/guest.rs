@@ -87,6 +87,10 @@ fn spec() -> Value {
             assert(receipt.id == 'step' and receipt.revision == 4)
             local gone = reads({'stream','logs','ns/log',{uid='u',after=1}})
             assert(gone.code == 410 and gone.next == nil and gone.earliest == 6)
+            -- The job's guest limits must still apply after yielding for I/O.
+            local key = 'x'
+            for i=1,9 do key = key .. key end
+            assert(not pcall(queue, key .. 'x'))
             for i=1,32 do queue('z'..i) end
             queue(k, 600)
             patch('jobs', k, {status={seen=true, cursor=page.next, receipt=receipt}})

@@ -10,6 +10,7 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tenon_client::runtime::{
@@ -18,7 +19,7 @@ use tenon_client::runtime::{
 };
 use tenon_client::{Api, Client, Error, MERGE_PATCH, Meta, SHARDS, Transaction};
 use tokio::runtime::{Builder, Handle};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -340,20 +341,29 @@ struct Definition {
     parsed: Result<Spec, String>,
 }
 
-pub(crate) struct Lua {
-    timings: Option<Timings>,
+struct Interpreter {
+    timings: Option<(String, Timings)>,
     script: Option<Script>,
+    reporter: Option<Reporter>,
+}
+
+/// Writes only the Controller error slots owned by this worker. Fleet runs
+/// its own interpreter and uses the same reporter directly.
+pub(crate) struct Reporter {
     fatal: Option<String>,
     home: u32,
     on_home: bool,
     name: String,
     tenant: String,
-    platform: Option<(Client, watch::Receiver<Status>)>,
+    platform: Client,
+    status: watch::Receiver<Status>,
     rt: Handle,
-    sent: HashMap<u32, (Option<String>, Instant)>,
-    tx: mpsc::UnboundedSender<Vec<u32>>,
-    rx: mpsc::UnboundedReceiver<Vec<u32>>,
+    sent: HashMap<u32, (bool, Instant)>,
+    failed: Arc<AtomicU64>,
 }
+
+// Fleet's existing controller::Lua parameter now receives only the reporter.
+pub(crate) use Reporter as Lua;
 
 async fn control(
     (name, definition, group, reconciles): (String, Arc<Definition>, u64, Arc<Semaphore>),
@@ -384,10 +394,12 @@ async fn control(
     {
         runtime.spec = format!("{}/{}", definition.uid, definition.spec);
         runtime.watches = spec.watches.clone();
-        let reporter = reporter(
-            &runtime,
+        let reporter = Reporter::new(
+            &runtime.rt,
+            runtime.home(),
             (name, tenant, true),
-            Some((client.platform(), status)),
+            &client,
+            status,
         );
         // Keep the fleet event loop out of every tenant's waiting task, just
         // as run_on_home allocates its controller loop only on acquisition.
@@ -428,25 +440,22 @@ fn load_lua(
     client: Client,
     status: watch::Receiver<Status>,
     opts: &Opts,
-) -> Lua {
+) -> Interpreter {
     let script = spec.and_then(|spec| {
         let script = script(&name, spec, opts.memory, opts.timeout, false)?;
         script.host().bind_subresources(&spec.watches, &client);
         runtime.watches = spec.watches.clone();
         Ok(script)
     });
-    let mut lua = reporter(
-        runtime,
-        (name, tenant, on_home),
-        Some((client.platform(), status)),
-    );
+    let mut lua = reporter(runtime, (name, tenant, on_home), Some((&client, status)));
     match script {
         Ok(s) => lua.script = Some(s),
         Err(e) => {
-            if runtime.group & (1 << lua.home) != 0 {
-                eprintln!("mortise: {}: {e}", lua.name);
+            let reporter = lua.reporter.as_mut().expect("platform status");
+            if runtime.group & (1 << reporter.home) != 0 {
+                eprintln!("mortise: {}: {e}", reporter.name);
             }
-            lua.fatal = Some(e);
+            reporter.fatal = Some(e);
         }
     }
     lua
@@ -471,29 +480,30 @@ fn script(
     Script::new(name, &spec.script, host, memory, timeout)
 }
 
+// Guests have timing diagnostics too, but report load through their member
+// lease and have no platform client or Controller status state.
 fn reporter(
     runtime: &Runtime,
     (name, tenant, on_home): (String, String, bool),
-    platform: Option<(Client, watch::Receiver<Status>)>,
-) -> Lua {
-    let (tx, rx) = mpsc::unbounded_channel();
-    Lua {
-        timings: (std::env::var("MORTISE_TIMINGS").as_deref() == Ok("1")).then(Timings::default),
+    platform: Option<(&Client, watch::Receiver<Status>)>,
+) -> Interpreter {
+    Interpreter {
+        timings: (std::env::var("MORTISE_TIMINGS").as_deref() == Ok("1"))
+            .then(|| (name.clone(), Timings::default())),
         script: None,
-        fatal: None,
-        home: runtime.home(),
-        on_home,
-        name,
-        tenant,
-        platform,
-        rt: runtime.rt.clone(),
-        sent: HashMap::new(),
-        tx,
-        rx,
+        reporter: platform.map(|(client, status)| {
+            Reporter::new(
+                &runtime.rt,
+                runtime.home(),
+                (name, tenant, on_home),
+                client,
+                status,
+            )
+        }),
     }
 }
 
-pub(crate) struct Job {
+struct Job {
     budget: Option<usize>,
     yielded: Option<Instant>,
     thread: Thread,
@@ -571,7 +581,7 @@ fn drain(h: &mut Host, q: &mut Effects) {
     q.resync = std::mem::take(&mut h.resync);
 }
 
-impl Program for Lua {
+impl Program for Interpreter {
     type Job = Job;
     const SHARED_CACHE: bool = true;
 
@@ -589,7 +599,8 @@ impl Program for Lua {
             })
         });
         Ok(Job {
-            budget: self.platform.is_none().then_some(0),
+            // Each reconcile starts a fresh byte count under the script's policy.
+            budget: host.budget.map(|_| 0),
             yielded: None,
             thread,
             shard: start.shard,
@@ -613,7 +624,7 @@ impl Program for Lua {
         let start = Instant::now();
         if let Some(at) = job.yielded.take() {
             tenon_client::metrics::observe("mortise_read_wait_duration_seconds", "", start - at);
-            if let Some(t) = &mut self.timings {
+            if let Some((_, t)) = &mut self.timings {
                 t.wait = t.wait.max(start - at);
                 t.reads += 1;
                 if matches!(&reply, Some(Err(e)) if e.code == 409) {
@@ -624,7 +635,7 @@ impl Program for Lua {
         let result = Self::step(script, job, reply, q);
         let end = Instant::now();
         tenon_client::metrics::observe("mortise_lua_execution_duration_seconds", "", end - start);
-        if let Some(t) = &mut self.timings {
+        if let Some((_, t)) = &mut self.timings {
             t.callback(end - start);
         }
         if matches!(result, Ok(Step::Read(_) | Step::Pending)) {
@@ -634,7 +645,7 @@ impl Program for Lua {
     }
 
     fn changed(&mut self, w: usize, s: u32, meta: &Meta, q: &mut Effects) -> Result<(), String> {
-        let timing = self.timings.as_mut().map(|t| (t, Instant::now()));
+        let timing = self.timings.as_mut().map(|(_, t)| (t, Instant::now()));
         let script = self.script.as_ref().unwrap();
         script.host().shard = s;
         let name = script.host().watches[w].clone();
@@ -651,16 +662,18 @@ impl Program for Lua {
     }
 
     fn report(&mut self, held: u64, failing: &HashMap<String, (u32, String)>) {
-        if let Some(t) = &mut self.timings
+        if let Some((name, t)) = &mut self.timings
             && let Some(summary) = t.summary(Instant::now())
         {
-            eprintln!("mortise: {}: held={held:#x} {summary}", self.name);
+            eprintln!("mortise: {name}: held={held:#x} {summary}");
         }
-        self.status(held, failing);
+        if let Some(reporter) = &mut self.reporter {
+            reporter.status(held, failing);
+        }
     }
 }
 
-impl Lua {
+impl Interpreter {
     fn step(
         script: &Script,
         job: &mut Job,
@@ -794,33 +807,71 @@ impl Lua {
             }
         }
     }
+}
+
+impl Reporter {
+    fn new(
+        rt: &Handle,
+        home: u32,
+        (name, tenant, on_home): (String, String, bool),
+        client: &Client,
+        status: watch::Receiver<Status>,
+    ) -> Self {
+        Self {
+            fatal: None,
+            home,
+            on_home,
+            name,
+            tenant,
+            platform: client.platform(),
+            status,
+            rt: rt.clone(),
+            sent: HashMap::new(),
+            failed: Arc::default(),
+        }
+    }
 
     pub(crate) fn status(&mut self, held: u64, failing: &HashMap<String, (u32, String)>) {
-        let Some((client, status)) = &self.platform else {
+        let Some((shards, body)) = self.patch(held, failing) else {
             return;
         };
+        let api = Api::<Obj>::new(&self.platform, API_VERSION, "controllers");
+        let (name, failed) = (self.name.clone(), self.failed.clone());
+        self.rt.spawn(async move {
+            if let Err(e) = api.patch("", &name, MERGE_PATCH, &body).await {
+                if e.code != 409 {
+                    eprintln!("mortise: {name}: writing the status: {e}");
+                }
+                failed.fetch_or(shards, Ordering::Relaxed);
+            }
+        });
+    }
+
+    /// The attempted shards and a merge patch based on one discovery snapshot.
+    fn patch(
+        &mut self,
+        held: u64,
+        failing: &HashMap<String, (u32, String)>,
+    ) -> Option<(u64, Value)> {
         // The sole tenant singleton reporter also clears errors left by a previous
         // sharded spec. A tick can race losing the lease.
         let held = if self.on_home {
             if held & (1 << self.home) == 0 {
-                return;
+                return None;
             }
             u64::MAX
         } else {
             held
         };
-        self.sent.retain(|&s, _| held & (1 << s) != 0);
-        while let Ok(shards) = self.rx.try_recv() {
-            for s in shards {
-                self.sent.remove(&s);
-            }
-        }
-        let status = status.borrow();
+        // Failed writes invalidate suppression for exactly the attempted slots.
+        let trusted = held & !self.failed.swap(0, Ordering::Relaxed);
+        self.sent.retain(|&s, _| trusted & (1 << s) != 0);
+        let status = self.status.borrow();
         let errors = status.errors.as_object();
         if errors.is_none() && self.fatal.is_none() && failing.is_empty() {
-            return;
+            return None;
         }
-        let (mut patch, now) = (Map::new(), Instant::now());
+        let (mut patch, mut shards, now) = (Map::new(), 0u64, Instant::now());
         let mut summaries = self.summaries(failing);
         for s in (0..SHARDS).filter(|&s| held & (1 << s) != 0) {
             let want = summaries.remove(&s);
@@ -835,38 +886,24 @@ impl Lua {
             }
             // At most once per RESEND, unless errors appear or clear: counts of failures that
             // change every second would rewrite the Controller as often.
-            let recent = |(m, t): &(Option<String>, Instant)| {
-                now < *t + RESEND && (*m == want || m.is_some() == want.is_some())
-            };
-            if self.sent.get(&s).is_some_and(recent) {
+            if let Some(&(present, at)) = self.sent.get(&s)
+                && now < at + RESEND
+                && present == want.is_some()
+            {
                 continue;
             }
-            patch.insert(slot, want.clone().map_or(Value::Null, Value::String));
-            self.sent.insert(s, (want, now));
+            shards |= 1 << s;
+            self.sent.insert(s, (want.is_some(), now));
+            patch.insert(slot, want.map_or(Value::Null, Value::String));
         }
         if patch.is_empty() {
-            return;
+            return None;
         }
-        let shards = patch
-            .keys()
-            .filter_map(|k| k.rsplit('/').next()?.parse().ok())
-            .collect();
-        let api = Api::<Obj>::new(client, API_VERSION, "controllers");
-        let (name, tx) = (self.name.clone(), self.tx.clone());
-        let rv = status.rv.clone();
-        self.rt.spawn(async move {
-            let body = json!({"metadata":{"resourceVersion":rv}, "status": {"errors": patch}});
-            if let Err(e) = api.patch("", &name, MERGE_PATCH, &body).await {
-                if e.code != 409 {
-                    eprintln!("mortise: {name}: writing the status: {e}");
-                }
-                let _ = tx.send(shards);
-            }
-        });
+        let mut body = json!({"metadata":{"resourceVersion":status.rv}});
+        body["status"]["errors"] = Value::Object(patch);
+        Some((shards, body))
     }
-}
 
-impl Lua {
     /// The status errors by shard: the first failure and how many others there are.
     fn summaries(&self, failing: &HashMap<String, (u32, String)>) -> HashMap<u32, String> {
         if let Some(f) = &self.fatal {

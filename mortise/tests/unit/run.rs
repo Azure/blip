@@ -300,6 +300,119 @@ fn timings_only_report_busy_or_delayed_intervals_and_conflicts() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn reporter_throttles_changes_but_not_clears_or_new_ownership() {
+    let (client, _, _) = crate::peer::peer().await;
+    let (tx, rx) = watch::channel(Status {
+        rv: "10".into(),
+        errors: json!({"2":"old", "3":"another worker", "t/2":"another instance"}),
+    });
+    let mut reporter = Reporter::new(
+        &Handle::current(),
+        1,
+        ("jobs".into(), String::new(), false),
+        &client,
+        rx,
+    );
+    let held = (1 << 1) | (1 << 2);
+    let mut failing = HashMap::from([
+        ("z".into(), (1, "last".into())),
+        ("a".into(), (1, "first".into())),
+        ("b".into(), (3, "unheld".into())),
+    ]);
+    assert_eq!(
+        reporter.patch(held, &failing),
+        Some((
+            held,
+            json!({
+                "metadata":{"resourceVersion":"10"},
+                "status":{"errors":{"1":"a: first (and 1 more)","2":null}}
+            })
+        ))
+    );
+    tx.send_replace(Status {
+        rv: "11".into(),
+        errors: json!({"1":"a: first (and 1 more)"}),
+    });
+    failing.remove("z");
+    assert!(reporter.patch(held, &failing).is_none());
+    tokio::time::advance(RESEND).await;
+    let (_, body) = reporter.patch(held, &failing).unwrap();
+    assert_eq!(body["status"]["errors"], json!({"1":"a: first"}));
+    let (_, body) = reporter.patch(held, &HashMap::new()).unwrap();
+    assert_eq!(body["status"]["errors"], json!({"1":null}));
+    assert!(reporter.patch(held, &HashMap::new()).is_none());
+    assert!(reporter.patch(0, &HashMap::new()).is_none());
+    assert!(reporter.patch(held, &HashMap::new()).is_some());
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn home_reporter_retries_conflicted_tenant_slots_from_latest_rv() {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::Response;
+
+    let (client, _, mut calls) = crate::peer::peer().await;
+    let snapshot = |rv: &str| Status {
+        rv: rv.into(),
+        errors: json!({"t/63":"old shard", "other/63":"untouched", "7":"platform"}),
+    };
+    let (tx, rx) = watch::channel(snapshot("41"));
+    let mut reporter = Reporter::new(
+        &Handle::current(),
+        7,
+        ("jobs".into(), "t".into(), true),
+        &client.tenant("t"),
+        rx,
+    );
+    reporter.fatal = Some("bad script".into());
+    let failing = HashMap::new();
+    assert!(reporter.patch(1 << 63, &failing).is_none());
+    let test = async {
+        reporter.status(1 << 7, &failing);
+        let (req, reply) = calls.recv().await.unwrap();
+        assert_eq!(req.method(), "PATCH");
+        assert_eq!(
+            req.uri().path(),
+            "/apis/mortise.tenon.io/v1alpha1/controllers/jobs"
+        );
+        assert_eq!(req.headers()["tenon-scope"], "platform");
+        assert_eq!(req.headers()["content-type"], MERGE_PATCH);
+        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "metadata":{"resourceVersion":"41"},
+                "status":{"errors":{"t/7":"bad script", "t/63":null}}
+            })
+        );
+        tx.send_replace(snapshot("42"));
+        assert!(reporter.patch(1 << 7, &failing).is_none());
+        reply
+            .send(
+                Response::builder()
+                    .status(409)
+                    .body(Full::new(Bytes::from_static(b"{}")))
+                    .unwrap(),
+            )
+            .unwrap();
+        loop {
+            tokio::task::yield_now().await;
+            if let Some((_, retry)) = reporter.patch(1 << 7, &failing) {
+                assert_eq!(retry["metadata"]["resourceVersion"], "42");
+                assert_eq!(retry["status"], body["status"]);
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), test)
+        .await
+        .unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod transactions {
     use super::*;
 
@@ -324,7 +437,7 @@ mod transactions {
     }
 
     fn step(script: &Script, job: &mut Job, rows: Option<&mut [Value]>) -> Step {
-        match Lua::step(script, job, rows.map(Ok), &mut Effects::default()) {
+        match Interpreter::step(script, job, rows.map(Ok), &mut Effects::default()) {
             Ok(step) => step,
             Err(Failure::Other(m)) => panic!("{m}"),
             Err(Failure::Request(e)) => panic!("{e}"),
