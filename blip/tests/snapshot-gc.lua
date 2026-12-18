@@ -283,6 +283,27 @@ for _, edge in ipairs({{"volumes", {snapshot=name}}, {"volumes", {}, {[ORIGIN]=u
 end
 assert(standalone() and not live(old))
 
+-- Fixed SHA-256 inputs and digests keep the wire names independent of the
+-- synthetic hashes below. See unit/claim.rs, placement.rs and stripe/dst.rs.
+dofile(dir.."lib/naming.lua")
+do
+  local digests = {
+    ["origin/sandbox/7"] = "68c0abdba31d36a15416e46343f578ae562d9bcd8082e3d851283705792d06c6",
+    ["origin-a/uid-1/9223372036854775807"] = "ca61c2c27c5d5eb1ec6ce0a6ce50064aa9dd457f4cf853c8ad6884451f7b5dcb",
+    ["origin-a/origin-a-tools"] = "d191419b689ac11d7480d45d17f9b3295bd7735df70efaafad851fbfa966face",
+  }
+  function sha256(input) return assert(digests[input], input) end
+  assert(naming.claim("origin", "sandbox", 7) == "sb-68c0abdba31d36a15416e46343f578ae562d9bcd8082e3d8")
+  local last = "sb-ca61c2c27c5d5eb1ec6ce0a6ce50064aa9dd457f4cf853c8"
+  assert(naming.claim("origin-a", "uid-1", math.maxinteger) == last)
+  assert(naming.claim("origin-a", "uid-1", tostring(math.maxinteger)) == last)
+  assert(naming.backing("origin-a", "origin-a-tools") == "save-d191419b689ac11d7480d45d17f9b3295bd7735df70efaaf")
+  assert(naming.volume("sb-box", "root") == "sb-box-root")
+  assert(naming.volume("sb-box", "app-data") == "sb-box.disk-app-data-v.vol")
+  assert(naming.volume("sb-box-app", "data") == "sb-box-app-data")
+  assert(naming.volume("sb-box", "-data-") == "sb-box.disk--data--v.vol")
+end
+
 -- Deterministic test identities; exercise the real name derivation, pin,
 -- cross-tenant admission fence, conflict handling and finalizer ordering.
 local hashes, serial = {}, 0
@@ -304,7 +325,7 @@ local function start()
   dofile(dir.."snapshot-gc.lua")
   assert(init() == "fleet")
 end
-local function backing(p) return "save-"..sha256("customer/"..p.metadata.uid):sub(1, 48) end
+local function backing(p) return naming.backing("customer", p.metadata.uid) end
 local function run() reconcile("customer") end
 db, queued = {}, nil
 start()
@@ -312,12 +333,20 @@ local p = put("customer", SNAP, row("public"))
 local d = put("west", SNAP, disk(backing(p)))
 p.spec.volume, p.metadata.annotations[ATTEMPT] = "writer", "70000"
 p.status = {phase="Ready", origin="west", sizeGiB=1, disk="my-data", backingUID=d.metadata.uid}
-d.spec.volume = "sb-"..sha256("customer/writer/70000"):sub(1, 48)..".disk-my-data-v.vol"
 changed(SNAP, 1, "west", d)
 assert(not queued)
 changed(SNAP, 0, "customer", p)
 assert(queued == "customer")
 p.metadata.annotations[RETIRE] = p.metadata.uid
+-- A name match cannot make a noncanonical or overflowing attempt valid.
+for _, attempt in ipairs({"0", "070000", "+70000", "9223372036854775808"}) do
+  p.metadata.annotations[ATTEMPT] = attempt
+  d.spec.volume = naming.volume(naming.claim("customer", "writer", attempt), "my-data")
+  run()
+  assert(not p.metadata.finalizers and live(d), attempt)
+end
+p.metadata.annotations[ATTEMPT] = "70000"
+d.spec.volume = naming.volume(naming.claim("customer", "writer", 70000), "my-data")
 for _, change in ipairs({{d.status.volumeSource, "uid", "unproven"}, {p.status, "backingUID", "replacement"},
     {p.status, "disk", "root"}, {p.metadata.annotations, ATTEMPT}, {p.metadata.annotations, ATTEMPT, "2"},
     {d.metadata.labels, REPLICA, d.metadata.uid}, {d.metadata.annotations, SAVE},
@@ -395,7 +424,7 @@ dofile(dir.."lib/handoff.lua")
 local function local_copy(tenant, name) return records(tenant, SNAP)["default/"..name] end
 local function capture(host, claim, input, output, serial)
   local parent = input and assert(local_copy(host.uid, input))
-  local volume = claim..(serial == "root" and "-root" or ".disk-my-data-v.vol")
+  local volume = naming.volume(claim, serial)
   local vol = put(host.uid, "volumes", row(volume, uuid()))
   vol.metadata.labels = {[NODE]=host.name}
   vol.spec.snapshot = input
@@ -451,7 +480,7 @@ local function generation(i)
   local offer = {origin="customer", sandbox=writer, name=box, attempt=attempt, destination=host.uid,
     pool="small", class="small", image="gold", disks={}}
   placement.spec = {phase="Closed", offer=offer, saves={}, readyClaimUID="served-"..i}
-  local claim = "sb-"..sha256("customer/"..writer.."/"..attempt):sub(1, 48)
+  local claim = naming.claim("customer", writer, attempt)
   saves[i] = {}
   for j, serial in ipairs({"root", "my-data"}) do
     local p = put("customer", SNAP, row(serial.."-"..i, uuid()))

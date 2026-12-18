@@ -127,11 +127,8 @@ local function instruction(c, input)
 end
 
 local function parent(tx, s)
-  local ref = (s.status or {}).parent
-  if type(ref) ~= "table" or type(ref.name) ~= "string" then return end
-  local k = "default/" .. ref.name
-  local p = tx:get("sandboxes", k)
-  if p and p.metadata.uid == ref.uid and not p.metadata.deletionTimestamp then return control(p), k end
+  local p, k = agent_parent(tx, s)
+  if p then return control(p), k end
 end
 
 local function full(c)
@@ -147,23 +144,6 @@ local function reserve(c, name)
   if not row or (row.busy ~= true and full(c)) then return false end
   row.busy = true
   return true
-end
-
-local function report(tx, s, c)
-  local pc, pk = parent(tx, s)
-  if not pc then return end
-  local name = s.metadata.name
-  local row = find(pc.children, "name", name)
-  if not row or (unsigned(row.reported) and row.reported >= c.turn) then return end
-  row.reported, row.busy = c.turn, c.pending ~= nil or #c.reports > 0
-  -- At most one unread summary per child; the transcript holds full turns.
-  local reports = array({})
-  for _, r in ipairs(pc.reports) do
-    if type(r) ~= "table" or r.child ~= name then reports[#reports + 1] = r end
-  end
-  reports[#reports + 1] = {child = name, uid = s.metadata.uid, turn = c.turn, text = c.result}
-  pc.reports = reports
-  save(tx, pk, pc)
 end
 
 local function steer(origin, name, uid, input)
@@ -336,7 +316,10 @@ local function guest(tenant, destination, name, uid, attempt, input)
     if not c.active then return 200, out end
     c.active, c.cancel, c.requests, c.answers = nil, nil, array({}), array({})
     c.result = short(input.text, 4096) or "Turn ended"
-    report(tx, s, c)
+    local pc, pk = parent(tx, s)
+    if pc and report_child(pc, s.metadata, c.turn, c.result, c.pending ~= nil or #c.reports > 0) then
+      save(tx, pk, pc)
+    end
   elseif op == "close" then
     if not closing then return 409, "sandbox is live" end
     c.ready = false

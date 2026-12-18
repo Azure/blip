@@ -24,7 +24,6 @@ local function commit(tx, origin)
   queue(origin, 1)
 end
 
-local function backing(origin, uid) return "save-" .. sha256(origin .. "/" .. uid):sub(1, 48) end
 local function key_of(o) return NS .. "/" .. o.metadata.name end
 
 local function finalizers(p)
@@ -45,8 +44,7 @@ local function writer_volume(origin, p)
       or not disk or #disk > 20 or not disk:match("^[a-z0-9][a-z0-9-]*$")
       or not attempt or #attempt > 19 or not attempt:match("^[1-9]%d*$")
       or math.type(tonumber(attempt)) ~= "integer" then return end
-  local suffix = disk:match("%-") and ".disk-" .. disk .. "-v.vol" or "-" .. disk
-  return "sb-" .. sha256(origin .. "/" .. spec.volume .. "/" .. attempt):sub(1, 48) .. suffix
+  return naming.volume(naming.claim(origin, spec.volume, attempt), disk)
 end
 
 local function matches(disk, host, st, volume)
@@ -194,7 +192,7 @@ function reconcile(origin)
     local host = fabric.hosts[st.origin]
     local volume = host and fabric.tenants[origin].networks[host.name] and writer_volume(origin, p)
     if volume then
-      local name = backing(origin, m.uid)
+      local name = naming.backing(origin, m.uid)
       local owner = store(host.uid)
       local disk = owner.names[name]
       local other, held = finalizers(p)

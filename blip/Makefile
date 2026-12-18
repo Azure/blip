@@ -2,9 +2,12 @@ include ../rust.mk
 libs_fabric := controllers/lib/inventory.lua
 libs_stripes := controllers/lib/stripes.lua
 libs_fabric-stripes := $(libs_fabric) $(libs_stripes)
-libs_snapshot-gc := $(libs_fabric) controllers/lib/lineage.lua
-libs_scheduler := $(libs_fabric) controllers/lib/capacity.lua controllers/lib/seal.lua controllers/lib/retire.lua controllers/lib/handoff.lua
-libs_agent-control := $(libs_fabric) controllers/lib/seal.lua controllers/transcripts.lua controllers/lib/agent-watch.lua
+libs_naming := controllers/lib/naming.lua
+libs_vm-pools := $(libs_naming)
+libs_snapshot-gc := $(libs_fabric) $(libs_naming) controllers/lib/lineage.lua
+libs_agent := controllers/lib/seal.lua controllers/lib/retire.lua
+libs_scheduler := $(libs_fabric) $(libs_naming) controllers/lib/capacity.lua $(libs_agent) controllers/lib/handoff.lua
+libs_agent-control := $(libs_fabric) $(libs_agent) controllers/transcripts.lua controllers/lib/agent-watch.lua
 include ../controllers.mk
 
 .PHONY: shellcheck test-tools smoke smoke-help placement scale shim mshv
@@ -25,6 +28,7 @@ test-tools: ## Test the Lua controllers
 	lua5.4 tests/inventory.lua
 	lua5.4 tests/capacity.lua
 	lua5.4 tests/scheduler.lua
+	lua5.4 tests/agent-control.lua
 	python3 -B -m unittest test_fabric_storage
 	lua5.4 tests/snapshot-gc.lua
 

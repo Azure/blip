@@ -105,11 +105,6 @@ do
     return {pool = o.pool, disks = o.disks, init = o.init}
   end
 
-  local function claim_name(offer)
-    local id = offer.origin .. "/" .. offer.sandbox .. "/" .. offer.attempt
-    return "sb-" .. sha256(id):sub(1, 48)
-  end
-
   -- These names become transaction keys, including during deletion. Host disk
   -- names are always derived from UIDs, never from the public Snapshot spec.
   local function snapshot_name(s)
@@ -117,8 +112,6 @@ do
     local parts = "." .. s .. "."
     return not parts:match("%.[.-]") and not parts:match("[.-]%.")
   end
-
-  local function backing(origin, uid) return "save-" .. sha256(origin .. "/" .. uid):sub(1, 48) end
 
   -- All names are public until resolution. Validate the whole request before
   -- reserving anything; several disks may clone the same input independently.
@@ -213,7 +206,7 @@ do
         if pinned and pinned[d.name] ~= src.uid then return found, "SnapshotReplaced" end
         req.sources, req.locality = req.sources or {}, req.locality or {}
         req.sources[d.name] = src.uid
-        d.snapshot = backing(work.origin, src.uid)
+        d.snapshot = naming.backing(work.origin, src.uid)
         req.locality[d.snapshot] = src.origin
       end
     end
@@ -225,8 +218,8 @@ do
   local function finish_save(tx, k, saved, previous, disk)
     local spec, st = saved.spec or {}, saved.status or {}
     local source, node = st.volumeSource or {}, st.origin
-    local suffix = disk:match("%-") and ".disk-" .. disk .. "-v.vol" or "-" .. disk
-    if not live(saved) or spec.volume ~= claim_name(previous) .. suffix or not text(saved.metadata.uid)
+    local claim = naming.claim(previous.origin, previous.sandbox, previous.attempt)
+    if not live(saved) or spec.volume ~= naming.volume(claim, disk) or not text(saved.metadata.uid)
         or not text(node) or source.node ~= node or not text(source.uid)
         or source.uid ~= (saved.metadata.annotations or {})["compute.tenon.io/volume-uid"]
         or not uint(st.sizeGiB) or st.sizeGiB == 0 then return false end
@@ -275,7 +268,7 @@ do
         local k, s = work.namespace .. "/" .. name, found[name]
         local old = previous and previous.disks[i]
         local st = s and s.status or {}
-        local id = s and backing(work.origin, s.metadata.uid)
+        local id = s and naming.backing(work.origin, s.metadata.uid)
         if not s and not previous then
           reserve[#reserve + 1] = d
         elseif live(s) and (s.spec or {}).volume == work.uid and st.phase == "Pending"
@@ -378,7 +371,7 @@ do
   end
 
   local function deliver(work, tenant, host, offer, mode, open, pinned)
-    local name = claim_name(offer)
+    local name = naming.claim(offer.origin, offer.sandbox, offer.attempt)
     local k, pk = "default/" .. name, "default/" .. offer.pool
     -- Register before the first read so an event racing a commit reply wakes us.
     if track_claim then track_claim(work, offer.destination, name, host.cell, mode == "Open") end
