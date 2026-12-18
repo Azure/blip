@@ -215,8 +215,7 @@ impl UserData for Transaction {
                     assert!(pool["metadata"]["deletionTimestamp"].is_null());
                     version(pool)
                 } else {
-                    let (_, rv) = t.tx.expected.iter().find(|(k, _)| k == &key).unwrap();
-                    rv.as_str()
+                    t.tx.expected[&key].as_str()
                 };
                 assert!(rv.parse::<u64>().unwrap() > 0);
                 let worker = lua.app_data_ref::<Worker>().unwrap();
@@ -362,7 +361,7 @@ impl Store {
         }
         let mut bump = None;
         for (key @ (r, k), op) in &tx.writes {
-            assert!(tx.seen.contains_key(key) || tx.expected.iter().any(|(item, _)| item == key));
+            assert!(tx.seen.contains_key(key) || tx.expected.contains_key(key));
             if *r == POOL {
                 let (_, name) = tx.seen.keys().find(|(r, _)| *r == ATTEMPT).unwrap();
                 assert!(tx.seen[&(CLAIM, name.clone())].is_none());

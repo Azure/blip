@@ -90,7 +90,7 @@ fn passive_reads_condition_other_writes_but_are_read_only() {
             &mut tx.conds,
             &mut tx.named,
             &tx.tx.seen,
-            vec![],
+            IndexMap::new(),
             BTreeMap::from([((w, "ns/s".into()), op)]),
             "ns/s",
         )
@@ -122,7 +122,7 @@ fn platform_inventory_conditions_reads_but_cannot_be_written() {
             &mut reads,
             &mut HashMap::new(),
             &HashMap::new(),
-            vec![((1, "h".into()), "5".into())],
+            IndexMap::from([((1, "h".into()), "5".into())]),
             BTreeMap::from([((w, "other".into()), Op::Delete)]),
             "",
         )?;
@@ -347,7 +347,7 @@ fn merges_expected_conditions() {
         &mut reads,
         &mut named,
         &HashMap::new(),
-        vec![((0, "ns/p".into()), "5".into())],
+        IndexMap::from([((0, "ns/p".into()), "5".into())]),
         BTreeMap::new(),
         "other",
     )
@@ -363,7 +363,7 @@ fn merges_expected_conditions() {
         &mut reads,
         &mut HashMap::new(),
         &HashMap::new(),
-        vec![((0, "ns/p".into()), "6".into())],
+        IndexMap::from([((0, "ns/p".into()), "6".into())]),
         BTreeMap::new(),
         "other",
     )
@@ -383,7 +383,7 @@ fn merges_expected_conditions() {
         &mut reads,
         &mut HashMap::new(),
         &seen,
-        vec![((0, "ns/p".into()), "7".into())],
+        IndexMap::from([((0, "ns/p".into()), "7".into())]),
         patch(),
         "other",
     )
@@ -399,26 +399,30 @@ fn merges_expected_conditions() {
         &mut Vec::new(),
         &mut HashMap::new(),
         &seen,
-        vec![((0, "ns/p".into()), "8".into())],
+        IndexMap::from([((0, "ns/p".into()), "8".into())]),
         patch(),
         "other",
     )
     .unwrap_err();
     assert!(e.contains("expect ns/p"), "{e}");
+}
 
-    // Two versions for one key cannot both hold: an error.
-    let e = commit_items(
-        &watches,
-        &mut Vec::new(),
-        &mut HashMap::new(),
-        &HashMap::new(),
-        vec![
-            ((0, "ns/p".into()), "7".into()),
-            ((0, "ns/p".into()), "8".into()),
-        ],
-        BTreeMap::new(),
-        "other",
-    )
-    .unwrap_err();
-    assert!(e.contains("expect ns/p"), "{e}");
+#[test]
+fn expectations_reject_conflicts_immediately_and_commit_in_first_seen_order() {
+    let mut tx = txn(vec![watch("a"), watch("b")]);
+    for (w, key, rv) in [(1, "z", "7"), (0, "a", "8"), (1, "z", "7"), (0, "z", "9")] {
+        tx.tx.expect(w, key.into(), rv.into()).unwrap();
+    }
+    let err = tx.tx.expect(1, "z".into(), "8".into()).unwrap_err();
+    assert_eq!(err, "expect z: already expects version 7, not 8");
+    tx.tx.delete(0, "other".into());
+    let (commit, _) = tx.prepare("").unwrap().unwrap();
+    assert_eq!(
+        commit["reads"],
+        json!([
+            {"apiVersion":"v1","resource":"b","name":"z","resourceVersion":"7"},
+            {"apiVersion":"v1","resource":"a","name":"a","resourceVersion":"8"},
+            {"apiVersion":"v1","resource":"a","name":"z","resourceVersion":"9"},
+        ])
+    );
 }

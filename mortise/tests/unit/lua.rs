@@ -252,7 +252,7 @@ fn expects_a_version() {
     s.host().reconciling = true;
     assert_eq!(reconcile(&s, "p"), Ok(true));
     let expected = std::mem::take(&mut s.host().tx.expected);
-    assert_eq!(expected, [((0, "p".to_string()), "7".to_string())]);
+    assert_eq!(expected[&(0, "p".to_string())], "7");
     // Outside a reconcile it is part of the commit, so it fails like a write.
     let s = script("function reconcile(k) end").unwrap();
     let e = s
@@ -275,10 +275,7 @@ fn expects_a_version() {
     let s = script("function reconcile(k) expect('a', k, 7) end").unwrap();
     s.host().reconciling = true;
     assert_eq!(reconcile(&s, "p"), Ok(true));
-    assert_eq!(
-        std::mem::take(&mut s.host().tx.expected),
-        [((0, "p".to_string()), "7".to_string())]
-    );
+    assert_eq!(s.host().tx.expected[&(0, "p".to_string())], "7");
     // A second version for the same key is an error, not silently ignored.
     let s = script(
         r#"

@@ -2,6 +2,7 @@
 //! fixed table of named resources, such as Mortise.
 use crate::controller::Batch;
 use crate::{Api, Client, Error, Key, Resource, Result, SHARD};
+use indexmap::{IndexMap, map::Entry as IndexEntry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, hash_map::Entry};
@@ -575,8 +576,8 @@ pub struct Tx {
     /// By watch and key: the object read, none if absent.
     pub seen: HashMap<(usize, String), Option<Value>>,
     pub writes: BTreeMap<(usize, String), Op>,
-    /// By watch and key: a version to expect, from a read an earlier reconcile made.
-    pub expected: Vec<((usize, String), String)>,
+    /// Versions from earlier reconciles, in first expectation order.
+    pub expected: IndexMap<(usize, String), String>,
 }
 
 impl Tx {
@@ -677,19 +678,19 @@ impl Tx {
         if rv.is_empty() || !rv.bytes().all(|b| b.is_ascii_digit()) {
             return Err("expect: a resourceVersion is a decimal number".into());
         }
-        if let Some((_, old)) = self
-            .expected
-            .iter()
-            .find(|((w2, k2), _)| *w2 == w && *k2 == key)
-        {
-            if *old != rv {
+        match self.expected.entry((w, key)) {
+            IndexEntry::Vacant(entry) => {
+                entry.insert(rv);
+            }
+            IndexEntry::Occupied(entry) if *entry.get() != rv => {
                 return Err(format!(
-                    "expect {key}: already expects version {old}, not {rv}"
+                    "expect {}: already expects version {}, not {rv}",
+                    entry.key().1,
+                    entry.get()
                 ));
             }
-            return Ok(());
+            IndexEntry::Occupied(_) => {}
         }
-        self.expected.push(((w, key), rv));
         Ok(())
     }
 }
@@ -801,7 +802,7 @@ fn commit_items(
     reads: &mut Vec<Value>,
     named: &mut HashMap<(usize, String), usize>,
     seen: &HashMap<(usize, String), Option<Value>>,
-    expected: Vec<((usize, String), String)>,
+    expected: IndexMap<(usize, String), String>,
     ops: BTreeMap<(usize, String), Op>,
     key: &str,
 ) -> Result<(Vec<Value>, Option<usize>), String> {
