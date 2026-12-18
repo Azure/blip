@@ -175,23 +175,13 @@ fn events(out: &mut String) {
     }
 }
 
-/// One bounded request at a time, off the application runtime. Azure releases
-/// replace the executables at these paths without changing the systemd units.
+/// One bounded request at a time, off the application runtime. The monitoring
+/// installer sets the port on each participating service.
 pub fn serve(collect: impl Fn(&mut String) + Send + 'static) -> io::Result<()> {
-    let port = match std::env::var("BLIP_METRICS_PORT") {
-        Ok(port) => port.parse::<u16>().map_err(io::Error::other)?,
-        Err(_) => match std::env::args_os()
-            .next()
-            .as_deref()
-            .and_then(|s| s.to_str())
-        {
-            Some("/opt/tenon/active/tenon-node") => 9411,
-            Some("/opt/tenon/active/tenon-coordinator") => 9412,
-            Some("/opt/tenon/active/mortise") => 9413,
-            Some("/opt/tenon/active/blip") => 9414,
-            _ => return Ok(()),
-        },
+    let Ok(port) = std::env::var("BLIP_METRICS_PORT") else {
+        return Ok(());
     };
+    let port = port.parse::<u16>().map_err(io::Error::other)?;
     let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
         Ok(listener) => listener,
         Err(e) => {
