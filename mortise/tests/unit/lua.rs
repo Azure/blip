@@ -3,8 +3,8 @@ use serde_json::json;
 use tenon_client::{SHARD, runtime::Op};
 
 impl Script {
-    fn resume(&self, t: &Thread, vals: Vec<Option<Value>>, list: bool) -> Result<bool, String> {
-        self.resume_read(t, vals, list, None, None)
+    fn resume(&self, t: &Thread, vals: &[Option<Value>]) -> Result<bool, String> {
+        self.resume_read(t, self.read_args(vals, None)?)
     }
 
     // Lua runs synchronously, outside Tokio time. Expire the active callback
@@ -29,7 +29,7 @@ fn script(source: &str) -> Result<Script, String> {
 
 /// Runs a reconcile of `key` that reads nothing.
 fn reconcile(s: &Script, key: &str) -> Result<bool, String> {
-    s.resume(&s.start()?, vec![Some(key.into())], false)
+    s.resume_read(&s.start()?, key)
 }
 
 #[tokio::test(start_paused = true)]
@@ -212,16 +212,16 @@ fn batched_reads() {
     .unwrap();
     s.host().reconciling = true;
     let t = s.start().unwrap();
-    assert_eq!(s.resume(&t, vec![Some("p".into())], false), Ok(false));
-    let Some(Req::Reads(rs, vals)) = s.host().req.take() else {
-        panic!("no reads")
-    };
-    assert_eq!(rs.iter().map(|r| r.at).collect::<Vec<_>>(), [0, 1, 2]);
-    assert_eq!(vals, [None, None, None]);
+    assert_eq!(s.resume_read(&t, "p"), Ok(false));
+    let mut batch = ReadBatch::with_capacity(3);
+    batch.get(0, "p".into(), true);
+    batch.list(1, "by-owner".into(), vec!["p".into(), 2.into()], true);
+    batch.get(0, "missing".into(), true);
+    assert_eq!(s.host().req.take(), Some(batch));
     let p = json!({"metadata": {"name": "p", "resourceVersion": "5"}, "spec": {"n": 7}});
     let items = json!([{"metadata": {"name": "old"}, "spec": {"n": 2}}]);
     let vals = vec![Some(p), Some(items), None];
-    assert_eq!(s.resume(&t, vals, false), Ok(true));
+    assert_eq!(s.resume(&t, &vals), Ok(true));
     let writes = std::mem::take(&mut s.host().tx.writes);
     match &writes[&(0, "p".to_string())] {
         Op::Patch(p) => {
@@ -395,32 +395,28 @@ fn reads_and_writes() {
     drop(host);
 
     let t = s.start().unwrap();
-    assert_eq!(s.resume(&t, vec![Some("p".into())], false), Ok(false));
-    let Some(Req::Get(ks)) = s.host().req.take() else {
-        panic!("no get")
-    };
-    assert_eq!(ks, [(0, "p".to_string()), (1, "missing".to_string())]);
+    assert_eq!(s.resume_read(&t, "p"), Ok(false));
+    let mut batch = ReadBatch::with_capacity(2);
+    batch.get(0, "p".into(), true);
+    batch.get(1, "missing".into(), true);
+    assert_eq!(s.host().req.take(), Some(batch));
     let p = json!({"metadata": {"name": "p", "resourceVersion": "5", "labels": {SHARD: "3"}},
         "spec": {"n": 7, "l": []}, "status": {"gone": true}});
     let mut host = s.host();
     host.tx.seen.insert((0, "p".into()), Some(p.clone()));
     host.tx.seen.insert((1, "missing".into()), None);
     drop(host);
-    assert_eq!(s.resume(&t, vec![Some(p), None], false), Ok(false));
-    let Some(Req::List(w, q, _)) = s.host().req.take() else {
-        panic!("no list")
-    };
-    assert_eq!(
-        (w, q),
-        (1, json!({"index": "by-owner", "values": ["p", 2]}))
-    );
+    assert_eq!(s.resume(&t, &[Some(p), None]), Ok(false));
+    let mut batch = ReadBatch::with_capacity(1);
+    batch.list(1, "by-owner".into(), vec!["p".into(), 2.into()], true);
+    assert_eq!(s.host().req.take(), Some(batch));
     let old = json!({"metadata": {"name": "old"}, "spec": {"n": 3}});
     s.host()
         .tx
         .seen
         .insert((1, "old".into()), Some(old.clone()));
-    let items = vec![Some(json!({"spec": {"n": 2}})), Some(old)];
-    assert_eq!(s.resume(&t, items, true), Ok(true));
+    let items = json!([{"spec": {"n": 2}},old]);
+    assert_eq!(s.resume(&t, &[Some(items)]), Ok(true));
 
     let mut host = s.host();
     let writes = std::mem::take(&mut host.tx.writes);
@@ -544,11 +540,11 @@ async fn only_explicit_local_intents_reach_the_extension() {
         end
     "#, host, 1 << 20, Duration::from_secs(1)).unwrap();
     script.host().reconciling = true;
-    let resume = |t: &mlua::Thread, vals| script.resume_read(t, vals, false, None, None).unwrap();
-    assert!(resume(
-        &script.start().unwrap(),
-        vec![Some("invalid".into())]
-    ));
+    assert!(
+        script
+            .resume_read(&script.start().unwrap(), "invalid")
+            .unwrap()
+    );
     script.host().tx = Default::default();
     for (status, body, code) in [
         (409, "turn is not active", 409),
@@ -557,7 +553,7 @@ async fn only_explicit_local_intents_reach_the_extension() {
         (200, "", 503),
     ] {
         let thread = script.start().unwrap();
-        assert!(!resume(&thread, vec![Some(code.into())]));
+        assert!(!script.resume_read(&thread, code).unwrap());
         let req = script.host().steer.take().unwrap();
         let api = async {
             let (req, reply) = calls.recv().await.unwrap();
@@ -584,6 +580,6 @@ async fn only_explicit_local_intents_reach_the_extension() {
                 .unwrap();
         };
         let (vals, ()) = tokio::join!(req.send(), api);
-        assert!(resume(&thread, vals));
+        assert!(script.resume(&thread, &vals).unwrap());
     }
 }

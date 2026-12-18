@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tenon_client::runtime::{
-    Discovery, Effects, Failure, KeyQueue, Lease, Membership, Program, Reply, Req, Runtime, Start,
-    Step, discover,
+    Discovery, Effects, Failure, KeyQueue, Lease, Membership, Program, ReadBatch, ReadReply,
+    ReadResults, Runtime, Start, Step, discover,
 };
 use tenon_client::{Api, Client, Error, MERGE_PATCH, Meta, SHARDS, Transaction};
 use tokio::runtime::{Builder, Handle};
@@ -500,7 +500,7 @@ pub(crate) struct Job {
     shard: u32,
     key: String,
     transaction: Option<Box<Transaction>>,
-    req: Option<Req>,
+    req: Option<ReadBatch>,
     io: Option<Box<JobIo>>,
 }
 
@@ -515,10 +515,9 @@ struct JobIo {
 
 type IoFuture = Pin<Box<dyn Future<Output = Result<IoBatch, Failure>> + Send>>;
 
-struct IoBatch {
-    vals: Vec<Option<Value>>,
-    inventory: Option<(usize, usize, Vec<Value>)>,
-    page: Option<(usize, stream::ReadPage)>,
+enum IoBatch {
+    Reads(ReadResults, Option<(usize, stream::ReadPage)>),
+    Steer(Vec<Option<Value>>),
 }
 
 /// One controller thread, reset on the runtime's one-second status tick.
@@ -560,38 +559,6 @@ impl Timings {
             sample.conflicts
         ))
     }
-}
-
-// Move the final list into seen after Lua conversion instead of deep-copying it
-// in gather. Earlier reads (e.g. a pool get before its host list) must finish in
-// this batch so gather applies their updates to seen first and resumes Lua now.
-fn inventory(req: &mut Req, rows: &mut [Value]) -> Option<(usize, usize, Vec<Value>)> {
-    let Req::Reads(parts, vals) = req else {
-        return None;
-    };
-    let part = parts.last_mut()?;
-    let Req::List(w, _, items) = &mut part.req else {
-        return None;
-    };
-    if vals.is_empty()
-        || rows
-            .iter()
-            .any(|row| row["continue"].as_str().is_some_and(|c| !c.is_empty()))
-    {
-        return None;
-    }
-    if let Some(page) = rows
-        .last_mut()?
-        .get_mut("items")
-        .and_then(Value::as_array_mut)
-    {
-        if items.is_empty() {
-            std::mem::swap(items, page);
-        } else {
-            items.append(page);
-        }
-    }
-    (!items.is_empty()).then(|| (part.at, *w, std::mem::take(items)))
 }
 
 fn drain(h: &mut Host, q: &mut Effects) {
@@ -705,14 +672,10 @@ impl Lua {
             // reads[N] is relative to a batch shared with other jobs. When
             // only one list remains, we can identify it without that offset.
             if e.code == 409
-                && let Some(Req::Reads(parts, _)) = &job.req
-                && let [part] = parts.as_slice()
-                && let Req::List(w, query, items) = &part.req
-                && !items.is_empty()
+                && let Some((w, index, count)) = job.req.as_ref().and_then(ReadBatch::listing)
             {
-                let watch = &script.host().watches[*w];
-                let index = &query["index"];
-                e.message += &format!(" (listing {watch} by {index} after {} items)", items.len());
+                let watch = &script.host().watches[w];
+                e.message += &format!(" (listing {watch} by {index:?} after {count} items)");
             }
             e
         })?;
@@ -725,67 +688,69 @@ impl Lua {
                 if let Some(bytes) = &mut job.budget {
                     Host::charge(bytes, serde_json::to_vec(rows).unwrap().len())?;
                 }
-                let mut req = job.req.take().unwrap();
-                let inventory = inventory(&mut req, rows);
-                match tx.gather(req, rows)? {
-                    Reply::Values(vals, list) => Some((vals, list, inventory)),
-                    Reply::More(req) => {
-                        debug_assert!(inventory.is_none());
+                match tx.gather(job.req.take().unwrap(), rows)? {
+                    ReadReply::More(req) => {
                         let items = tx.items(&req);
                         job.req = Some(req);
                         return Ok(Step::Read(items));
                     }
+                    ReadReply::Done(results) => {
+                        if let Some(io) = &mut job.io
+                            && let Some(read) = io.read.take()
+                        {
+                            // Keep the conditioned parent in its slot. Only the matching
+                            // UID may supply its Lua value, even if another slot overlaps.
+                            io.pending = Some(Box::pin(async move {
+                                let parent = results.object(read.at);
+                                let page =
+                                    stream::fetch(&read.api, &read.key, &read.options, parent)
+                                        .await?;
+                                Ok(IoBatch::Reads(results, Some((read.at, page))))
+                            }));
+                            None
+                        } else {
+                            Some(IoBatch::Reads(results, None))
+                        }
+                    }
                 }
             }
         };
-        let mut page = None;
-        if let Some(io) = &mut job.io {
-            if let Some(read) = io.read.take() {
-                // Gather has already installed the object version as a commit
-                // condition. Only the matching UID may supply this slot's page.
-                let (mut vals, _, inventory) = batch.take().unwrap();
-                let parent = vals[read.at].take();
-                io.pending = Some(Box::pin(async move {
-                    let page =
-                        stream::fetch(&read.api, &read.key, &read.options, parent.as_ref()).await?;
-                    Ok(IoBatch {
-                        vals,
-                        inventory,
-                        page: Some((read.at, page)),
-                    })
-                }));
-            }
-            if let Some(future) = &mut io.pending {
-                let Poll::Ready(result) = future.as_mut().poll(&mut Context::from_waker(&io.waker))
-                else {
-                    return Ok(Step::Pending);
-                };
-                io.pending = None;
-                let result = result?;
-                if let Some(bytes) = &mut job.budget {
-                    if let Some((_, stream::ReadPage::Records(p))) = &result.page {
-                        for r in &p.records {
-                            Host::charge(
-                                bytes,
-                                size_of_val(r) + r.headers.to_string().len() + r.payload.len(),
-                            )?;
-                        }
-                    } else if result.page.is_none() {
-                        Host::charge(bytes, serde_json::to_vec(&result.vals).unwrap().len())?;
+        if let Some(io) = &mut job.io
+            && let Some(future) = &mut io.pending
+        {
+            let Poll::Ready(result) = future.as_mut().poll(&mut Context::from_waker(&io.waker))
+            else {
+                return Ok(Step::Pending);
+            };
+            io.pending = None;
+            let result = result?;
+            if let Some(bytes) = &mut job.budget {
+                if let IoBatch::Reads(_, Some((_, stream::ReadPage::Records(p)))) = &result {
+                    for r in &p.records {
+                        Host::charge(
+                            bytes,
+                            size_of_val(r) + r.headers.to_string().len() + r.payload.len(),
+                        )?;
                     }
+                } else if let IoBatch::Steer(vals) = &result {
+                    Host::charge(bytes, serde_json::to_vec(vals).unwrap().len())?;
                 }
-                page = result.page;
-                batch = Some((result.vals, false, result.inventory));
             }
+            batch = Some(result);
         }
-        let (vals, list, inventory) =
-            batch.unwrap_or_else(|| (vec![Some(std::mem::take(&mut job.key).into())], false, None));
+        let args = match batch {
+            Some(IoBatch::Reads(results, page)) => {
+                tx.finish(results, |slots| script.read_args(slots, page))?
+            }
+            Some(IoBatch::Steer(vals)) => script.read_args(&vals, None)?,
+            None => script.read_args(&[Some(std::mem::take(&mut job.key).into())], None)?,
+        };
         let mut h = script.host();
         (h.shard, h.reconciling) = (job.shard, true);
         std::mem::swap(&mut h.budget, &mut job.budget);
         std::mem::swap(&mut h.tx, tx.buffer());
         drop(h);
-        let r = script.resume_read(&job.thread, vals, list, inventory, page);
+        let r = script.resume_read(&job.thread, args);
         let mut h = script.host();
         h.reconciling = false;
         std::mem::swap(&mut h.budget, &mut job.budget);
@@ -804,11 +769,7 @@ impl Lua {
                         .write()
                         .await
                         .ok_or_else(|| "lost lease".to_string())?;
-                    Ok(IoBatch {
-                        vals: request.send().await,
-                        inventory: None,
-                        page: None,
-                    })
+                    Ok(IoBatch::Steer(request.send().await))
                 }));
                 io.waker.wake_by_ref();
                 Ok(Step::Pending)

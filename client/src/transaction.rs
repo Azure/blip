@@ -70,9 +70,62 @@ pub struct Read<'a> {
     cond: bool,
 }
 
+#[derive(Debug, PartialEq)]
 enum Query {
     Get(String),
-    List(Value),
+    // Keep the common get small. Only an index read carries a page accumulator.
+    List(Box<IndexRead>),
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct IndexRead {
+    index: String,
+    values: Value,
+    version: Option<String>,
+    cursor: Option<String>,
+    items: Vec<Value>,
+}
+
+impl IndexRead {
+    // Both a read and a commit name the same set. Only a read has a limit and cursor.
+    fn item(&self, watch: &WatchSpec) -> Value {
+        let mut it = item(watch, "");
+        it["index"] = self.index.as_str().into();
+        if !self.values.is_null() {
+            it["values"] = self.values.clone();
+        }
+        if let Some(rv) = &self.version {
+            it["resourceVersion"] = rv.as_str().into();
+        }
+        it
+    }
+
+    /// Move a page, retaining the first membership version for all remaining requests.
+    fn page(&mut self, row: &mut Value) -> bool {
+        if let Some(page) = row.get_mut("items").and_then(Value::as_array_mut) {
+            if self.items.is_empty() {
+                std::mem::swap(&mut self.items, page);
+            } else {
+                self.items.append(page);
+            }
+        }
+        self.version.get_or_insert_with(|| read_rv(row));
+        self.cursor = row["continue"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned);
+        self.cursor.is_some()
+    }
+}
+
+impl Query {
+    fn list(index: String, values: Value) -> Self {
+        Self::List(Box::new(IndexRead {
+            index,
+            values,
+            ..Default::default()
+        }))
+    }
 }
 
 impl<'a> Read<'a> {
@@ -89,7 +142,7 @@ impl<'a> Read<'a> {
     pub fn list<T>(api: &'a Api<T>, index: &str, values: impl Serialize) -> Self {
         let query = serde_json::to_value(values)
             .map_err(invalid)
-            .map(|values| Query::List(json!({"index":index, "values":values})));
+            .map(|values| Query::list(index.into(), values));
         Self {
             client: &api.client,
             version: &api.api_version,
@@ -165,12 +218,14 @@ impl Transaction {
     }
 
     pub async fn get<T: Resource>(&mut self, api: &Api<T>, key: &Key) -> Result<Option<T>> {
-        let mut v = self.reads([Read::get(api, key)]).await?;
-        v.pop()
-            .flatten()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(invalid)
+        let results = self.read_batch([Read::get(api, key)]).await?;
+        self.finish(results, |slots| {
+            slots[0]
+                .as_ref()
+                .map(T::deserialize)
+                .transpose()
+                .map_err(invalid)
+        })
     }
 
     /// All objects under `values` in a declared index, across namespaces and pages.
@@ -180,8 +235,10 @@ impl Transaction {
         index: &str,
         values: impl Serialize,
     ) -> Result<Vec<T>> {
-        let mut v = self.reads([Read::list(api, index, values)]).await?;
-        serde_json::from_value(v.pop().flatten().unwrap_or_default()).map_err(invalid)
+        let results = self.read_batch([Read::list(api, index, values)]).await?;
+        self.finish(results, |slots| {
+            Vec::deserialize(slots[0].as_ref().expect("a list")).map_err(invalid)
+        })
     }
 
     /// Read together, returning one value per request, in order: a get's object
@@ -190,28 +247,29 @@ impl Transaction {
         &mut self,
         reads: impl IntoIterator<Item = Read<'a>>,
     ) -> Result<Vec<Option<Value>>> {
-        let mut parts = Vec::new();
+        let results = self.read_batch(reads).await?;
+        // The caller owns mutable JSON, independent of the originals retained for writes.
+        Ok(self.finish(results, <[_]>::to_vec))
+    }
+
+    async fn read_batch<'a>(
+        &mut self,
+        reads: impl IntoIterator<Item = Read<'a>>,
+    ) -> Result<ReadResults> {
+        let reads = reads.into_iter();
+        let mut batch = ReadBatch::with_capacity(reads.size_hint().0.min(MAX_TXN));
         for r in reads {
+            if batch.pending.len() == MAX_TXN {
+                return Err(invalid(format!("at most {MAX_TXN} reads")));
+            }
             let w = self.index(r.client, r.version, r.resource)?;
-            let req = match r.query? {
-                Query::Get(k) => Req::Get(vec![(w, k)]),
-                Query::List(q) => Req::List(w, q, vec![]),
-            };
-            parts.push(Part {
-                at: parts.len(),
-                req,
-                cond: r.cond,
-            });
+            batch.push(w, r.query?, r.cond);
         }
-        if parts.len() > MAX_TXN {
-            return Err(invalid(format!("at most {MAX_TXN} reads")));
+        if batch.pending.is_empty() {
+            return Ok(batch.results);
         }
-        let mut vals = vec![None; parts.len()];
-        while !parts.is_empty() {
-            let items: Vec<_> = parts
-                .iter()
-                .flat_map(|r| read_items(&self.watches, &r.req))
-                .collect();
+        loop {
+            let items = self.items(&batch);
             let mut rows = match &self.batch {
                 Some(batch) => batch.read(items).await?,
                 None => {
@@ -223,18 +281,11 @@ impl Transaction {
                     rows
                 }
             };
-            parts = gather_reads(
-                &self.watches,
-                &mut self.conds,
-                &mut self.named,
-                &mut self.tx.seen,
-                parts,
-                &mut rows,
-                &mut vals,
-            )
-            .map_err(invalid)?;
+            match self.gather(batch, &mut rows).map_err(invalid)? {
+                ReadReply::More(next) => batch = next,
+                ReadReply::Done(results) => return Ok(results),
+            }
         }
-        Ok(vals)
     }
 
     pub fn create<T: Resource>(&mut self, api: &Api<T>, obj: &T) -> Result<()> {
@@ -307,69 +358,109 @@ impl Transaction {
     }
 
     #[doc(hidden)]
-    pub fn items(&self, req: &Req) -> Vec<Value> {
-        read_items(&self.watches, req)
+    pub fn items(&self, batch: &ReadBatch) -> Vec<Value> {
+        batch
+            .pending
+            .iter()
+            .map(|op| {
+                let watch = &self.watches[op.watch];
+                match &op.query {
+                    Query::Get(key) => item(watch, key),
+                    Query::List(list) => {
+                        let mut it = list.item(watch);
+                        it["limit"] = PAGE.into();
+                        if let Some(c) = &list.cursor {
+                            it["continue"] = c.as_str().into();
+                        }
+                        it
+                    }
+                }
+            })
+            .collect()
     }
 
+    /// One row per outstanding operation. Only unfinished lists survive to the next round.
     #[doc(hidden)]
-    pub fn gather(&mut self, req: Req, reads: &mut [Value]) -> Result<Reply, String> {
-        // What it read is a condition of its commit. A list may have more pages. A get or a list
-        // is one batch of reads, like a `reads` call, but a list resumes with one table.
-        let (subs, mut vals, list) = match req {
-            Req::Get(ks) if ks.len() == reads.len() => {
-                let subs = ks
-                    .into_iter()
-                    .enumerate()
-                    .map(|(at, (w, k))| Part {
-                        at,
-                        req: Req::Get(vec![(w, k)]),
-                        cond: true,
-                    })
-                    .collect::<Vec<_>>();
-                let vals = vec![None; subs.len()];
-                (subs, vals, false)
-            }
-            Req::List(w, q, items) if reads.len() == 1 => {
-                let read = Part {
-                    at: 0,
-                    req: Req::List(w, q, items),
-                    cond: true,
-                };
-                (vec![read], Vec::new(), true)
-            }
-            Req::Reads(subs, vals) => {
-                // A list call's pages carry no values until it completes.
-                let list = vals.is_empty();
-                if list && reads.len() != 1 {
-                    return Err("read: a short reply".into());
+    pub fn gather(
+        &mut self,
+        mut batch: ReadBatch,
+        rows: &mut [Value],
+    ) -> Result<ReadReply, String> {
+        if rows.len() != batch.pending.len() {
+            return Err(format!(
+                "read: a short reply: {} for {} items",
+                rows.len(),
+                batch.pending.len()
+            ));
+        }
+        let mut rows = rows.iter_mut();
+        let results = &mut batch.results;
+        batch.pending.retain_mut(|op| {
+            let row = rows.next().unwrap();
+            let (w, at) = (op.watch, op.at);
+            let watch = &self.watches[w];
+            let key = match &mut op.query {
+                Query::Get(key) => {
+                    if op.cond
+                        && let Entry::Vacant(entry) = self.named.entry((w, key.clone()))
+                    {
+                        entry.insert(self.conds.len());
+                        let mut c = item(watch, key);
+                        c["resourceVersion"] = read_rv(row).into();
+                        self.conds.push(c);
+                    }
+                    results.slots[at] = row.get_mut("object").map(Value::take);
+                    Some(std::mem::take(key))
                 }
-                (subs, vals, list)
-            }
-            _ => {
-                return Err("read: a short reply".into());
-            }
-        };
-        let g = gather_reads(
-            &self.watches,
-            &mut self.conds,
-            &mut self.named,
-            &mut self.tx.seen,
-            subs,
-            reads,
-            &mut vals,
-        );
-        match g {
-            Err(m) => Err(m),
-            Ok(next) if next.is_empty() => Ok(Reply::Values(vals, list)),
-            Ok(next) => Ok(Reply::More(Req::Reads(next, vals))),
+                Query::List(list) => {
+                    if list.page(row) {
+                        return true;
+                    }
+                    if op.cond {
+                        let c = list.item(watch);
+                        if !self.conds.contains(&c) {
+                            self.conds.push(c);
+                        }
+                    }
+                    results.slots[at] = Some(Value::Array(std::mem::take(&mut list.items)));
+                    None
+                }
+            };
+            results.completed.push(Original { at, watch: w, key });
+            false
+        });
+        if batch.pending.is_empty() {
+            Ok(ReadReply::Done(batch.results))
+        } else {
+            Ok(ReadReply::More(batch))
         }
     }
-}
 
-#[doc(hidden)]
-pub enum Reply {
-    More(Req),
-    Values(Vec<Option<Value>>, bool),
+    /// Convert in request order, then move the originals into the write buffer before
+    /// the caller can edit the returned objects or issue another read.
+    #[doc(hidden)]
+    pub fn finish<T>(
+        &mut self,
+        mut results: ReadResults,
+        convert: impl FnOnce(&[Option<Value>]) -> T,
+    ) -> T {
+        let output = convert(&results.slots);
+        let seen = &mut self.tx.seen;
+        for Original { at, watch, key } in results.completed {
+            let value = results.slots[at].take();
+            if let Some(key) = key {
+                seen.insert((watch, key), value);
+            } else if let Some(Value::Array(items)) = value {
+                seen.reserve(items.len());
+                for obj in items {
+                    let md = |field: &str| obj["metadata"][field].as_str().unwrap_or_default();
+                    let key = key_of(md("namespace"), md("name"));
+                    seen.insert((watch, key), Some(obj));
+                }
+            }
+        }
+        output
+    }
 }
 
 pub enum Op {
@@ -379,26 +470,89 @@ pub enum Op {
     Delete,
 }
 
-/// The read a reconcile waits for.
-pub enum Req {
-    /// Objects by watch and key.
-    Get(Vec<(usize, String)>),
-    /// The objects of watch `w` in the value set of an index, a page at a time: the query
-    /// (`index` and `values`, then the set's `resourceVersion` and the next page's `continue`)
-    /// and the objects read so far.
-    List(usize, Value, Vec<Value>),
-    /// Several reads as one transaction: each fills its place in the values the reconcile
-    /// resumes with, and a list with more pages is read again before that.
-    Reads(Vec<Part>, Vec<Option<Value>>),
+/// Each get or list occupies exactly one result slot, including absent gets and empty lists.
+#[derive(Debug, PartialEq)]
+pub struct ReadBatch {
+    pending: Vec<ReadOp>,
+    results: ReadResults,
 }
 
-/// One read of a `reads` call: where its value goes, and what to read.
-pub struct Part {
-    pub at: usize,
-    pub req: Req,
-    /// Whether what it reads is a condition of the reconcile's commit. A `peek` is not: it is
-    /// how a reconcile finds a candidate, and only what it then writes is conditioned on.
-    pub cond: bool,
+#[derive(Debug, PartialEq)]
+struct ReadOp {
+    at: usize,
+    watch: usize,
+    query: Query,
+    cond: bool,
+}
+
+impl ReadBatch {
+    pub fn with_capacity(n: usize) -> Self {
+        Self {
+            pending: Vec::with_capacity(n),
+            results: ReadResults {
+                slots: Vec::with_capacity(n),
+                completed: Vec::with_capacity(n),
+            },
+        }
+    }
+
+    fn push(&mut self, watch: usize, query: Query, cond: bool) {
+        let at = self.results.slots.len();
+        self.results.slots.push(None);
+        self.pending.push(ReadOp {
+            at,
+            watch,
+            query,
+            cond,
+        });
+    }
+
+    pub fn get(&mut self, watch: usize, key: String, cond: bool) {
+        self.push(watch, Query::Get(key), cond);
+    }
+
+    pub fn list(&mut self, watch: usize, index: String, values: Vec<Value>, cond: bool) {
+        self.push(watch, Query::list(index, values.into()), cond);
+    }
+
+    /// Diagnose a conflict if a single partially read list is outstanding.
+    pub fn listing(&self) -> Option<(usize, &str, usize)> {
+        let [op] = self.pending.as_slice() else {
+            return None;
+        };
+        let Query::List(list) = &op.query else {
+            return None;
+        };
+        (!list.items.is_empty()).then_some((op.watch, &list.index, list.items.len()))
+    }
+}
+
+pub enum ReadReply {
+    More(ReadBatch),
+    Done(ReadResults),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ReadResults {
+    slots: Vec<Option<Value>>,
+    // Overlapping reads update seen in completion order, even if an earlier
+    // slot needed more pages and thus finished after a later one.
+    completed: Vec<Original>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Original {
+    at: usize,
+    watch: usize,
+    /// A get uses the requested key even if absent. Lists use each object's metadata.
+    key: Option<String>,
+}
+
+impl ReadResults {
+    /// Borrow a stream's parent while fetching its records before conversion.
+    pub fn object(&self, at: usize) -> Option<&Value> {
+        self.slots[at].as_ref()
+    }
 }
 
 /// What a reconcile read, and the writes it buffered.
@@ -607,85 +761,6 @@ fn read_rv(r: &Value) -> String {
     r["resourceVersion"].as_str().unwrap_or("0").to_string()
 }
 
-/// Fills the values of a `reads` reply: each item's value, its condition and the objects it saw,
-/// and the items with a page left to read. A short reply is an error. Parts are gets or lists,
-/// not nested batches.
-fn gather_reads(
-    watches: &[WatchSpec],
-    conds: &mut Vec<Value>,
-    named: &mut HashMap<(usize, String), usize>,
-    seen: &mut HashMap<(usize, String), Option<Value>>,
-    subs: Vec<Part>,
-    reads: &mut [Value],
-    vals: &mut Vec<Option<Value>>,
-) -> Result<Vec<Part>, String> {
-    // A list call has no value slots until it completes; a get or reads has one per item.
-    let list = vals.is_empty();
-    // A batch reads one item per entry: a `get` has one key.
-    if reads.len() != subs.len() {
-        return Err(format!(
-            "read: a short reply: {} for {} items",
-            reads.len(),
-            subs.len()
-        ));
-    }
-    let (mut next, mut off) = (Vec::new(), 0);
-    for r in subs {
-        let Part { at, req, cond } = r;
-        match req {
-            Req::Get(ks) => {
-                let (w, k) = ks.into_iter().next().expect("one key a read");
-                let reply = &mut reads[off];
-                off += 1;
-                if cond && let Entry::Vacant(entry) = named.entry((w, k.clone())) {
-                    entry.insert(conds.len());
-                    let mut c = item(&watches[w], &k);
-                    c["resourceVersion"] = read_rv(reply).into();
-                    conds.push(c);
-                }
-                let o = reply.get_mut("object").map(Value::take);
-                seen.insert((w, k), o.clone());
-                vals[at] = o;
-            }
-            Req::List(w, mut q, mut items) => {
-                let reply = &mut reads[off];
-                off += 1;
-                if let Some(a) = reply.get_mut("items").and_then(Value::as_array_mut) {
-                    items.append(a);
-                }
-                if q.get("resourceVersion").is_none() {
-                    q["resourceVersion"] = read_rv(reply).into();
-                }
-                if let Some(c) = reply["continue"].as_str().filter(|c| !c.is_empty()) {
-                    q["continue"] = c.into();
-                    let req = Req::List(w, q, items);
-                    next.push(Part { at, req, cond });
-                    continue;
-                }
-                if cond {
-                    let mut c = item(&watches[w], "");
-                    q["continue"] = Value::Null;
-                    merge(&mut c, &q);
-                    if !conds.contains(&c) {
-                        conds.push(c);
-                    }
-                }
-                for o in &items {
-                    let md = |f: &str| o["metadata"][f].as_str().unwrap_or_default();
-                    let k = key_of(md("namespace"), md("name"));
-                    seen.insert((w, k), Some(o.clone()));
-                }
-                match list {
-                    true => *vals = items.into_iter().map(Some).collect(),
-                    false => vals[at] = Some(Value::Array(items)),
-                }
-            }
-            Req::Reads(..) => unreachable!("a batch of gets and lists"),
-        }
-    }
-    Ok(next)
-}
-
 /// A transaction item naming watch `w`'s resource, and object `key` of it unless empty.
 fn item(w: &WatchSpec, key: &str) -> Value {
     let mut it = json!({"apiVersion": w.api_version, "resource": w.resource});
@@ -779,23 +854,6 @@ fn commit_items(
         writes.push(it);
     }
     Ok((writes, own))
-}
-
-/// The transaction items of a read: a get's objects, or a list's query.
-fn read_items(watches: &[WatchSpec], req: &Req) -> Vec<Value> {
-    match req {
-        Req::Get(ks) => ks.iter().map(|(w, k)| item(&watches[*w], k)).collect(),
-        Req::List(w, q, _) => {
-            let mut it = item(&watches[*w], "");
-            merge(&mut it, q);
-            it["limit"] = PAGE.into();
-            vec![it]
-        }
-        Req::Reads(rs, _) => rs
-            .iter()
-            .flat_map(|r| read_items(watches, &r.req))
-            .collect(),
-    }
 }
 
 #[cfg(test)]

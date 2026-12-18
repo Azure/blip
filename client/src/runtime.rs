@@ -9,7 +9,7 @@ pub use crate::election::Membership;
 use crate::election::hash;
 use crate::queue::{Done, Recovery, WorkQueue, fail, message};
 use crate::transaction::{MAX_TXN, SLOW, WatchSpec as Watch, key_of, transaction};
-pub use crate::transaction::{Op, Part, Reply, Req, Tx, WatchSpec};
+pub use crate::transaction::{Op, ReadBatch, ReadReply, ReadResults, Tx, WatchSpec};
 use crate::{Api, Client, Error, Meta, SHARD, SHARDS, Scope, Transaction};
 pub(crate) use feed::Feeds;
 use feed::{Position, Subscriber, Subscription};

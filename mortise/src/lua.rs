@@ -18,7 +18,7 @@ use serde_json::Value;
 use tenon_client::rfc3339;
 use tenon_client::{
     Api, Client, Key, Meta,
-    runtime::{Part as Read, Req, Tx, WatchSpec},
+    runtime::{ReadBatch, Tx, WatchSpec},
     stream::Read as RecordRead,
 };
 
@@ -111,7 +111,7 @@ pub struct Host {
     pub tx: Tx,
     /// Guest transaction buffers live outside Lua's own memory limit.
     pub budget: Option<usize>,
-    pub req: Option<Req>,
+    pub req: Option<ReadBatch>,
     pub streams: Vec<(usize, WatchSpec, Api<Obj>)>,
     pub stream: Option<StreamRead>,
     pub sandboxes: Vec<(WatchSpec, Client)>,
@@ -304,52 +304,29 @@ impl Script {
         t.map_err(|e| message(&self.name, &e))
     }
 
-    /// Resumes a reconcile with `vals` (nil for none), or with them as one list. Returns whether
-    /// it returned; if not, it waits for the read in `host().req`.
-    pub fn resume_read(
+    /// Each slot becomes one Lua argument, including a nil for every absent get.
+    /// Borrow the originals only for conversion; the client retains them for writes.
+    pub fn read_args(
         &self,
-        t: &Thread,
-        vals: Vec<Option<Value>>,
-        list: bool,
-        inventory: Option<(usize, usize, Vec<Value>)>,
-        page: Option<(usize, stream::ReadPage)>,
-    ) -> Result<bool, String> {
+        slots: &[Option<Value>],
+        mut page: Option<(usize, stream::ReadPage)>,
+    ) -> Result<MultiValue, String> {
         let e = |e: mlua::Error| message(&self.name, &e);
-        let lv = |v: &Option<Value>| match v {
-            Some(v) => self.lua.to_value_with(v, OPTS),
-            None => Ok(Lv::Nil),
-        };
-        let mut vals: Vec<Lv> = vals
-            .iter()
-            .map(lv)
-            .collect::<mlua::Result<_>>()
-            .map_err(e)?;
-        if let Some((at, page)) = page {
-            vals[at] = stream::value(&self.lua, page).map_err(e)?;
+        let mut args = MultiValue::with_capacity(slots.len());
+        for (i, slot) in slots.iter().enumerate() {
+            let arg = match page.take_if(|(at, _)| *at == i) {
+                Some((_, page)) => stream::value(&self.lua, page),
+                None => self.lua.to_value_with(slot, OPTS),
+            };
+            args.push_back(arg.map_err(e)?);
         }
-        if let Some((at, w, items)) = inventory {
-            vals[at] = self.lua.to_value_with(&items, OPTS).map_err(e)?;
-            // Preserve the original objects for patch comparison and version checks,
-            // independent of any changes the script makes to its tables.
-            let mut h = self.host();
-            h.tx.seen.reserve(items.len());
-            for o in items {
-                let md = |f: &str| o["metadata"][f].as_str().unwrap_or_default();
-                let key = match (md("namespace"), md("name")) {
-                    ("", name) => name.to_string(),
-                    (ns, name) => format!("{ns}/{name}"),
-                };
-                h.tx.seen.insert((w, key), Some(o));
-            }
-        }
-        let args = match list {
-            true => MultiValue::from_vec(vec![Lv::Table(
-                self.lua.create_sequence_from(vals).map_err(e)?,
-            )]),
-            false => MultiValue::from_vec(vals),
-        };
+        Ok(args)
+    }
+
+    /// Resume after the client has registered the originals. A nested call may yield again.
+    pub fn resume_read(&self, t: &Thread, args: impl IntoLuaMulti) -> Result<bool, String> {
         self.budget.reset();
-        t.resume::<()>(args).map_err(e)?;
+        t.resume::<()>(args).map_err(|e| message(&self.name, &e))?;
         Ok(!t.is_resumable())
     }
 
@@ -425,14 +402,21 @@ pub(crate) fn json(lua: &Lua, v: Lv) -> mlua::Result<Value> {
 
 /// The read a `get` or `list` asks for: `args` are the watch and key pairs, or the watch, index
 /// and values.
-fn read_req(lua: &Lua, host: &Host, kind: &str, args: &[Lv]) -> mlua::Result<Req> {
+fn add_read(
+    lua: &Lua,
+    host: &Host,
+    batch: &mut ReadBatch,
+    kind: &str,
+    args: &[Lv],
+    cond: bool,
+) -> mlua::Result<()> {
     let s = |v: &Lv| lua.unpack::<String>(v.clone());
     match kind {
         "get" if !args.is_empty() && args.len().is_multiple_of(2) => {
-            let ks = args
-                .chunks(2)
-                .map(|p| Ok((host.watch(&s(&p[0])?)?, s(&p[1])?)));
-            Ok(Req::Get(ks.collect::<mlua::Result<_>>()?))
+            for pair in args.chunks_exact(2) {
+                batch.get(host.watch(&s(&pair[0])?)?, s(&pair[1])?, cond);
+            }
+            Ok(())
         }
         "get" => Err(mlua::Error::runtime("get: expected watch, key, ...")),
         _ if args.len() < 2 => Err(mlua::Error::runtime(
@@ -441,13 +425,19 @@ fn read_req(lua: &Lua, host: &Host, kind: &str, args: &[Lv]) -> mlua::Result<Req
         _ => {
             let values = args[2..].iter().map(|v| json(lua, v.clone()));
             let values = values.collect::<mlua::Result<Vec<_>>>()?;
-            let q = serde_json::json!({"index": s(&args[1])?, "values": values});
-            Ok(Req::List(host.watch(&s(&args[0])?)?, q, Vec::new()))
+            batch.list(host.watch(&s(&args[0])?)?, s(&args[1])?, values, cond);
+            Ok(())
         }
     }
 }
 
-fn stream_req(lua: &Lua, host: &Host, at: usize, args: &[Lv]) -> mlua::Result<(Req, StreamRead)> {
+fn stream_req(
+    lua: &Lua,
+    host: &Host,
+    batch: &mut ReadBatch,
+    at: usize,
+    args: &[Lv],
+) -> mlua::Result<StreamRead> {
     let [Lv::String(w), Lv::String(k), Lv::Table(opts)] = args else {
         return Err(mlua::Error::runtime(
             "stream takes a watch, key and options",
@@ -467,7 +457,8 @@ fn stream_req(lua: &Lua, host: &Host, at: usize, args: &[Lv]) -> mlua::Result<(R
         key: (ns.into(), name.into()),
         options: stream::options(lua, watch, opts.clone(), false)?,
     };
-    Ok((Req::Get(vec![(*index, k.to_owned())]), stream))
+    batch.get(*index, k.to_owned(), true);
+    Ok(stream)
 }
 
 // Unlike transaction keys, these components also appear in a URL path.
@@ -626,7 +617,7 @@ fn install(lua: &Lua, name: &str, budget: Arc<Budget>) -> mlua::Result<()> {
                     if args.is_empty() {
                         return Ok(());
                     }
-                    let mut rs = Vec::with_capacity(args.len());
+                    let mut batch = ReadBatch::with_capacity(args.len());
                     let mut stream = None;
                     for (at, a) in args.iter().enumerate() {
                         let bad = |m: String| {
@@ -657,31 +648,36 @@ fn install(lua: &Lua, name: &str, budget: Arc<Budget>) -> mlua::Result<()> {
                             a.push(t.raw_get(i)?);
                         }
                         let a = a.as_slice();
-                        let req = match kind.as_str() {
-                            "get" if n == 2 => read_req(lua, &host, "get", a),
-                            "get" => return Err(bad("get takes a watch and a key".into())),
-                            "list" if n >= 2 => read_req(lua, &host, "list", a),
-                            "list" => return Err(bad("list takes a watch and an index".into())),
+                        match kind.as_str() {
+                            "get" if n != 2 => {
+                                return Err(bad("get takes a watch and a key".into()));
+                            }
+                            "list" if n < 2 => {
+                                return Err(bad("list takes a watch and an index".into()));
+                            }
+                            "get" | "list" => add_read(lua, &host, &mut batch, &kind, a, cond),
                             "stream" if !cond => return Err(bad("cannot peek a stream".into())),
                             "stream" if stream.is_some() => {
                                 return Err(bad("at most one stream per call".into()));
                             }
-                            "stream" => stream_req(lua, &host, at, a).map(|(req, read)| {
-                                stream = Some(read);
-                                req
-                            }),
+                            "stream" => stream_req(lua, &host, &mut batch, at, a)
+                                .map(|read| stream = Some(read)),
                             _ => return Err(bad("kind must be get, list, stream or peek".into())),
                         }
                         .map_err(|e| match e {
                             mlua::Error::RuntimeError(m) => bad(m),
                             e => e,
                         })?;
-                        rs.push(Read { at, req, cond });
                     }
                     host.stream = stream;
-                    host.req = Some(Req::Reads(rs, vec![None; args.len()]));
+                    host.req = Some(batch);
                 }
-                _ => host.req = Some(read_req(lua, &host, &kind, &args)?),
+                _ => {
+                    let n = if kind == "get" { args.len() / 2 } else { 1 };
+                    let mut batch = ReadBatch::with_capacity(n);
+                    add_read(lua, &host, &mut batch, &kind, &args, true)?;
+                    host.req = Some(batch);
+                }
             }
             Ok(())
         })?,

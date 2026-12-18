@@ -51,38 +51,45 @@ fn watch(name: &str) -> WatchSpec {
     }
 }
 
+fn txn(watches: Vec<WatchSpec>) -> Transaction {
+    let client = Client::new(&crate::Config {
+        servers: vec!["localhost:1".into()],
+        ca: crate::tests::test_ca(),
+        ..Default::default()
+    })
+    .unwrap();
+    Transaction::new(&client, Arc::new(watches), None)
+}
+
+fn done(tx: &mut Transaction, batch: ReadBatch, rows: &mut [Value]) -> ReadResults {
+    let ReadReply::Done(results) = tx.gather(batch, rows).unwrap() else {
+        panic!("unexpected continuation")
+    };
+    results
+}
+
 #[test]
 fn passive_reads_condition_other_writes_but_are_read_only() {
     let mut volume = watch("volumes");
     volume.passive = true;
-    let watches = [watch("snapshots"), volume];
-    let get = Req::Get(vec![(1, "ns/v".into())]);
-    assert_eq!(read_items(&watches, &get)[0]["resource"], "volumes");
-    let mut reads = vec![];
-    let mut named = HashMap::new();
-    let mut seen = HashMap::new();
-    let mut result = vec![None];
-    gather_reads(
-        &watches,
-        &mut reads,
-        &mut named,
-        &mut seen,
-        vec![Part {
-            at: 0,
-            req: get,
-            cond: true,
-        }],
+    let mut tx = txn(vec![watch("snapshots"), volume]);
+    let mut batch = ReadBatch::with_capacity(1);
+    batch.get(1, "ns/v".into(), true);
+    assert_eq!(tx.items(&batch)[0]["resource"], "volumes");
+    let results = done(
+        &mut tx,
+        batch,
         &mut [json!({"resourceVersion":"8","object":{"spec":{"size":7}}})],
-        &mut result,
-    )
-    .unwrap();
-    assert_eq!(result[0].as_ref().unwrap()["spec"]["size"], 7);
+    );
+    tx.finish(results, |slots| {
+        assert_eq!(slots[0].as_ref().unwrap()["spec"]["size"], 7)
+    });
     let mut commit = |w, op| {
         commit_items(
-            &watches,
-            &mut reads,
-            &mut named,
-            &seen,
+            &tx.watches,
+            &mut tx.conds,
+            &mut tx.named,
+            &tx.tx.seen,
             vec![],
             BTreeMap::from([((w, "ns/s".into()), op)]),
             "ns/s",
@@ -94,7 +101,7 @@ fn passive_reads_condition_other_writes_but_are_read_only() {
         assert!(commit(1, op).unwrap_err().contains("read-only"));
     }
     assert_eq!(
-        reads,
+        tx.conds,
         vec![
             json!({"apiVersion":"v1","resource":"volumes","namespace":"ns","name":"v","resourceVersion":"8"})
         ]
@@ -129,122 +136,198 @@ fn platform_inventory_conditions_reads_but_cannot_be_written() {
 }
 
 #[test]
-fn gathers_batched_reads() {
-    let watches = [watch("a"), watch("b")];
-    let (mut conds, mut named, mut seen) = (Vec::new(), HashMap::new(), HashMap::new());
-    let subs = vec![
-        Part {
-            at: 0,
-            req: Req::Get(vec![(0, "p".into())]),
-            cond: true,
-        },
-        Part {
-            at: 1,
-            req: Req::List(1, json!({"index": "by-owner", "values": ["k"]}), Vec::new()),
-            cond: true,
-        },
+fn interleaved_pages_keep_slots_and_first_membership_versions() {
+    let mut tx = txn(vec![watch("a"), watch("b")]);
+    let mut batch = ReadBatch::with_capacity(5);
+    batch.list(1, "owner".into(), vec!["k".into(), 2.into()], true);
+    batch.get(0, "p".into(), true);
+    batch.list(1, "pool".into(), vec![], false);
+    batch.get(0, "gone".into(), true);
+    batch.list(0, "empty".into(), vec![], true);
+    let one = json!({"metadata":{"namespace":"ns","name":"one"}});
+    let two = json!({"metadata":{"name":"two"}});
+    let p = json!({"metadata":{"name":"p","resourceVersion":"5"}});
+    let mut rows = [
+        json!({"resourceVersion":"9","continue":"first","items":[one]}),
+        json!({"resourceVersion":"5","object":p}),
+        json!({"resourceVersion":"8","continue":"other","items":[]}),
+        json!({}),
+        json!({"resourceVersion":"7","items":[]}),
     ];
-    let mut vals = vec![None, None];
-    let mut reads = [
-        json!({"resourceVersion": "5", "object": {"metadata": {"name": "p"}}}),
-        json!({"resourceVersion": "9", "items": [
-            {"metadata": {"namespace": "ns", "name": "one"}}]}),
-    ];
-    let next = gather_reads(
-        &watches, &mut conds, &mut named, &mut seen, subs, &mut reads, &mut vals,
-    )
-    .unwrap();
-    assert!(next.is_empty());
-    assert_eq!(vals[0], Some(json!({"metadata": {"name": "p"}})));
+    let ReadReply::More(batch) = tx.gather(batch, &mut rows).unwrap() else {
+        panic!()
+    };
+    assert_eq!(batch.listing(), None);
     assert_eq!(
-        vals[1],
-        Some(json!([{"metadata": {"namespace": "ns", "name": "one"}}]))
+        tx.items(&batch),
+        [
+            json!({"apiVersion":"v1","resource":"b","index":"owner","values":["k",2],
+            "resourceVersion":"9","continue":"first","limit":PAGE}),
+            json!({"apiVersion":"v1","resource":"b","index":"pool","values":[],
+            "resourceVersion":"8","continue":"other","limit":PAGE}),
+        ]
     );
-    assert_eq!(conds.len(), 2, "a get and a list are conditions");
-    assert_eq!(conds[0]["resourceVersion"], "5");
-    assert_eq!(conds[1]["resourceVersion"], "9");
+    let mut rows = [json!({"continue":"last","items":[]}), json!({"items":[p]})];
+    let ReadReply::More(batch) = tx.gather(batch, &mut rows).unwrap() else {
+        panic!()
+    };
+    assert_eq!(batch.listing(), Some((1, "owner", 1)));
+    assert_eq!(tx.items(&batch)[0]["resourceVersion"], "9");
+    assert_eq!(tx.items(&batch)[0]["continue"], "last");
+    let results = done(&mut tx, batch, &mut [json!({"items":[two],"continue":""})]);
+    tx.finish(results, |slots| {
+        assert_eq!(
+            slots,
+            [
+                Some(json!([one, two])),
+                Some(p.clone()),
+                Some(json!([p])),
+                None,
+                Some(json!([]))
+            ]
+        );
+    });
+    assert_eq!(tx.tx.seen[&(0, "gone".into())], None);
+    assert_eq!(tx.tx.seen[&(1, "ns/one".into())], Some(one));
+    assert_eq!(tx.tx.seen[&(1, "two".into())], Some(two));
+    assert_eq!(tx.tx.seen[&(0, "p".into())], Some(p.clone()));
+    assert_eq!(tx.tx.seen[&(1, "p".into())], Some(p));
     assert_eq!(
-        seen[&(0, "p".to_string())].as_ref().unwrap()["metadata"]["name"],
-        "p"
+        tx.conds,
+        [
+            json!({"apiVersion":"v1","resource":"a","name":"p","resourceVersion":"5"}),
+            json!({"apiVersion":"v1","resource":"a","name":"gone","resourceVersion":"0"}),
+            json!({"apiVersion":"v1","resource":"a","index":"empty","values":[],"resourceVersion":"7"}),
+            json!({"apiVersion":"v1","resource":"b","index":"owner","values":["k",2],"resourceVersion":"9"}),
+        ]
     );
-    assert!(seen.contains_key(&(1, "ns/one".to_string())));
-
-    // A list with another page is read again, then one value.
-    let (mut conds, mut vals) = (Vec::new(), vec![None]);
-    let subs = vec![Part {
-        at: 0,
-        req: Req::List(1, json!({"index": "by-owner", "values": ["k"]}), Vec::new()),
-        cond: true,
-    }];
-    let mut reads = [json!({"resourceVersion": "9", "continue": "c", "items": [
-        {"metadata": {"name": "one"}}]})];
-    let next = gather_reads(
-        &watches,
-        &mut conds,
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        subs,
-        &mut reads,
-        &mut vals,
-    )
-    .unwrap();
-    assert_eq!(next.len(), 1);
-    assert!(vals[0].is_none());
-    let mut reads = [json!({"resourceVersion": "9", "items": [
-        {"metadata": {"name": "two"}}]})];
-    let next = gather_reads(
-        &watches,
-        &mut conds,
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        next,
-        &mut reads,
-        &mut vals,
-    )
-    .unwrap();
-    assert!(next.is_empty());
-    let v = vals[0].as_ref().unwrap().as_array().unwrap();
-    assert_eq!(v.len(), 2, "both pages");
-    assert_eq!(conds.len(), 1);
-
-    // A short reply is an error.
-    let e = gather_reads(
-        &watches,
-        &mut Vec::new(),
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        vec![Part {
-            at: 0,
-            req: Req::Get(vec![(0, "p".into())]),
-            cond: true,
-        }],
-        &mut Vec::new(),
-        &mut vec![None],
-    );
-    assert!(e.err().unwrap().contains("short reply"));
 }
 
 #[test]
-fn peeks_without_conditioning() {
-    let watches = [watch("a"), watch("b")];
-    let (mut conds, mut named, mut seen) = (Vec::new(), HashMap::new(), HashMap::new());
-    let subs = vec![Part {
-        at: 0,
-        req: Req::List(1, json!({"index": "pool", "values": ["p"]}), Vec::new()),
-        cond: false,
-    }];
-    let mut vals = vec![None];
-    let mut reads = [json!({"resourceVersion": "9", "items": [
-        {"metadata": {"namespace": "ns", "name": "one"}}]})];
-    let next = gather_reads(
-        &watches, &mut conds, &mut named, &mut seen, subs, &mut reads, &mut vals,
-    )
-    .unwrap();
-    assert!(next.is_empty());
-    assert!(conds.is_empty(), "a peek's members are not a condition");
-    assert_eq!(vals[0].as_ref().unwrap().as_array().unwrap().len(), 1);
-    // A peeked object written is still conditioned on its version.
-    assert!(seen.contains_key(&(1, "ns/one".to_string())));
+fn overlaps_use_completion_order_for_writes_not_result_order() {
+    let get = json!({"metadata":{"name":"p","resourceVersion":"5"},"n":1});
+    let listed = json!({"metadata":{"name":"p","resourceVersion":"7"},"n":2});
+    for paged in [false, true] {
+        let mut tx = txn(vec![watch("a")]);
+        let mut batch = ReadBatch::with_capacity(2);
+        batch.list(0, "pool".into(), vec![], false);
+        batch.get(0, "p".into(), false);
+        let mut rows = [
+            json!({"items":[listed],"resourceVersion":"9"}),
+            json!({"object":get,"resourceVersion":"5"}),
+        ];
+        let results = if paged {
+            rows[0]["continue"] = "next".into();
+            let ReadReply::More(batch) = tx.gather(batch, &mut rows).unwrap() else {
+                panic!()
+            };
+            done(&mut tx, batch, &mut [json!({"items":[]})])
+        } else {
+            done(&mut tx, batch, &mut rows)
+        };
+        let mut returned = tx.finish(results, <[_]>::to_vec);
+        assert_eq!(returned, [Some(json!([listed])), Some(get.clone())]);
+        returned[0].as_mut().unwrap()[0]["n"] = 3.into();
+        returned[1].as_mut().unwrap()["n"] = 3.into();
+        assert!(tx.conds.is_empty());
+        let original = if paged { &listed } else { &get };
+        tx.tx
+            .patch(0, "a", "p".into(), json!({"n":original["n"]}))
+            .unwrap();
+        assert!(tx.tx.writes.is_empty());
+        tx.tx.delete(0, "p".into());
+        let (commit, _) = tx.prepare("p").unwrap().unwrap();
+        assert_eq!(
+            commit["reads"],
+            json!([{"apiVersion":"v1","resource":"a","name":"p",
+            "resourceVersion":original["metadata"]["resourceVersion"]}])
+        );
+    }
+}
+
+#[test]
+fn duplicate_conditions_and_absence_survive_another_batch() {
+    let mut tx = txn(vec![watch("a")]);
+    let mut batch = ReadBatch::with_capacity(4);
+    for _ in 0..2 {
+        batch.get(0, "gone".into(), true);
+        batch.list(0, "pool".into(), vec![], true);
+    }
+    let mut rows = [
+        json!({}),
+        json!({"resourceVersion":"8"}),
+        json!({}),
+        json!({"resourceVersion":"8"}),
+    ];
+    let results = done(&mut tx, batch, &mut rows);
+    tx.finish(results, |slots| {
+        assert_eq!(slots, [None, Some(json!([])), None, Some(json!([]))])
+    });
+    assert_eq!(tx.conds.len(), 2);
+    tx.tx.delete(0, "gone".into());
+    assert!(tx.tx.writes.is_empty());
+    assert!(tx.tx.patch(0, "a", "gone".into(), json!({"n":3})).is_err());
+    let mut batch = ReadBatch::with_capacity(1);
+    batch.get(0, "gone".into(), true);
+    let results = done(
+        &mut tx,
+        batch,
+        &mut [json!({"resourceVersion":"10","object":{"n":2}})],
+    );
+    tx.finish(results, |_| ());
+    assert_eq!(tx.tx.seen[&(0, "gone".into())], Some(json!({"n":2})));
+    assert_eq!(tx.conds.len(), 2);
+    assert_eq!(
+        tx.conds[0]["resourceVersion"], "0",
+        "first conditioned get wins"
+    );
+    tx.tx.expect(0, "gone".into(), "10".into()).unwrap();
+    tx.tx.delete(0, "other".into());
+    assert!(tx.prepare("").unwrap_err().contains("expect gone"));
+}
+
+#[test]
+fn mismatched_reply_is_rejected_before_consuming_any_rows() {
+    for n in [1, 3] {
+        let mut tx = txn(vec![watch("a")]);
+        let mut batch = ReadBatch::with_capacity(2);
+        batch.get(0, "p".into(), true);
+        batch.list(0, "pool".into(), vec![], true);
+        let mut rows = vec![json!({"object":{"n":1}}); n];
+        assert!(
+            tx.gather(batch, &mut rows)
+                .err()
+                .unwrap()
+                .contains("short reply")
+        );
+        assert!(tx.conds.is_empty());
+        assert_eq!(rows[0]["object"]["n"], 1);
+    }
+}
+
+#[tokio::test]
+async fn native_read_validation_needs_no_server() {
+    let mut tx = txn(vec![]);
+    let api = Api::<crate::Object>::new(&tx.client, "v1", "a");
+    let key = (String::new(), "p".to_owned());
+    assert!(tx.reads([]).await.unwrap().is_empty());
+    let reads = (0..=MAX_TXN).map(|_| Read::get(&api, &key));
+    assert!(
+        tx.reads(reads)
+            .await
+            .unwrap_err()
+            .message
+            .contains("at most")
+    );
+    let other = Api::<crate::Object>::new(&tx.client.tenant("other"), "v1", "a");
+    let err = tx
+        .reads([
+            Read::get(&api, &key),
+            Read::list(&other, "pool", ["p"]).peek(),
+        ])
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("same client and scope"));
 }
 
 #[test]

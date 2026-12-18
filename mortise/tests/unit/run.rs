@@ -299,80 +299,221 @@ fn timings_only_report_busy_or_delayed_intervals_and_conflicts() {
     assert!(t.summary(now + tick(7)).is_none());
 }
 
-#[test]
-fn inventory_waits_for_other_lists() {
-    use tenon_client::runtime::Part;
-    let lists = (0..2)
-        .map(|at| Part {
-            at,
-            req: Req::List(at, json!({}), Vec::new()),
-            cond: false,
-        })
-        .collect();
-    let mut req = Req::Reads(lists, vec![None, None]);
-    let host = json!({"metadata":{"name":"h"}});
-    let mut rows = [
-        json!({"items":[],"continue":"more"}),
-        json!({"items":[host]}),
-    ];
-    assert!(inventory(&mut req, &mut rows).is_none());
-    rows[0]["continue"] = Value::Null;
-    assert_eq!(inventory(&mut req, &mut rows), Some((1, 1, vec![host])));
-    assert_eq!(rows[1]["items"], json!([]));
-}
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod transactions {
+    use super::*;
 
-#[test]
-fn paged_inventory_preserves_reads_and_originals() {
-    let host = Host::new(vec!["pools".into(), "vms".into()], vec![false; 2], false);
-    let s = Script::new(
-        "pool",
-        r#"
-        function reconcile(k)
-          local p, vms = reads({"get", "pools", k}, {"peek", "list", "vms", "pool", k})
-          assert(p.ready and #vms == 2 and key(vms[1]) == "ns/a" and key(vms[2]) == "b")
-          vms[1].metadata.resourceVersion = "99"
-          patch("vms", "ns/a", {spec = {n = 1}})
-          delete("vms", "b")
-        end"#,
-        host,
-        1 << 20,
-        Duration::from_secs(1),
-    )
-    .unwrap();
-    let t = s.start().unwrap();
-    s.host().reconciling = true;
-    assert!(
-        !s.resume_read(&t, vec![Some("p".into())], false, None, None)
-            .unwrap()
-    );
-    let Some(Req::Reads(mut parts, mut vals)) = s.host().req.take() else {
-        panic!()
-    };
-    // The get is done. Only the list needs another page.
-    parts.remove(0);
-    vals[0] = Some(json!({"ready":true}));
-    let first =
-        json!({"metadata":{"namespace":"ns","name":"a","resourceVersion":"7"},"spec":{"n":1}});
-    let last = json!({"metadata":{"name":"b","resourceVersion":"9","deletionTimestamp":"now"}});
-    let Req::List(_, _, items) = &mut parts[0].req else {
-        panic!()
-    };
-    items.push(first.clone());
-    let mut req = Req::Reads(parts, vals);
-    let mut rows = [json!({"items":[last],"continue":"next"})];
-    assert!(inventory(&mut req, &mut rows).is_none());
-    rows[0]["continue"] = Value::Null;
-    let inv = inventory(&mut req, &mut rows);
-    assert_eq!(rows[0]["items"], json!([]));
-    let Req::Reads(_, mut vals) = req else {
-        panic!()
-    };
-    vals[1] = Some(json!([]));
-    assert!(s.resume_read(&t, vals, false, inv, None).unwrap());
-    let h = s.host();
-    assert_eq!(h.tx.seen[&(1, "ns/a".into())], Some(first));
-    assert_eq!(h.tx.seen[&(1, "b".into())], Some(last));
-    assert!(h.tx.writes.is_empty());
+    fn job(script: &Script, tx: Transaction) -> Job {
+        Job {
+            thread: script.start().unwrap(),
+            key: "p".into(),
+            shard: 0,
+            transaction: Some(Box::new(tx)),
+            req: None,
+            budget: None,
+            yielded: None,
+            io: (!script.host().streams.is_empty()).then(|| {
+                Box::new(JobIo {
+                    waker: Waker::noop().clone(),
+                    lease: None,
+                    read: None,
+                    pending: None,
+                })
+            }),
+        }
+    }
+
+    fn step(script: &Script, job: &mut Job, rows: Option<&mut [Value]>) -> Step {
+        match Lua::step(script, job, rows.map(Ok), &mut Effects::default()) {
+            Ok(step) => step,
+            Err(Failure::Other(m)) => panic!("{m}"),
+            Err(Failure::Request(e)) => panic!("{e}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn large_final_inventory_moves_originals_before_nested_calls() {
+        let (_, client, _) = crate::peer::peer().await;
+        let mut tx = client.begin();
+        // Seed the interpreter's two watch indices with previously cached versions.
+        let api = |name| Api::<Obj>::new(&client, "v1", name);
+        tx.expect(&api("pools"), &("".into(), "p".into()), "5")
+            .unwrap();
+        tx.expect(&api("vms"), &("ns".into(), "vm1".into()), "7")
+            .unwrap();
+        let s = Script::new(
+            "pool",
+            r#"
+            function reconcile(k)
+              local p, vms = reads({"get", "pools", k}, {"peek", "list", "vms", "pool", k})
+              assert(p.ready and #vms == 5001 and key(vms[1]) == "ns/vm1" and key(vms[5001]) == "last")
+              for i = 1, 5000 do assert(vms[i].spec.n == i) end
+              vms[1].metadata.resourceVersion = "99"
+              vms[1].spec.n = 42
+              patch("vms", "ns/vm1", {spec = {n = 1}})
+              vms[5001].metadata.deletionTimestamp = nil
+              delete("vms", "last")
+              local empty = list("vms", "pool", get("pools", "other").name)
+              assert(type(empty) == "table" and #empty == 0)
+              assert(p.ready and vms[1].spec.n == 42)
+            end"#,
+            Host::new(vec!["pools".into(), "vms".into()], vec![false; 2], false),
+            32 << 20,
+            Duration::from_secs(2),
+        ).unwrap();
+        let mut job = job(&s, tx);
+        let Step::Read(items) = step(&s, &mut job, None) else {
+            panic!()
+        };
+        assert_eq!(items[0]["name"], "p");
+        assert_eq!(items[1]["index"], "pool");
+        let mut originals = Vec::new();
+        for page in 0..10 {
+            let mut rows = Vec::new();
+            if page == 0 {
+                rows.push(json!({"object":{"ready":true},"resourceVersion":"5"}));
+            }
+            let mut row = json!({"resourceVersion":"9","continue":format!("c{page}")});
+            row["items"] = Value::Array((1..=500).map(|i| {
+                let n = page * 500 + i;
+                json!({"metadata":{"namespace":"ns","name":format!("vm{n}"),"resourceVersion":"7"},"spec":{"n":n}})
+            }).collect());
+            originals.push(
+                row["items"][0]["metadata"]["name"]
+                    .as_str()
+                    .unwrap()
+                    .as_ptr(),
+            );
+            rows.push(row);
+            let Step::Read(items) = step(&s, &mut job, Some(&mut rows)) else {
+                panic!()
+            };
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0]["continue"], format!("c{page}"));
+            assert_eq!(items[0]["resourceVersion"], "9");
+        }
+        let mut rows = [
+            json!({"items":[{"metadata":{"name":"last","resourceVersion":"9","deletionTimestamp":"now"}}]}),
+        ];
+        let Step::Read(items) = step(&s, &mut job, Some(&mut rows)) else {
+            panic!()
+        };
+        assert_eq!(items[0]["name"], "other");
+        let buf = job.transaction.as_mut().unwrap().buffer();
+        assert_eq!(buf.seen.len(), 5002);
+        assert!(
+            buf.writes.is_empty(),
+            "both mutations were no-ops against the originals"
+        );
+        assert_eq!(
+            buf.seen[&(1, "ns/vm1".into())].as_ref().unwrap()["metadata"]["resourceVersion"],
+            "7"
+        );
+        for (page, ptr) in originals.into_iter().enumerate() {
+            let key = format!("ns/vm{}", page * 500 + 1);
+            let original = buf.seen[&(1, key)].as_ref().unwrap();
+            assert_eq!(
+                original["metadata"]["name"].as_str().unwrap().as_ptr(),
+                ptr,
+                "copied page {page}"
+            );
+        }
+        let mut rows = [json!({"object":{"name":"other-pool"},"resourceVersion":"6"})];
+        let Step::Read(items) = step(&s, &mut job, Some(&mut rows)) else {
+            panic!()
+        };
+        assert_eq!(items[0]["values"], json!(["other-pool"]));
+        assert!(matches!(
+            step(&s, &mut job, Some(&mut [json!({"items":[]})])),
+            Step::Commit(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn mixed_stream_uses_its_own_parent_while_overlapping_lists_finish() {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::Response;
+        let (_, client, mut calls) = crate::peer::peer().await;
+        let watches = serde_json::from_value::<Vec<tenon_client::runtime::WatchSpec>>(json!([
+            {"name":"jobs","apiVersion":"v1","resource":"jobs"},
+            {"name":"logs","apiVersion":"tenon.io/v1","resource":"tenonstreams","passive":true}
+        ]))
+        .unwrap();
+        let mut host = Host::new(vec!["jobs".into(), "logs".into()], vec![false; 2], false);
+        host.bind_subresources(&watches, &client);
+        let mut tx = client.begin();
+        let api =
+            |i: usize| Api::<Obj>::new(&client, &watches[i].api_version, &watches[i].resource);
+        tx.expect(&api(0), &("".into(), "p".into()), "7").unwrap();
+        tx.expect(&api(1), &("ns".into(), "log".into()), "5")
+            .unwrap();
+        let s = Script::new(
+            "jobs",
+            r#"
+            function reconcile(k)
+              local a, page, log, b, missing = reads(
+                {"peek", "list", "jobs", "a"},
+                {"stream", "logs", "ns/log", {uid="new"}},
+                {"peek", "get", "logs", "ns/log"},
+                {"list", "jobs", "b"},
+                {"get", "jobs", "absent"})
+              assert(#a == 1 and a[1].n == 1 and #b == 1 and b[1].n == 2)
+              assert(page.code == 410 and log.metadata.uid == "new" and missing == nil)
+              a[1].metadata.resourceVersion = "99"
+              patch("jobs", k, {n=2})
+            end"#,
+            host,
+            1 << 20,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let mut job = job(&s, tx);
+        let Step::Read(items) = step(&s, &mut job, None) else {
+            panic!()
+        };
+        assert_eq!(items.len(), 5);
+        let mut rows = [
+            json!({"resourceVersion":"11","continue":"more","items":[{"metadata":{"name":"p","resourceVersion":"7"},"n":1}]}),
+            json!({"resourceVersion":"5","object":{"metadata":{"uid":"old"}}}),
+            json!({"resourceVersion":"6","object":{"metadata":{"uid":"new"}}}),
+            json!({"resourceVersion":"12","items":[{"metadata":{"name":"p","resourceVersion":"8"},"n":2}]}),
+            json!({"resourceVersion":"0"}),
+        ];
+        let Step::Read(items) = step(&s, &mut job, Some(&mut rows)) else {
+            panic!()
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["index"], "a");
+        assert!(matches!(step(&s, &mut job, None), Step::Reading));
+        let Step::Commit(tx) = step(&s, &mut job, Some(&mut [json!({"items":[]})])) else {
+            panic!()
+        };
+        let api = async {
+            let (req, reply) = calls.recv().await.unwrap();
+            assert!(req.uri().path().ends_with("/transactions"));
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let txn: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                txn["reads"],
+                json!([
+                    {"apiVersion":"tenon.io/v1","resource":"tenonstreams","namespace":"ns","name":"log","resourceVersion":"5"},
+                    {"apiVersion":"v1","resource":"jobs","index":"b","values":[],"resourceVersion":"12"},
+                    {"apiVersion":"v1","resource":"jobs","name":"absent","resourceVersion":"0"},
+                    {"apiVersion":"v1","resource":"jobs","name":"p","resourceVersion":"7"}
+                ])
+            );
+            assert_eq!(txn["writes"][0]["patch"], json!({"n":2}));
+            reply
+                .send(Response::new(Full::new(Bytes::from_static(b"{}"))))
+                .unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(tx.commit(), api).0.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[test]
