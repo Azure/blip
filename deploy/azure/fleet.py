@@ -126,14 +126,17 @@ def image(config, crane, upload):
 def grant_drain(k, hosts):
     # Delegation checks the registration UID, not its name or labels. Never
     # give the Azure executor an unqualified `use` grant (customer tenants).
+    fabric.require(len(set(hosts.values())) == len(hosts), 'duplicate Azure Blip host UID')
     subjects = [dict(kind='User', name='azurevm:executor')]
+    tenants = dict(apiGroups=['tenon.io'], resources=['tenontenants'])
     grants = []
     for name, uid in hosts.items():
-        fabric.require(re.fullmatch(r'blip-(0|[1-9][0-9]{0,2})', name) and uid, 'expected an Azure Blip slot')
+        fabric.require(node.slot_id(name)[0] == 'blip' and uid, 'expected an Azure Blip slot')
         key = 'azure-drain-' + name
-        local = dict(apiGroups=['compute.tenon.io'], resourceNames=[name], labelSelector={'matchLabels': {fabric.NODE: name}})
-        rules = [dict(apiGroups=['tenon.io'], resources=['tenontenants'], verbs=['get'], resourceNames=[fabric.HOST_PREFIX + name]),
-                 dict(apiGroups=['tenon.io'], resources=['tenontenants'], verbs=['use'], resourceNames=[uid]),
+        local = dict(apiGroups=['compute.tenon.io'], resourceNames=[name],
+                     labelSelector={'matchLabels': {fabric.NODE: name}})
+        rules = [dict(tenants, verbs=['get'], resourceNames=[fabric.HOST_PREFIX + name]),
+                 dict(tenants, verbs=['use'], resourceNames=[uid]),
                  dict(local, resources=['blipnodenetworks'], verbs=['get']),
                  dict(local, resources=['bliphosts'], verbs=['get', 'patch']),
                  dict(local, resources=['diskpools'], verbs=['get', 'create', 'delete'])]
@@ -148,8 +151,8 @@ def grant_drain(k, hosts):
 
 def install(k, delegated, config):
     guest = config['guest']
-    boot = {k: dict(url=f'file://{node.BOOT_DIR}/{k}', sha256=config['assets'][k + '_sha'])
-            for k in ('kernel', 'initramfs')}
+    boot = {name: dict(url=f'file://{node.BOOT_DIR}/{name}', sha256=config['assets'][name + '_sha'])
+            for name in ('kernel', 'initramfs')}
     boot['cmdline'] = guest['cmdline']
     pool = dict(boot=boot, parkedPerHost=guest['parked'], resources=guest['resources'],
                 network={'dns': ['1.1.1.1', '8.8.8.8']})

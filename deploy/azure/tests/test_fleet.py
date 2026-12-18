@@ -294,7 +294,8 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(stored['secrets/tenon-base']['value'], 'local/base@sha256:' + sha256(b'base').hexdigest())
 
     def test_drain_grant_batches_read_back_and_retry_partial_writes(self):
-        binding = dict(metadata={}, roleRef={'name': 'azurevm-controller'}, subjects=[dict(kind='User', name='azurevm:executor')])
+        binding = dict(metadata={}, roleRef={'name': 'azurevm-controller'},
+                       subjects=[dict(kind='User', name='azurevm:executor')])
         live = {}
         interrupt = False
 
@@ -344,7 +345,11 @@ class FleetTest(unittest.TestCase):
     def test_drain_grants_stop_on_controller_change(self):
         hosts = {f'blip-{n}': f'uid-{n}' for n in range(100)}
         binding = dict(roleRef={'name': 'azurevm-controller'}, subjects=[dict(kind='User', name='azurevm:executor')])
-        with patch.object(fabric, 'get', side_effect=[binding, dict(binding, subjects=[])]), patch.object(fabric, 'ensure') as ensure:
+        with patch.object(fabric, 'get', side_effect=[binding, dict(binding, subjects=[])]), \
+                patch.object(fabric, 'ensure') as ensure:
+            with self.assertRaisesRegex(ValueError, 'duplicate'):
+                fleet.grant_drain([], hosts | {'blip-99': 'uid-0'})
+            ensure.assert_not_called()
             with self.assertRaisesRegex(ValueError, 'controller binding'):
                 fleet.grant_drain([], hosts)
             ensure.assert_called_once()
