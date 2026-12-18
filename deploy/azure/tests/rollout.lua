@@ -124,6 +124,7 @@ local function complete(op)
   local req, result = op.spec.request, {}
   local vm = db.slots[req.node]
   assert(req.uid == vm.metadata.uid and req.instanceUID == db.instances[req.node].metadata.uid)
+  assert(not req.expected and (req.action == "Enroll" or not req.release and not req.monitoring))
   if req.action == "Enroll" then
     if req.temporary or vm.spec.role == "mortise" then assert(not req.installer)
     else assert(req.installer == db.releases[cp.spec.release].spec.azurevm) end
@@ -149,6 +150,7 @@ local function complete(op)
   elseif req.action == "Release" then result.released = req.vmID
   else error(req.action) end
   op.status = {result=result}
+  touch(op)
 end
 local function round(stale)
   local disruptive = 0
@@ -187,6 +189,7 @@ local function inventory()
   local ids, voters, counts = {}, {}, {}
   for name, vm in pairs(db.slots) do
     assert(not vm.spec.owner and vm.status.phase == "Ready")
+    assert(not db.instances[name].status.phase and db.instances[name].status.validUntil > clock)
     if vm.status.voter then
       assert(not voters[vm.status.voter] and tostring(vm.status.voter) == vm.spec.zone)
       voters[vm.status.voter] = name
@@ -215,6 +218,16 @@ old = inventory()
 db.pools.blip.spec.replicas = 4
 settle()
 db.pools.blip.spec.replicas = 3
+-- A nomination is only binding while the same automatic decision is live.
+local blip = db.pools.blip
+local decision = {result="Pending", previousReplicas=4, desiredReplicas=3, candidateUID="replaced-uid"}
+blip.status.autoscaling = {lastDecision=decision}
+blip.spec.autoscaling = {minReplicas=3, maxReplicas=5}
+run("default")
+assert(blip.status.declinedUID == decision.candidateUID and not next(db.actions))
+blip.spec.autoscaling.observeOnly = true
+assert(prepare("default").changed["actions/blip-3"])
+blip.spec.autoscaling, blip.status.declinedUID = nil, nil
 db.slots["blip-3"].status.retryAfter = clock + 10
 db.slots["blip-0"].status.retryAfter = clock + 10
 step()
@@ -264,3 +277,175 @@ for name, id in pairs(old) do if name ~= expiring then assert(renewed[name] == i
 db.releases.v2.metadata.uid = "replaced"
 step()
 assert(cp.status.phase == "Blocked" and not next(db.actions))
+
+-- Large mixed inventories, including a complete cold start. All counts below
+-- are transaction items (conditions + writes), not the number of list rows.
+local function report(vm)
+  local name, role, s = key(vm), vm.spec.role, vm.status
+  if role == "tenon" then
+    s.tenon = {at=clock, vmID=s.vmID, ready=true, coordinator=s.voter ~= nil}
+  elseif role == "blip" then
+    s.blip = {at=clock, vmID=s.vmID, since=s.joined, expires=clock+40, tenantUID=name, hostUID=name, poolUID=name}
+  else
+    s.executor = {at=clock, vmID=s.vmID, sha=s.running.azurevm}
+    local member = db.members["mortise."..name]
+    member.spec.renewTime = clock
+    touch(member)
+  end
+  touch(vm)
+end
+
+local function fleet(tenon, mortise, hosts)
+  for w in pairs(db) do db[w] = {} end
+  local release = add("releases", "live", {tenon="a", mortise="b", azurevm="c", blip="d"})
+  cp = add("planes", "default", {release="live", blipCapacity=1000, strategy={maxParallel=16}})
+  cp.status = {currentRelease="live", currentUID=release.metadata.uid, sequence=3000}
+  for role, n in pairs({tenon=tenon, mortise=mortise, blip=hosts}) do
+    local pool = add("pools", role, {role=role, replicas=n, size="size"})
+    local artifacts = {[role]=release.spec[role], azurevm=role == "mortise" and "c" or nil}
+    for id = 0, n-1 do
+      local name, z = role.."-"..id, tostring(1+id%3)
+      local i = add("instances", name, {pool=role, poolUID=pool.metadata.uid, role=role, zone=z,
+        revision=release.metadata.uid, template={size="size", release=artifacts}})
+      local vm = add("slots", name, {instanceUID=i.metadata.uid, poolUID=pool.metadata.uid, pool=role,
+        zone=z, role=role, size="size"})
+      i.status = {bindingUID=vm.metadata.uid, vmID=name, started=clock-120, sequence=id+1,
+        availableSince=clock-120, validUntil=clock+30}
+      vm.status = {phase="Ready", vmID=name, joined=clock-180, machine=name, expires=clock+86400*90,
+        running={node="a", coordinator="a", mortise="b", azurevm="c", blip="d"}}
+      if role == "tenon" and id < 3 then vm.status.voter = id+1 end
+      if role == "mortise" then add("members", "mortise."..name, {holder=name, state={}, durationSeconds=40}) end
+      report(vm)
+    end
+  end
+  run("default")
+  assert(cp.status.phase == "Ready" and #prepare("default").writes == 0)
+end
+
+local function renew_all()
+  for name, vm in pairs(db.slots) do
+    report(vm)
+    local t = prepare(name)
+    assert(t.items <= 8 and #t.writes == 1 and t.changed["instances/"..name])
+    assert(t.commit())
+  end
+end
+
+wakes = {}
+changed("members", {name="mortise.mortise-2"})
+changed("members", {name="mortise.shard.3"})
+changed("slots", {name="blip-12"})
+changed("actions", {name="tenon-7"})
+assert(wakes["mortise-2"] and wakes["blip-12"] and wakes["tenon-7"] and not wakes.default)
+for _, counts in ipairs({{508,3,3}, {500,16,484}, {996,64,999}}) do
+  fleet(table.unpack(counts))
+  clock = clock + 5
+  renew_all()
+  assert(#prepare("default").writes == 0)
+  for _, pool in pairs(db.pools) do assert(pool.status.readyReplicas == pool.spec.replicas) end
+end
+
+local workers = db.pools.mortise
+workers.spec.replicas = 65
+run("default")
+assert(cp.status.phase == "Blocked" and not next(db.actions))
+workers.spec.replicas = 64
+
+-- A gap longer than the last committed health grant restarts the join delay,
+-- even when reporters all come back before the controller restarts.
+clock = clock + 40
+for _, vm in pairs(db.slots) do report(vm) end
+local expired = prepare("default")
+assert(#expired.writes == 4 and expired.commit())
+for _, pool in pairs(db.pools) do assert(pool.status.readyReplicas == 0) end
+for name in pairs(db.instances) do run(name) end
+run("default")
+assert(cp.status.phase ~= "Ready")
+clock = clock + 15
+run("default")
+assert(cp.status.phase == "Ready")
+
+-- Reserve one automatic withdrawal. Neither an unrelated availability loss,
+-- a lease change, nor a replacement decision can slip past a stale planner.
+blip = db.pools.blip
+local chosen, peer = "blip-998", "blip-752"
+blip.spec.replicas, blip.spec.autoscaling = 998, {minReplicas=3, maxReplicas=999}
+blip.status.autoscaling = {lastDecision={previousReplicas=999, desiredReplicas=998, result="Pending",
+  candidateUID=db.slots[chosen].metadata.uid}}
+touch(blip)
+local function plan()
+  local t = prepare("default")
+  assert(t.changed["actions/"..chosen] and not next(db.actions))
+  return t
+end
+local prior = plan()
+patch("pools", "blip", {spec={autoscaling={observeOnly=true}}})
+assert(not prior.commit())
+patch("pools", "blip", {spec={autoscaling={observeOnly=false}}})
+prior = plan()
+patch("members", "mortise.mortise-62", {spec={state={startup=true}}})
+assert(not prior.commit() and not prepare("default").changed["actions/"..chosen])
+patch("members", "mortise.mortise-62", {spec={state={startup=false}}})
+prior = plan()
+patch("slots", peer, {status={blip=null}})
+assert(not prepare("default").changed["actions/"..chosen], "negative report before its keyed reconcile")
+run(peer)
+assert(not prior.commit() and not next(db.actions), "availability changed without changing membership")
+report(db.slots[peer])
+run(peer)
+assert(not prepare("default").changed["actions/"..chosen])
+clock = clock + 10
+renew_all()
+clock = clock + 5
+prior = plan()
+touch(db.slots[chosen])
+assert(not prior.commit(), "the chosen VM version must be pinned")
+prior = plan()
+report(db.slots[peer])
+run(peer)
+assert(prior.commit(), "a healthy peer renewal must not invalidate the reservation")
+assert(#list("actions", "actions") == 1 and db.actions[chosen].spec.request.withdrawUntil)
+
+-- Results from a previous operation cannot advance this instance. Pausing
+-- stops new reservations but does not abandon the reserved retirement.
+local op = db.actions[chosen]
+complete(op)
+op.spec.request.sequence = op.spec.request.sequence - 1
+assert(not pcall(prepare, chosen))
+op.spec.request.sequence = op.spec.request.sequence + 1
+prior = prepare(chosen)
+touch(op)
+assert(not prior.commit())
+cp.spec.paused = true
+run(chosen)
+for _, action in ipairs({"Retire", "Release"}) do
+  run(chosen)
+  assert(db.actions[chosen].spec.request.action == action)
+  complete(db.actions[chosen])
+  run(chosen)
+end
+assert(not db.slots[chosen] and not db.instances[chosen] and not next(db.actions))
+cp.spec.paused = false
+run("default")
+assert(cp.status.phase == "Ready")
+
+-- Even the largest legal simultaneous manual shrink reserves only one
+-- maxParallel window. A second planner cannot consume the same surplus.
+workers.spec.replicas = 48
+prior = prepare("default")
+run("default")
+assert(not prior.commit() and #list("actions", "actions") == 16)
+run("default")
+assert(workers.status.readyReplicas == 48 and #list("actions", "actions") == 16)
+
+-- Legacy pending allocations can outnumber Tenon's entire transaction
+-- budget. Bind and start only those with a committed reservation.
+db.slots, db.actions = {}, {}
+workers.spec.replicas = 64
+for _, i in pairs(db.instances) do i.status = nil end
+run("default")
+for name in pairs(db.instances) do run(name) end
+assert(#list("slots", "slots") == 16)
+for name in pairs(db.slots) do run(name) end
+run("default")
+assert(#list("actions", "actions") == 16 and #list("slots", "slots") == 16)
