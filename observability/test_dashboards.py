@@ -1,8 +1,10 @@
 """Offline checks for rendered PromQL and Grafana variables."""
 import re
 import unittest
+from unittest.mock import patch
 
 import dashboards
+import grafana
 
 
 def panels(key):
@@ -61,3 +63,39 @@ class DashboardTest(unittest.TestCase):
         self.assertNotIn('$pool', fleet['Executor heartbeat age'][0])
         self.assertEqual(panels('autoscaling')['Recommendation reason'], [
             'max by (pool,reason) (blip_azure_pool_recommendation_info{deployment="$deployment",pool=~"$pool"})'])
+
+
+class VerificationTest(unittest.TestCase):
+    def verify(self, *, missing=False, empty_metric=None, local=False):
+        config = dict(prom_uid='local', azure_uid='native', subscription='sub', group='rg', region='here')
+
+        def board(config, path):
+            dashboard = dashboards.make(path.removeprefix('dashboards/uid/blip-'), config)
+            for panel in dashboard['panels']:
+                # Misleading titles must neither suppress nor trigger a check.
+                metric = panel['targets'][0].get('azureMonitor', {}).get('metricName')
+                panel['title'] = 'SNAT renamed' if metric == 'DipAvailability' else 'Renamed'
+            return {'dashboard': dashboard}
+
+        def frames(config, target, start, end):
+            if 'azureResourceGraph' in target:
+                return [{'data': {'values': [['demo']]}}]
+            if 'azureMonitor' in target:
+                if target['azureMonitor']['metricName'] in ('UsedSnatPorts', 'AllocatedSnatPorts', empty_metric):
+                    return []
+            if not missing and target.get('instant') and target['expr'] == dashboards.MISSING.replace('$deployment', 'demo'):
+                return []
+            return [{'schema': {'fields': [{'type': 'number'}]}, 'data': {'values': [[1]]}}]
+
+        with patch.object(grafana, 'api', board), patch.object(grafana, 'frames', frames), patch('builtins.print'):
+            grafana.verify(config, 'demo', 30, local=local)
+
+    def test_missing_targets_fail_only_for_fleet_verification(self):
+        self.verify(missing=True, local=True)
+        with self.assertRaisesRegex(SystemExit, 'Missing targets'):
+            self.verify(missing=True)
+
+    def test_only_snat_metrics_may_be_empty(self):
+        self.verify()
+        with self.assertRaisesRegex(SystemExit, 'no native Azure Monitor samples'):
+            self.verify(empty_metric='DipAvailability')

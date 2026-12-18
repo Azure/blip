@@ -114,6 +114,10 @@ def verify(config, deployment, minutes, workload=False, local=False, kubeconfig=
         print(title, data)
         if not data or data[0][1] <= 0:
             failures.append(title)
+    if not local:
+        missing = instant(dashboards.MISSING)
+        if missing:
+            failures.append(f'Missing targets: {missing}')
     if kubeconfig:
         def items(resource):
             return json.loads(subprocess.check_output(['kubectl', '--kubeconfig', str(kubeconfig), 'get', resource,
@@ -163,12 +167,9 @@ def verify(config, deployment, minutes, workload=False, local=False, kubeconfig=
                     data = list(query(config, target, start, end))
                     if not any(series for _, series in data):
                         empty.append(label)
-                        if 'azureMonitor' in target and not panel['title'].startswith('SNAT'):
+                        if ('azureMonitor' in target and target['azureMonitor']['metricName']
+                                not in ('UsedSnatPorts', 'AllocatedSnatPorts')):
                             failures.append(f'{key} {label}: no native Azure Monitor samples')
-                    if panel['title'].startswith('Missing or down') and not local:
-                        missing = instant(target['expr'])
-                        if missing:
-                            failures.append(f'Missing targets: {missing}')
                 except (ValueError, RuntimeError, KeyError) as error:
                     failures.append(f'{key} {label}: {error}')
         print(f'{key}: {count} queries, {len(empty)} without samples', ', '.join(empty))
