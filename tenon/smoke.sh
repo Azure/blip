@@ -24,7 +24,6 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 case "$suite" in
   jepsen|powerloss) exec "$ROOT/tests/$suite/run.sh" ;;
 esac
-cd "$ROOT"
 # shellcheck source=SCRIPTDIR/scripts/lib.sh
 source "$ROOT/scripts/lib.sh"
 
@@ -170,10 +169,16 @@ EOF
   done
 }
 
-if [[ ($suite == tenants || $suite == kubectl) && -z ${TENON_BIN:-} ]]; then
-  cargo build --quiet --locked --bin tenon
-  TENON_BIN="${CARGO_TARGET_DIR:-$ROOT/target}/debug/tenon"
-fi
+case "$suite" in
+  tenants|kubectl) tenon_bins debug tenon ;;
+  clientgo|ctrlrt|diff)
+    tenon_go
+    tenon_bins release tenon
+    mkdir -p "$ROOT/target" # package-local Go drivers
+    ;;
+  kind) tenon_bins release tenon ;;
+esac
+cd "$ROOT"
 
 case "$suite" in
   tenants)
@@ -228,9 +233,9 @@ case "$suite" in
 
     for ca in alpha beta replacement; do
       tenon_roots "$tmp/$ca" 1
-      tenon_leaf "$tmp/$ca" proxy /CN=front-proxy-client ca 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
+      tenon_client_leaf "$tmp/$ca" proxy /CN=front-proxy-client
     done
-    tenon_leaf "$tmp/alpha" wrong /CN=other ca 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
+    tenon_client_leaf "$tmp/alpha" wrong /CN=other
     tenon_peer "$tmp" node 'tenon:node:*'
     tenon_peer "$tmp" coordinator 'tenon:coordinator:*'
     read -ra ports <<<"$(tenon_ports 9)"
@@ -262,7 +267,7 @@ case "$suite" in
   kubectl)
     tmp="$(mktemp -d)"
     port="$(tenon_ports 1)"
-    pid="" wpid=""
+    TENON_PID="" wpid=""
     cleanup() {
       rc=$?
       if [ "$rc" -ne 0 ] && [ -f "$tmp/node.log" ]; then
@@ -270,7 +275,7 @@ case "$suite" in
         cat "$tmp/node.log"
       fi
       if [ -n "$wpid" ]; then tenon_stop "$wpid"; fi
-      if [ -n "$pid" ]; then tenon_stop "$pid"; fi
+      if [ -n "$TENON_PID" ]; then tenon_stop "$TENON_PID"; fi
       rm -rf "$tmp"
       exit "$rc"
     }
@@ -279,10 +284,7 @@ case "$suite" in
     tenon_certs "$tmp"
     tenon_kubeconfig "$tmp" "127.0.0.1:$port" "$tmp/kubeconfig"
 
-    "$TENON_BIN" node --listen "127.0.0.1:$port" --cert "$tmp/server.crt" --key "$tmp/server.key" \
-      --client-ca "$tmp/ca.crt" --data "$tmp/data" --bookmark-interval 100ms >"$tmp/node.log" 2>&1 &
-    pid=$!
-    tenon_wait "$tmp" "127.0.0.1:$port" "$pid"
+    tenon_start "$tmp" "127.0.0.1:$port" --bookmark-interval 100ms >"$tmp/node.log" 2>&1
 
     K=(kubectl --kubeconfig "$tmp/kubeconfig")
     demo_namespace
@@ -352,12 +354,6 @@ case "$suite" in
     ;;
 
   clientgo|ctrlrt)
-    tenon_go
-
-    echo "== building tenon (release) =="
-    cargo build --release --quiet
-    BIN="${TENON_BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/release/tenon}"
-
     echo "== building $suite test =="
     (cd "$ROOT/tests/$suite" && "$GO" build -o "$ROOT/target/$suite-e2e" .)
 
@@ -390,7 +386,7 @@ case "$suite" in
     }
 
     start_tenon() { # $1 = data dir, $2 = retention, $3 = bookmark interval
-      "$BIN" node --listen "127.0.0.1:$port" --cert "$tmp/server.crt" --key "$tmp/server.key" \
+      "$TENON_BIN" node --listen "127.0.0.1:$port" --cert "$tmp/server.crt" --key "$tmp/server.key" \
         --client-ca "$tmp/ca.crt" --data "$1" --tombstone-retention "$2" --bookmark-interval "$3" \
         >>"$log" 2>&1 &
       echo $! >"$tmp/pid"
@@ -425,7 +421,7 @@ case "$suite" in
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$ROOT"
-BIN="$BIN"
+BIN="$TENON_BIN"
 tmp="$tmp"
 port=$port
 log="$log"
@@ -534,12 +530,10 @@ EOF
   diff)
     # Differential conformance e2e: identical raw HTTP request script against a real kube-apiserver
     # serving an equivalent CRD, and against `tenon node` serving the equivalent TRD.
-    tenon_go
     init_kind diff
-    say "build tenon + diff harness"
-    cargo build --release --quiet
+    say "build diff harness"
     (cd tests/diff && "$GO" build -o "$ROOT/target/diff-e2e" .)
-    if [ ! -x "$ROOT/target/release/tenon" ] || [ ! -x "$ROOT/target/diff-e2e" ]; then fail "build"; fi
+    if [ ! -x "$TENON_BIN" ] || [ ! -x "$ROOT/target/diff-e2e" ]; then fail "build"; fi
     pass "build"
 
     create_cluster
@@ -629,11 +623,7 @@ EOF
     tenon_certs "$TMP"
     PORT="$(tenon_ports 1)"
 
-    "$ROOT/target/release/tenon" node --listen "127.0.0.1:$PORT" \
-      --cert "$TMP/server.crt" --key "$TMP/server.key" --client-ca "$TMP/ca.crt" \
-      --data "$TMP/data" >"$TMP/tenon.log" 2>&1 &
-    TENON_PID=$!
-    tenon_wait "$TMP" "127.0.0.1:$PORT" "$TENON_PID" || fail "tenon did not become healthy"
+    tenon_start "$TMP" "127.0.0.1:$PORT" >"$TMP/tenon.log" 2>&1 || fail "tenon did not become healthy"
     tenon_kubeconfig "$TMP" "127.0.0.1:$PORT" "$TMP/direct.kubeconfig"
     K=(kubectl --kubeconfig "$TMP/direct.kubeconfig")
     demo_namespace >/dev/null
@@ -674,11 +664,7 @@ EOF
     }
 
     # ---------------------------------------------------------------- build
-    say "build tenon (release)"
-    cargo build --release --quiet
-    BIN="$ROOT/target/release/tenon"
-    [ -x "$BIN" ] || fail "missing $BIN"
-    pass "cargo build --release"
+    [ -x "$TENON_BIN" ] || fail "missing $TENON_BIN"
 
     # ---------------------------------------------------------------- cluster
     create_cluster
@@ -696,7 +682,7 @@ EOF
     # ---------------------------------------------------------------- certs
     say "generate certs"
     tenon_certs "$TMP" "DNS:tenon-api.$NS.svc,DNS:tenon-api.$NS.svc.cluster.local,IP:$GW,IP:127.0.0.1"
-    tenon_leaf "$TMP" reader /CN=k8s:system:serviceaccount:default:reader ca 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
+    tenon_client_leaf "$TMP" reader /CN=k8s:system:serviceaccount:default:reader
 
     pass "certs generated"
 
@@ -709,7 +695,7 @@ EOF
 
     # ---------------------------------------------------------------- start tenon
     say "start tenon node"
-    "$BIN" node \
+    "$TENON_BIN" node \
       --listen "$GW:$PORT" \
       --cert "$TMP/server.crt" --key "$TMP/server.key" \
       --client-ca "$TMP/ca.crt" \

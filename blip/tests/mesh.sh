@@ -2,7 +2,8 @@
 # Run from blip/: ./smoke.sh mesh. No cloud, API or VMM required.
 set -euo pipefail
 if (( !$# )); then
-    bin=$(cargo test --locked -j "${CARGO_BUILD_JOBS:-3}" --bin blip --no-run --message-format=json |
+    bin=$(cargo test --locked -j "${CARGO_BUILD_JOBS:-3}" --manifest-path "$(dirname "$0")/../Cargo.toml" \
+        --bin blip --no-run --message-format=json |
         jq -r 'select(.profile.test and .target.name == "blip" and .executable) | .executable')
     exec sudo -n unshare -mn -- bash "$0" "$bin"
 fi

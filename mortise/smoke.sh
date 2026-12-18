@@ -15,21 +15,16 @@ fi
 # shellcheck source=SCRIPTDIR/../tenon/scripts/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../tenon/scripts/lib.sh"
 
-cd "$(dirname "$0")"
-if [[ -z ${TENON_BIN:-} ]]; then
-  cargo build --quiet --locked --manifest-path ../tenon/Cargo.toml --bin tenon
-  TENON_BIN="${CARGO_TARGET_DIR:-$PWD/../tenon/target}/debug/tenon"
-fi
-cargo build --quiet --locked
-BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/mortise"
+tenon_bins debug tenon mortise
+cd "$TENON_REPO/mortise"
 tmp="$(mktemp -d)"
 port="$(tenon_ports 1)"
-tenon="" a="" b=""
+TENON_PID="" a="" b=""
 cleanup() {
   rc=$?
   if [ "$rc" -ne 0 ]; then tail -n 30 "$tmp"/*.log; fi
   # shellcheck disable=SC2086 # the processes not running are empty
-  tenon_stop $a $b $tenon
+  tenon_stop $a $b $TENON_PID
   rm -rf "$tmp"
   exit "$rc"
 }
@@ -37,15 +32,8 @@ trap cleanup EXIT
 
 tenon_certs "$tmp"
 tenon_kubeconfig "$tmp" "127.0.0.1:$port" "$tmp/kubeconfig"
-for p in a b; do
-  tenon_leaf "$tmp" "$p" "/CN=mortise:$p/O=mortise" ca 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
-  tenon_client_config "$tmp" "127.0.0.1:$port" "$tmp/$p.toml" "$p"
-  echo 'fleet = true' >>"$tmp/$p.toml"
-done
-"$TENON_BIN" node --listen "127.0.0.1:$port" --cert "$tmp/server.crt" --key "$tmp/server.key" \
-  --client-ca "$tmp/ca.crt" --cells 2 --data "$tmp/data" >"$tmp/tenon.log" 2>&1 &
-tenon=$!
-tenon_wait "$tmp" "127.0.0.1:$port" "$tenon"
+for p in a b; do tenon_fleet_client "$tmp" "127.0.0.1:$port" "$p"; done
+tenon_start "$tmp" "127.0.0.1:$port" --cells 2 >"$tmp/tenon.log" 2>&1
 
 K=(kubectl --kubeconfig "$tmp/kubeconfig")
 "${K[@]}" create -f deploy/trd.yaml -f ../tenon/deploy/keepalive.yaml -f deploy/rbac.yaml >/dev/null
@@ -104,7 +92,7 @@ wait_for() { # description, command...
   return 1
 }
 start() { # process name
-  "$BIN" --config "$tmp/$1.toml" --name "$1" --heartbeat 2s >>"$tmp/$1.log" 2>&1 &
+  "$MORTISE_BIN" --config "$tmp/$1.toml" --name "$1" --heartbeat 2s >>"$tmp/$1.log" 2>&1 &
   eval "$1=$!"
 }
 holders() { # the processes holding shards, as "a b"

@@ -2,62 +2,32 @@
 # Cross-cell tenant control plane, real signatures, RBAC and watches. Drive the
 # Blip host reports by hand so this test needs neither KVM nor network devices.
 set -euo pipefail
-cd "$(dirname "$0")"
 # shellcheck source=SCRIPTDIR/../tenon/scripts/lib.sh
-source ../tenon/scripts/lib.sh
-if [[ -z ${TENON_BIN:-} ]]; then
-  cargo build -q --locked --manifest-path ../tenon/Cargo.toml --bin tenon
-  TENON_BIN=${CARGO_TARGET_DIR:-../tenon/target}/debug/tenon
-fi
-if [[ -z ${MORTISE_BIN:-} ]]; then
-  cargo build -q --locked --bin mortise
-  MORTISE_BIN=${CARGO_TARGET_DIR:-target}/debug/mortise
-fi
+source "$(dirname "$0")/../tenon/scripts/lib.sh"
+tenon_bins debug tenon mortise
+
+TENON_PID=''
 tmp=$(mktemp -d)
-trap 'tenon_stop "${pid:-}"; rm -rf "$tmp"' EXIT
-tenon_certs "$tmp"
+trap 'tenon_stop ${TENON_PID:+"$TENON_PID"}; rm -rf "$tmp"' EXIT
 port=$(tenon_ports 1)
-addr=127.0.0.1:$port
-tenon_leaf "$tmp" m1 /CN=mortise:m1/O=mortise ca 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
-tenon_client_config "$tmp" "$addr" "$tmp/m1.toml" m1
-echo 'fleet = true' >>"$tmp/m1.toml"
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$tmp/issuer.key"
-"$TENON_BIN" node --listen "$addr" --cells 3 --cores 2 --bookmark-interval 100ms --cert "$tmp/server.crt" \
-  --key "$tmp/server.key" --client-ca "$tmp/ca.crt" --data "$tmp/data" \
-  --workload-issuer https://issuer.example.org --workload-signing-key "$tmp/issuer.key" &
-pid=$!
-tenon_wait "$tmp" "$addr" "$pid"
-PYTHONPATH=../blip/deploy:../tenon/scripts python3 -B - "$tmp" "$port" "$MORTISE_BIN" <<'PY'
+tenon_fleet_node "$tmp" "$port" 3 --workload-issuer https://issuer.example.org --workload-signing-key "$tmp/issuer.key"
+
+tenon_fleet_python "$tmp" "$port" "$MORTISE_BIN" <<'PY'
 from pathlib import Path
 import hashlib, http.client, ssl, subprocess, sys, time
+from fleet_fixture import install_fleet
 from sandboxes import CUSTOMER_TYPES, HOST_TYPES, manifests
-from tenants import (api, connection, default_namespace, definition, disconnected, events, exchange,
-                     registration, request, scope, tenants, trds, watch, widgets)
+from tenants import (api, connection, definition, disconnected, events, exchange,
+                     request, scope, tenants, trds, watch, widgets)
 
 tmp, port, binary = sys.argv[1:]
 admin = connection(Path(tmp), port)
-default_namespace(admin)  # Mortise checkpoint streams
+tenant = install_fleet(admin, pool_rbac=True)
 compute = '/apis/compute.tenon.io/v1alpha1/'
 ns = compute + 'namespaces/default/'
 controllers = '/apis/mortise.tenon.io/v1alpha1/controllers'
 keep = '/apis/coordination.tenon.io/v1alpha1/keepalives'
-definitions = {}
-for obj in manifests('../../tenon/deploy/keepalive.yaml', '../../mortise/deploy/trd.yaml',
-                     '../../mortise/deploy/rbac.yaml', 'trd.yaml', 'vm-pools.yaml', 'sandboxes.yaml'):
-    if obj['kind'] == 'Controller':
-        continue
-    if obj['kind'] == 'TenonResourceDefinition':
-        definitions[obj['spec']['names']['plural']] = obj
-    request(admin, api + obj['kind'].lower() + 's', obj)
-
-def tenant(name, cell, resources='', **metadata):
-    obj = registration(name, cell=cell)
-    obj['metadata'].update(metadata)
-    uid = request(admin, tenants, obj)['metadata']['uid']
-    default_namespace(admin, uid)
-    for r in resources.split():
-        request(admin, trds, definitions[r], h=scope(uid))
-    return uid
 
 def wait(fn):
     until = time.monotonic() + 20

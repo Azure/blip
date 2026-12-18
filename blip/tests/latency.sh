@@ -6,34 +6,27 @@
 # Add VERIFY_PARTITIONS=1 with SHARDS>1 to check live and replayed aggregate watches.
 # Requires release binaries, Python 3 and PyYAML. Set TMPDIR=/dev/shm to factor out disk latency.
 set -euo pipefail
-cd "$(dirname "$0")/.."
-source ../tenon/scripts/lib.sh
-TENON_BIN=${TENON_BIN:-${CARGO_TARGET_DIR:-../tenon/target}/release/tenon}
-MORTISE_BIN=${MORTISE_BIN:-${CARGO_TARGET_DIR:-../mortise/target}/release/mortise}
+# shellcheck source=SCRIPTDIR/../../tenon/scripts/lib.sh
+source "$(dirname "$0")/../../tenon/scripts/lib.sh"
+TENON_BIN=${TENON_BIN:-$TENON_TARGET/release/tenon}
+MORTISE_BIN=${MORTISE_BIN:-$TENON_TARGET/release/mortise}
 
-pid=''
+TENON_PID=''
 tmp=$(mktemp -d)
-trap 'if [[ -n $pid ]]; then tenon_stop "$pid"; fi; rm -rf "$tmp"' EXIT
-tenon_certs "$tmp"
+trap 'tenon_stop ${TENON_PID:+"$TENON_PID"}; rm -rf "$tmp"' EXIT
 port=$(tenon_ports 1)
-addr=127.0.0.1:$port
-tenon_leaf "$tmp" m1 /CN=mortise:m1/O=mortise ca 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
-tenon_client_config "$tmp" "$addr" "$tmp/m1.toml" m1
-echo 'fleet = true' >>"$tmp/m1.toml"
-"$TENON_BIN" node --listen "$addr" --cells 3 --cores 2 --bookmark-interval 100ms --cert "$tmp/server.crt" \
-  --key "$tmp/server.key" --client-ca "$tmp/ca.crt" --data "$tmp/data" &
-pid=$!
-tenon_wait "$tmp" "$addr" "$pid"
+tenon_fleet_node "$tmp" "$port" 3
 
-PYTHONPATH=deploy:../tenon/scripts python3 -B - "$tmp" "$port" "$MORTISE_BIN" "${SHARDS:-1}" <<'PY'
+tenon_fleet_python "$tmp" "$port" "$MORTISE_BIN" "${SHARDS:-1}" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
 from queue import Queue
 from threading import Thread
 import json, math, os, subprocess, sys, time
-from sandboxes import CUSTOMER_TYPES, HOST_TYPES, manifests, schedulers
-from tenants import connection, events, namespaces, registration, request, scope, tenants, trds
+from fleet_fixture import install_fleet
+from sandboxes import CUSTOMER_TYPES, HOST_TYPES, schedulers
+from tenants import connection, events, request, scope
 
 tmp, port, binary, shards = sys.argv[1:]
 tmp, shards = Path(tmp), int(shards)
@@ -44,27 +37,10 @@ controllers = list(schedulers(shards))
 workers = int(os.environ.get('WORKERS', controllers[0]['spec']['settings']['workers']))
 assert 1 <= workers <= 1024, 'WORKERS must be in 1..1024 per shard'
 admin = connection(tmp, port)
-request(admin, namespaces, {'metadata': {'name': 'default'}})  # fleet checkpoints
+tenant = install_fleet(admin)
 api = '/apis/compute.tenon.io/v1alpha1/'
 ns = api + 'namespaces/default/'
 claims = ns + 'virtualmachineclaims'
-definitions = {}
-# Install the managed types without running the VM pool controller.
-pool_types = [o for o in manifests('vm-pools.yaml') if o['kind'] == 'TenonResourceDefinition']
-for obj in pool_types + manifests('../../tenon/deploy/keepalive.yaml', '../../mortise/deploy/trd.yaml',
-                                  '../../mortise/deploy/rbac.yaml', 'trd.yaml', 'sandboxes.yaml'):
-    if obj['kind'] == 'TenonResourceDefinition':
-        definitions[obj['spec']['names']['plural']] = obj
-        request(admin, trds, obj)
-    else:
-        request(admin, '/apis/tenon.io/v1/' + obj['kind'].lower() + 's', obj)
-
-def tenant(name, cell, types):
-    uid = request(admin, tenants, registration(name, cell=cell))['metadata']['uid']
-    request(admin, namespaces, {'metadata': {'name': 'default'}}, h=scope(uid))
-    for r in types.split():
-        request(admin, trds, definitions[r], h=scope(uid))
-    return uid
 
 # Keep the cross-cell load split fixed across runs, independent of random tenant UIDs.
 hosts = [dict(name=name, uid=tenant(name, i, HOST_TYPES), cell=i, ring='zone',

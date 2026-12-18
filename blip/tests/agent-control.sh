@@ -1,79 +1,48 @@
 #!/usr/bin/env bash
 # Live Mortise agent control without VMs. Requires Python 3 + PyYAML.
 set -euo pipefail
-cd "$(dirname "$0")/.."
-source ../tenon/scripts/lib.sh
-if [[ -z ${TENON_BIN:-} ]]; then
-  cargo build -q --locked --manifest-path ../tenon/Cargo.toml --bin tenon
-  TENON_BIN=${CARGO_TARGET_DIR:-../tenon/target}/debug/tenon
-fi
-if [[ -z ${MORTISE_BIN:-} ]]; then
-  cargo build -q --locked --manifest-path ../mortise/Cargo.toml --bin mortise
-  MORTISE_BIN=${CARGO_TARGET_DIR:-../mortise/target}/debug/mortise
-fi
+# shellcheck source=SCRIPTDIR/../../tenon/scripts/lib.sh
+source "$(dirname "$0")/../../tenon/scripts/lib.sh"
+tenon_bins debug tenon mortise
 
-pid=''
+TENON_PID=''
 tmp=$(mktemp -d)
-trap 'if [[ -n $pid ]]; then tenon_stop "$pid"; fi; rm -rf "$tmp"' EXIT
+trap 'tenon_stop ${TENON_PID:+"$TENON_PID"}; rm -rf "$tmp"' EXIT
 read -r port edge workers <<<"$(tenon_ports 3)"
-addr=127.0.0.1:$port
-tenon_certs "$tmp"
 for ca in edge hosts; do tenon_certs "$tmp/$ca"; done
 tenon_roots "$tmp/customer" 1
-client='basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
-tenon_leaf "$tmp/customer" user /CN=alice ca "$client"
-tenon_leaf "$tmp/hosts" n1 /CN=n1 ca "$client"
-tenon_leaf "$tmp" m1 /CN=mortise:m1/O=mortise ca "$client"
-tenon_client_config "$tmp" "$addr" "$tmp/m1.toml" m1
-echo 'fleet = true' >>"$tmp/m1.toml"
+tenon_client_leaf "$tmp/customer" user /CN=alice
+tenon_client_leaf "$tmp/hosts" n1 /CN=n1
 pin=$(openssl x509 -in "$tmp/hosts/n1.crt" -outform der | sha256sum | cut -d' ' -f1)
-tls() { echo "{\"ca\":\"$tmp/$1/ca.crt\",\"cert\":\"$tmp/$1/$2.crt\",\"key\":\"$tmp/$1/$2.key\"}"; }
 cat >"$tmp/tenon.json" <<EOF
-{"tls":$(tls edge client),"routes":{
+{"tls":$(tenon_tls_json "$tmp/edge" client),"routes":{
  "compute.tenon.io/v1alpha1/sandboxes/steer":{"address":"127.0.0.1:$edge","verbs":["create"]},
  "compute.tenon.io/v1alpha1/transcripts/events":{"address":"127.0.0.1:$edge","verbs":["get"]}}}
 EOF
 cat >"$tmp/mortise.json" <<EOF
-{"listen":"127.0.0.1:$edge","tls":$(tls edge server),"workers":"127.0.0.1:$workers",
- "worker_tls":$(tls hosts server),"hosts":{"n1":{"pin":"$pin"}}}
+{"listen":"127.0.0.1:$edge","tls":$(tenon_tls_json "$tmp/edge" server),"workers":"127.0.0.1:$workers",
+ "worker_tls":$(tenon_tls_json "$tmp/hosts" server),"hosts":{"n1":{"pin":"$pin"}}}
 EOF
-"$TENON_BIN" node --listen "$addr" --cells 2 --cores 2 --bookmark-interval 100ms --cert "$tmp/server.crt" \
-  --extensions "$tmp/tenon.json" --key "$tmp/server.key" --client-ca "$tmp/ca.crt" --data "$tmp/data" &
-pid=$!
-tenon_wait "$tmp" "$addr" "$pid"
+tenon_fleet_node "$tmp" "$port" 2 --extensions "$tmp/tenon.json"
 
-PYTHONPATH=deploy:../tenon/scripts python3 -B - "$tmp" "$port" "$workers" "$MORTISE_BIN" <<'PY'
+tenon_fleet_python "$tmp" "$port" "$workers" "$MORTISE_BIN" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
 import json, subprocess, sys, time
+from fleet_fixture import install_fleet
 from sandboxes import manifests
-from tenants import connection, default_namespace, exchange, registration, request, scope, tenants, trds
+from tenants import connection, exchange, request, scope
 
 tmp, port, workers, binary = sys.argv[1:]
 tmp = Path(tmp)
 admin = connection(tmp, port)
-default_namespace(admin)  # Mortise checkpoint streams
+tenant = install_fleet(admin, pools=False)
 api = '/apis/compute.tenon.io/v1alpha1/'
 ns = api + 'namespaces/default/'
-definitions = {}
-for obj in manifests('../../tenon/deploy/keepalive.yaml', '../../mortise/deploy/trd.yaml',
-                     '../../mortise/deploy/rbac.yaml', 'trd.yaml', 'sandboxes.yaml'):
-    if obj['kind'] == 'TenonResourceDefinition':
-        definitions[obj['spec']['names']['plural']] = obj
-        request(admin, trds, obj)
-    else:
-        request(admin, '/apis/tenon.io/v1/' + obj['kind'].lower() + 's', obj)
 
-def tenant(name, cell, *resources, **spec):
-    uid = request(admin, tenants, registration(name, cell=cell, **spec))['metadata']['uid']
-    default_namespace(admin, uid)
-    for r in resources:
-        request(admin, trds, definitions[r], h=scope(uid))
-    return uid
-
-origin = tenant('customer', 0, 'sandboxes', 'sandboxplacements', 'transcripts',
-                clientCA=(tmp / 'customer/ca.crt').read_text())
+origin = tenant('customer', 0, 'sandboxes sandboxplacements transcripts',
+                spec={'clientCA': (tmp / 'customer/ca.crt').read_text()})
 host = tenant('n1', 1, 'sandboxattempts')
 role, = manifests('sandbox-user.yaml')
 request(admin, '/apis/tenon.io/v1/tenonroles', role, h=scope(origin))

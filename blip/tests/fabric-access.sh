@@ -1,23 +1,16 @@
 #!/usr/bin/env bash
 # Direct customer onboarding on a three-cell dev node. No VM hosts required.
 set -euo pipefail
-cd "$(dirname "$0")/../.."
 # shellcheck source=SCRIPTDIR/../../tenon/scripts/lib.sh
-source tenon/scripts/lib.sh
-if [[ -z ${TENON_BIN:-} ]]; then
-  cargo build -q --locked --manifest-path tenon/Cargo.toml --bin tenon
-  TENON_BIN=${CARGO_TARGET_DIR:-tenon/target}/debug/tenon
-fi
-if [[ -z ${MORTISE_BIN:-} ]]; then
-  cargo build -q --locked --manifest-path mortise/Cargo.toml --bin mortise
-  MORTISE_BIN=${CARGO_TARGET_DIR:-mortise/target}/debug/mortise
-fi
+source "$(dirname "$0")/../../tenon/scripts/lib.sh"
+tenon_bins debug tenon mortise
+cd "$TENON_REPO"
 
 tmp=$(mktemp -d)
-pid='' mortise=''
+TENON_PID='' mortise=''
 cleanup() {
   if [[ -n $mortise ]]; then tenon_stop "$mortise"; fi
-  if [[ -n $pid ]]; then tenon_stop "$pid"; fi
+  if [[ -n $TENON_PID ]]; then tenon_stop "$TENON_PID"; fi
   rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -28,26 +21,20 @@ tenon_certs "$tmp"
 tenon_certs "$tmp/edge"
 tenon_certs "$tmp/workers"
 tenon_kubeconfig "$tmp" "$addr" "$tmp/admin"
-tenon_leaf "$tmp" m1 /CN=mortise:m1/O=mortise ca 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
-tenon_client_config "$tmp" "$addr" "$tmp/m1.toml" m1
-echo 'fleet = true' >>"$tmp/m1.toml"
-tls() { echo "{\"ca\":\"$tmp/$1/ca.crt\",\"cert\":\"$tmp/$1/$2.crt\",\"key\":\"$tmp/$1/$2.key\"}"; }
+tenon_fleet_client "$tmp" "$addr" m1
 cat >"$tmp/mortise.json" <<EOF
-{"listen":"127.0.0.1:$edge","tls":$(tls edge server),"workers":"127.0.0.1:$workers",
- "worker_tls":$(tls workers server),"hosts":{}}
+{"listen":"127.0.0.1:$edge","tls":$(tenon_tls_json "$tmp/edge" server),"workers":"127.0.0.1:$workers",
+ "worker_tls":$(tenon_tls_json "$tmp/workers" server),"hosts":{}}
 EOF
 cat >"$tmp/extensions.json" <<EOF
-{"tls":$(tls edge client),"routes":{
+{"tls":$(tenon_tls_json "$tmp/edge" client),"routes":{
   "compute.tenon.io/v1alpha1/sandboxes/steer":{"address":"127.0.0.1:$edge","verbs":["create"]},
   "compute.tenon.io/v1alpha1/transcripts/events":{"address":"127.0.0.1:$edge","verbs":["get"]},
   "compute.tenon.io/v1alpha1/sandboxes/audit":{"address":"127.0.0.1:1","verbs":["get"]},
   "compute.tenon.io/v1alpha1/sandboxplacements/audit":{"address":"127.0.0.1:1","verbs":["get"]}
 }}
 EOF
-"$TENON_BIN" node --cells 3 --cores 2 --groups 6 --listen "$addr" --cert "$tmp/server.crt" \
-  --extensions "$tmp/extensions.json" --key "$tmp/server.key" --client-ca "$tmp/ca.crt" --data "$tmp/data" &
-pid=$!
-tenon_wait "$tmp" "$addr" "$pid"
+tenon_start "$tmp" "$addr" --cells 3 --cores 2 --groups 6 --extensions "$tmp/extensions.json"
 admin() { kubectl --kubeconfig "$tmp/admin" "$@"; }
 setup() { python3 -B blip/deploy/sandboxes.py --kubeconfig "$tmp/admin" "$@"; }
 install_api() { setup install --scheduler-shards 2 --kernel https://example.org/vmlinuz --shim https://example.org/shim.cpio; }
@@ -59,7 +46,7 @@ setup host node-a get diskpool node-a -o json | jq -e '.spec.devices == [{sizeGi
 # Enroll a User and a Group against independent CAs.
 for name in acme beta; do
   tenon_roots "$tmp/$name" 1
-  tenon_leaf "$tmp/$name" client "/CN=$name/O=$name-team" ca 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
+  tenon_client_leaf "$tmp/$name" client "/CN=$name/O=$name-team"
 done
 enable_acme() { setup enable acme --cidr 10.60.0.0/16 --image guest:v1 --client-ca "$tmp/acme/ca.crt" --user acme "$@"; }
 enable_acme --stage
@@ -170,7 +157,7 @@ for host in node-a node-b; do
   admin get blipnodenetwork "$host" -o json | jq -e --arg host "$host" \
     '[.spec.tenants[] | select(.egress == "Isolated") | .networks | keys] == [[$host]]'
 done
-tenon_leaf "$tmp" node-a /CN=blip:node-a ca 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
+tenon_client_leaf "$tmp" node-a /CN=blip:node-a
 node_get() {
   local code
   code=$(curl -sS --max-time 3 --cacert "$tmp/ca.crt" --cert "$tmp/node-a.crt" --key "$tmp/node-a.key" \

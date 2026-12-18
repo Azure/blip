@@ -43,17 +43,14 @@ LOG="$TMP/tenon.log"
 EXITS="$TMP/exits.log"
 : >"$LOG"
 : >"$EXITS"
-BIN="${TENON_BIN:-${CARGO_TARGET_DIR:-$ROOT/target}/release/tenon}"
 
 CATCHUP="${CATCHUP:-60s}"
 
 echo "== jepsen: MODE=$MODE DURATION=${DURATION}s SEED=$SEED KEYS=$KEYS CLIENTS=$CLIENTS =="
 echo "== artifacts: $TMP =="
 
-if [[ -z ${TENON_BIN:-} ]]; then
-  echo "== building tenon (release) =="
-  (cd "$ROOT" && cargo build --release --quiet)
-fi
+tenon_bins release tenon
+BIN=$TENON_BIN
 [ -x "$BIN" ] || { echo "missing $BIN" >&2; exit 2; }
 
 echo "== building jepsen driver =="
@@ -64,18 +61,12 @@ echo "== building jepsen driver =="
 read -r -a PORT <<<"$(tenon_ports 20)"
 
 tenon_certs "$TMP"
-tenon_leaf "$TMP" restricted /CN=jepsen-restricted ca 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
-gen_peer() { tenon_peer "$TMP" "$1" "$2"; }
-
-health() { # $1=addr
-  curl -sf --max-time 2 --cacert "$TMP/ca.crt" --cert "$TMP/client.crt" --key "$TMP/client.key" \
-    "https://$1/healthz" >/dev/null 2>&1
-}
+tenon_client_leaf "$TMP" restricted /CN=jepsen-restricted
 
 wait_health() { # $1=addr $2=pidfile
   local addr="$1" pidf="$2"
   for _ in $(seq 1 300); do
-    if health "$addr"; then return 0; fi
+    if tenon_health "$TMP" "$addr"; then return 0; fi
     if ! kill -0 "$(cat "$pidf" 2>/dev/null || echo 0)" 2>/dev/null; then return 1; fi
     sleep 0.1
   done
@@ -83,8 +74,7 @@ wait_health() { # $1=addr $2=pidfile
 }
 
 api_ready() { # $1=addr: a GET that needs cluster state, unlike /healthz
-  curl -sf --max-time 2 --cacert "$TMP/ca.crt" --cert "$TMP/client.crt" --key "$TMP/client.key" \
-    "https://$1/apis/tenon.io/v1/tenonnamespaces" >/dev/null 2>&1
+  tenon_health "$TMP" "$1" /apis/tenon.io/v1/tenonnamespaces
 }
 
 wait_cluster_ready() {
@@ -116,7 +106,7 @@ widgets_ready() { # $1=addr
 bootstrap_cluster() {
   local i n f p ns trd
   ns='{"apiVersion":"tenon.io/v1","kind":"TenonNamespace","metadata":{"name":"jepsen"}}'
-  trd='{"apiVersion":"tenon.io/v1","kind":"TenonResourceDefinition","metadata":{"name":"widgets.demo.tenon.io"},"spec":{"group":"demo.tenon.io","scope":"Namespaced","names":{"plural":"widgets","singular":"widget","kind":"Widget","listKind":"WidgetList"},"versions":[{"name":"v1","served":true,"storage":true}]}}'
+  trd=$(tenon_widget_trd)
   for _ in 1 2 3; do
     case "$(post_json "127.0.0.1:${NPORT[0]}" /apis/tenon.io/v1/tenonnamespaces "$ns")" in
       200|201|409) break ;;
@@ -275,8 +265,8 @@ gen_cluster_certs() {
   local i n c
   for i in 0 1 2; do
     n="${NIDS[$i]}"; c="${CIDS[$i]}"
-    gen_peer "n$n" "tenon:node:$n"
-    gen_peer "c$c" "tenon:coordinator:$c"
+    tenon_peer "$TMP" "n$n" "tenon:node:$n"
+    tenon_peer "$TMP" "c$c" "tenon:coordinator:$c"
   done
 }
 
@@ -435,7 +425,7 @@ membership() { # $1=step
     0)
       echo "[nemesis $(date +%T)] add spare node $new" >>"$LOG"
       echo "$new" >"$TMP/slot-3.id"
-      gen_peer "n$new" "tenon:node:$new"
+      tenon_peer "$TMP" "n$new" "tenon:node:$new"
       proxy_slot 3 "$new"
       start_cluster_node 3
       admin_node add "$new=$(cat "$TMP/node-3.paddr")" || return 1
@@ -449,7 +439,7 @@ membership() { # $1=step
       admin_node remove "$n" && wait_stable "$n" || return 1
       rm -rf -- "${DATA_CLUSTER:?}/n$n"
       echo "$new" >"$TMP/slot-$i.id"
-      gen_peer "n$new" "tenon:node:$new"
+      tenon_peer "$TMP" "n$new" "tenon:node:$new"
       proxy_slot "$i" "$new"
       start_cluster_node "$i"
       admin_node add "$new=$(cat "$TMP/node-$i.paddr")" || return 1

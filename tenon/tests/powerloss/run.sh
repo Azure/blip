@@ -26,7 +26,6 @@ SEED="${SEED:-1}"
 LAZYFS="${LAZYFS:?Set LAZYFS to the LazyFS executable}"
 [[ -f $LAZYFS && -x $LAZYFS ]] || { echo "LazyFS not executable at $LAZYFS" >&2; exit 2; }
 BASE="$(tenon_tmp "${BASE:-${TMPDIR:-/tmp}}" tenon-powerloss)"
-BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/tenon"
 TMP="$BASE/tmp"
 LOG="$TMP/tenon.log"
 mkdir -p "$TMP"
@@ -34,7 +33,8 @@ mkdir -p "$TMP"
 RANDOM=$((SEED % 32768))
 NICE=(nice -n 10)
 
-(cd "$ROOT" && cargo build --release --quiet)
+tenon_bins release tenon
+BIN=$TENON_BIN
 echo "== powerloss: MODE=$MODE CYCLES=$CYCLES SEED=$SEED base=$BASE =="
 
 # --------------------------------------------------------------- LazyFS mounts (one per process)
@@ -94,8 +94,6 @@ trap 'exit 130' INT TERM
 
 # --------------------------------------------------------------- certs (as ./smoke.sh jepsen)
 tenon_certs "$TMP"
-leaf() { tenon_leaf "$TMP" "$@"; }
-PEER_EXT='basicConstraints=CA:FALSE\nsubjectAltName=DNS:tenon,IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\n'
 export CA="$TMP/ca.crt" CERT="$TMP/client.crt" KEY="$TMP/client.key"
 
 read -r -a PORT <<<"$(tenon_ports 8)"
@@ -133,8 +131,8 @@ else
   COORD=(--coordinator "101=127.0.0.1:${PORT[0]}")
   SEEDS=()
   for i in 1 2 3; do SEEDS+=(--node "$i=127.0.0.1:${PEERS[$((i-1))]}"); done
-  leaf c101 /CN=tenon:coordinator:101 peer-ca "$PEER_EXT"
-  for i in 1 2 3; do leaf "n$i" "/CN=tenon:node:$i" peer-ca "$PEER_EXT"; done
+  tenon_peer "$TMP" c101 tenon:coordinator:101
+  for i in 1 2 3; do tenon_peer "$TMP" "n$i" "tenon:node:$i"; done
   start() { # $1=name; restarts learn peers from the coordinator (as ./smoke.sh jepsen)
     local seeds=(); [ -f "$TMP/started-$1" ] || seeds=("${SEEDS[@]}")
     touch "$TMP/started-$1"
@@ -184,8 +182,9 @@ for _ in $(seq 1 150); do
   case "$(post /apis/tenon.io/v1/tenonnamespaces '{"apiVersion":"tenon.io/v1","kind":"TenonNamespace","metadata":{"name":"powerloss"}}')" in 200|201|409) break ;; esac
   sleep 0.2
 done
+trd=$(tenon_widget_trd)
 for _ in $(seq 1 50); do
-  case "$(post /apis/tenon.io/v1/tenonresourcedefinitions '{"apiVersion":"tenon.io/v1","kind":"TenonResourceDefinition","metadata":{"name":"widgets.demo.tenon.io"},"spec":{"group":"demo.tenon.io","scope":"Namespaced","names":{"plural":"widgets","singular":"widget","kind":"Widget","listKind":"WidgetList"},"versions":[{"name":"v1","served":true,"storage":true}]}}')" in 200|201|409) break ;; esac
+  case "$(post /apis/tenon.io/v1/tenonresourcedefinitions "$trd")" in 200|201|409) break ;; esac
   sleep 0.2
 done
 for n in "${NAMES[@]}"; do [ "$n" = c101 ] || { kill9 "$n"; start "$n"; }; done

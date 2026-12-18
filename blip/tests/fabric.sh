@@ -10,7 +10,8 @@
 # OPENCODE_IMAGE=tenon-agent:test boots the Ubuntu image against an in-guest model fixture.
 # MORTISE_IMAGE=mortise:test boots an isolated Controller against a separate tenant.
 set -euo pipefail
-cd "$(dirname "$0")/../.."
+# shellcheck source=SCRIPTDIR/../../tenon/scripts/lib.sh
+source "$(dirname "$0")/../../tenon/scripts/lib.sh"
 nodes=(n1 n2)
 striped=0
 if [[ -n ${AGENTS:-} ]]; then
@@ -111,15 +112,9 @@ if (( $# <= 1 )); then
   done
   export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
   profile=debug
-  build=()
-  if [[ -n ${BASE_IMAGE:-}${AGENTS:-} ]]; then profile=release; build=(--release); fi
-  for bin in tenon mortise blip; do
-    var=${bin^^}_BIN
-    if [[ -z ${!var:-} ]]; then
-      cargo build --quiet --locked "${build[@]}" --manifest-path "$bin/Cargo.toml" --bin "$bin"
-      printf -v "$var" %s "${CARGO_TARGET_DIR:-$PWD/$bin/target}/$profile/$bin"
-    fi
-  done
+  if [[ -n ${BASE_IMAGE:-}${AGENTS:-} ]]; then profile=release; fi
+  tenon_bins "$profile" tenon mortise blip
+  cd "$TENON_REPO"
   image=${MORTISE_IMAGE:-${OPENCODE_IMAGE:-${BASE_IMAGE:-}}}
   shim=${SHIM:-$(blip/shim/build.sh "${image:+--vsock}")}
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/bsk.XXXXXXXX")
@@ -151,8 +146,7 @@ if (( $# <= 1 )); then
 fi
 
 [[ $1 == --lab && $$ == 1 ]] || exit 2
-# shellcheck source=SCRIPTDIR/../../tenon/scripts/lib.sh
-source tenon/scripts/lib.sh
+cd "$TENON_REPO"
 tmp=$HOME
 wait_for() {
   local end=$((SECONDS + 60))
@@ -261,36 +255,29 @@ tenon_kubeconfig "$tmp" "$addr" "$tmp/kubeconfig"
 tenon_certs "$tmp/edge" IP:10.250.0.1
 tenon_certs "$tmp/hosts" IP:10.250.0.1,IP:10.250.0.2
 tenon_certs "$tmp/customer"
-tenon_leaf "$tmp/customer" user /CN=alice ca 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
-tls() { echo "{\"ca\":\"$tmp/$1/ca.crt\",\"cert\":\"$tmp/$1/$2.crt\",\"key\":\"$tmp/$1/$2.key\"}"; }
+tenon_client_leaf "$tmp/customer" user /CN=alice
 cat >"$tmp/tenon.json" <<EOF
-{"tls":$(tls edge client),"routes":{
+{"tls":$(tenon_tls_json "$tmp/edge" client),"routes":{
  "compute.tenon.io/v1alpha1/sandboxes/steer":{"address":"10.250.0.1:14604","verbs":["create"]},
  "compute.tenon.io/v1alpha1/transcripts/events":{"address":"10.250.0.1:14604","verbs":["get"]}}}
 EOF
 for h in "${nodes[@]}"; do
-  tenon_leaf "$tmp/hosts" "$h" "/CN=$h" ca 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
+  tenon_client_leaf "$tmp/hosts" "$h" "/CN=$h"
   cat >"$tmp/host-$h.json" <<EOF
-{"scheduler":"10.250.0.1:14605","tls":$(tls hosts "$h"),"transcript_bytes":1048576}
+{"scheduler":"10.250.0.1:14605","tls":$(tenon_tls_json "$tmp/hosts" "$h"),"transcript_bytes":1048576}
 EOF
 done
 pin() { openssl x509 -in "$tmp/hosts/$1.crt" -outform der | sha256sum | cut -d' ' -f1; }
 cat >"$tmp/mortise.json" <<EOF
-{"listen":"10.250.0.1:14604","tls":$(tls edge server),"workers":"10.250.0.1:14605",
- "worker_tls":$(tls hosts server),
+{"listen":"10.250.0.1:14604","tls":$(tenon_tls_json "$tmp/edge" server),"workers":"10.250.0.1:14605",
+ "worker_tls":$(tenon_tls_json "$tmp/hosts" server),
  "hosts":$(for h in "${nodes[@]}"; do echo "$h $(pin "$h")"; done | jq -Rn '[inputs|split(" ")|{key:.[0],value:{pin:.[1]}}]|from_entries')}
 EOF
-client_config() {
-  tenon_leaf "$tmp" "$1" "$2" ca 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
-  tenon_client_config "$tmp" "$addr" "$tmp/$1.toml" "$1"
-  echo 'fleet = true' >>"$tmp/$1.toml"
-}
-client_config m1 /CN=mortise:m1/O=mortise
+tenon_fleet_client "$tmp" "$addr" m1
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$tmp/issuer.key"
-"$TENON_BIN" node --cells 3 --cores 2 --groups 6 --listen "$addr" --cert "$tmp/server.crt" \
+tenon_start "$tmp" "$addr" --cells 3 --cores 2 --groups 6 \
   --workload-issuer https://issuer.example.org --workload-signing-key "$tmp/issuer.key" \
-  --extensions "$tmp/tenon.json" --key "$tmp/server.key" --client-ca "$tmp/ca.crt" --data "$tmp/data" >"$tmp/tenon.log" 2>&1 &
-tenon_wait "$tmp" "$addr" "$!"
+  --extensions "$tmp/tenon.json" >"$tmp/tenon.log" 2>&1
 K=(kubectl --kubeconfig "$tmp/kubeconfig")
 setup() { python3 -B blip/deploy/sandboxes.py --kubeconfig "$tmp/kubeconfig" "$@"; }
 customer() { setup tenant customer "$@"; }
@@ -338,7 +325,7 @@ add_host n1 --external-storage
 setup activate
 "$MORTISE_BIN" --config "$tmp/m1.toml" --name m1 --heartbeat 2s \
   --extensions "$tmp/mortise.json" >"$tmp/mortise.log" 2>&1 &
-client_config n1 /CN=blip:n1
+tenon_fleet_client "$tmp" "$addr" n1 /CN=blip:n1
 start_host n1
 wait_for 'first host grant' ip -n n1 link show blip-wg
 for h in "${nodes[@]:1}"; do add_host "$h" --external-storage; done
@@ -365,7 +352,7 @@ projected() {
 }
 wait_for 'active network projections' projected
 for h in "${nodes[@]:1}"; do
-  client_config "$h" "/CN=blip:$h"
+  tenon_fleet_client "$tmp" "$addr" "$h" "/CN=blip:$h"
   start_host "$h"
 done
 

@@ -37,8 +37,7 @@ case "$suite" in
   -h|--help) usage; exit 0 ;;
   fabric-access|handoff|agent-control|mesh|fabric)
     shift
-    cd "$(dirname "$0")"
-    exec bash "tests/$suite.sh" "$@" ;;
+    exec bash "$(dirname "$0")/tests/$suite.sh" "$@" ;;
   mshv|kvm)
     : "${KERNEL:?set KERNEL to a kernel image cloud-hypervisor can boot}"
     [[ -c /dev/$suite ]] || { echo "need /dev/$suite" >&2; exit 1; }
@@ -116,7 +115,6 @@ EOF
 # shellcheck source=SCRIPTDIR/../tenon/scripts/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../tenon/scripts/lib.sh"
 
-cd "$(dirname "$0")"
 case $suite in vm|pool|stripe) CRANE="${CRANE:-$(command -v crane)}" ;; esac
 
 # Check ownership before installing any cleanup traps.
@@ -163,30 +161,22 @@ case "$suite" in
   net) nodes=(a1 g1 g1b b1 g2 l1) ;;
 esac
 
-if [[ -z ${TENON_BIN:-} ]]; then
-  cargo build --quiet --locked --manifest-path ../tenon/Cargo.toml --bin tenon
-  TENON_BIN="${CARGO_TARGET_DIR:-$PWD/../tenon/target}/debug/tenon"
-fi
-BIN=${BLIP_BIN:-}
-if [[ -z $BIN ]]; then
-  cargo build --quiet --locked
-  BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/blip"
-fi
+tenon_bins debug tenon blip
+BIN=$BLIP_BIN
 case "$suite" in
   pool|storage|stripe)
-    MORTISE=${MORTISE_BIN:-}
-    if [[ -z $MORTISE ]]; then
-      cargo build --quiet --locked --manifest-path ../mortise/Cargo.toml
-      MORTISE="${CARGO_TARGET_DIR:-$PWD/../mortise/target}/debug/mortise"
-    fi
+    tenon_bins debug mortise
+    MORTISE=$MORTISE_BIN
     ;;
-
+  identity)
+    if [[ -n ${TOKEN_BIN:-} && $TOKEN_BIN != /* ]]; then TOKEN_BIN=$PWD/$TOKEN_BIN; fi ;;
 esac
+cd "$TENON_REPO/blip"
 
 tmp="$(mktemp -d)"
 run="$tmp/run"
 port="$(tenon_ports 1)"
-tenon="" registry="" web="" mortise=""
+TENON_PID="" registry="" web="" mortise=""
 declare -A net_pid # Blip processes by network namespace
 declare -A agents # node -> pid
 
@@ -231,7 +221,7 @@ cleanup() {
   local rc=$?
   if [[ $suite == host || $suite == mshv || $suite == kvm ]]; then
     if (( rc )); then tail -n 30 "$tmp"/*.log "$run"/*/*.log >&2 || true; fi
-    tenon_stop "${agents[@]}" "$tenon" ${web:+"$web"}
+    tenon_stop "${agents[@]}" "$TENON_PID" ${web:+"$web"}
     for socket in "$run"/*/api.sock; do
       [[ -S $socket ]] || continue
       curl -fsS --max-time 5 --unix-socket "$socket" -X PUT http://localhost/api/v1/vmm.shutdown || true
@@ -291,7 +281,7 @@ cleanup() {
       sudo nft delete table inet blip 2>/dev/null || true
     fi
   fi
-  if [ -n "$tenon" ]; then tenon_stop "$tenon"; fi
+  if [ -n "$TENON_PID" ]; then tenon_stop "$TENON_PID"; fi
   sudo rm -rf "$tmp"
   exit "$rc"
 }
@@ -370,24 +360,17 @@ if [ "$suite" = identity ]; then
   tenon_args=(--workload-issuer "https://$addr" --workload-signing-key "$tmp/workload.key")
 fi
 case "$suite" in
-  pool|storage|stripe)
-    tenon_leaf "$tmp" m1 /CN=mortise:m1/O=mortise ca 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
-    tenon_client_config "$tmp" "$addr" "$tmp/m1.toml" m1
-    echo 'fleet = true' >>"$tmp/m1.toml"
-    ;;
+  pool|storage|stripe) tenon_fleet_client "$tmp" "$addr" m1 ;;
 esac
 tenon_kubeconfig "$tmp" "$addr" "$tmp/kubeconfig"
-"$TENON_BIN" node --listen "$addr" --cert "$tmp/server.crt" --key "$tmp/server.key" \
-  --client-ca "$tmp/ca.crt" "${tenon_args[@]}" --data "$tmp/data" >"$tmp/tenon.log" 2>&1 &
-tenon=$!
-tenon_wait "$tmp" "$addr" "$tenon"
+tenon_start "$tmp" "$addr" "${tenon_args[@]}" >"$tmp/tenon.log" 2>&1
 
 K=(kubectl --kubeconfig "$tmp/kubeconfig")
 manifests=(-f deploy/trd.yaml -f ../tenon/deploy/keepalive.yaml)
 if [ -n "${MORTISE:-}" ]; then manifests+=(-f ../mortise/deploy/trd.yaml -f ../mortise/deploy/rbac.yaml); fi
 "${K[@]}" create "${manifests[@]}" >/dev/null
 for n in "${nodes[@]}"; do
-  tenon_leaf "$tmp" "blip-$n" "/CN=blip:$n" ca 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
+  tenon_client_leaf "$tmp" "blip-$n" "/CN=blip:$n"
   tenon_client_config "$tmp" "$addr" "$tmp/blip-$n.toml" "blip-$n"
   sed "s/NODE/$n/g" deploy/rbac.yaml | "${K[@]}" create -f - >/dev/null
 done
@@ -1329,8 +1312,8 @@ EOF
   identity)
     if [[ -z ${TOKEN_BIN:-} ]]; then
       RUSTFLAGS="-C target-feature=+crt-static" cargo build --quiet --release --locked \
-        --manifest-path ../client/Cargo.toml --example token --target x86_64-unknown-linux-gnu
-      TOKEN_BIN="${CARGO_TARGET_DIR:-$PWD/../client/target}/x86_64-unknown-linux-gnu/release/examples/token"
+        --manifest-path ../client/Cargo.toml --target-dir "$TENON_TARGET" --example token --target x86_64-unknown-linux-gnu
+      TOKEN_BIN="$TENON_TARGET/x86_64-unknown-linux-gnu/release/examples/token"
     fi
     serial() { sudo grep -qF "$2" "$run/$1/serial.log"; }    # uid, text
     wait_types virtualmachines networkinterfaces volumes

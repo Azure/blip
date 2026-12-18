@@ -1,56 +1,31 @@
 #!/usr/bin/env bash
 # Cross-cell Mortise scheduler recovery without VMs. Requires Python 3 + PyYAML.
 set -euo pipefail
-cd "$(dirname "$0")/.."
-source ../tenon/scripts/lib.sh
-if [[ -z ${TENON_BIN:-} ]]; then
-  cargo build -q --locked --manifest-path ../tenon/Cargo.toml --bin tenon
-  TENON_BIN=${CARGO_TARGET_DIR:-../tenon/target}/debug/tenon
-fi
-if [[ -z ${MORTISE_BIN:-} ]]; then
-  cargo build -q --locked --manifest-path ../mortise/Cargo.toml --bin mortise
-  MORTISE_BIN=${CARGO_TARGET_DIR:-../mortise/target}/debug/mortise
-fi
+# shellcheck source=SCRIPTDIR/../../tenon/scripts/lib.sh
+source "$(dirname "$0")/../../tenon/scripts/lib.sh"
+tenon_bins debug tenon mortise
 
-pid=''
+TENON_PID=''
 tmp=$(mktemp -d)
-trap 'if [[ -n $pid ]]; then tenon_stop "$pid"; fi; rm -rf "$tmp"' EXIT
-tenon_certs "$tmp"
+trap 'tenon_stop ${TENON_PID:+"$TENON_PID"}; rm -rf "$tmp"' EXIT
 port=$(tenon_ports 1)
-addr=127.0.0.1:$port
-tenon_leaf "$tmp" m1 /CN=mortise:m1/O=mortise ca 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
-tenon_client_config "$tmp" "$addr" "$tmp/m1.toml" m1
-echo 'fleet = true' >>"$tmp/m1.toml"
-"$TENON_BIN" node --listen "$addr" --cells 3 --cores 2 --bookmark-interval 100ms --cert "$tmp/server.crt" \
-  --key "$tmp/server.key" --client-ca "$tmp/ca.crt" --data "$tmp/data" &
-pid=$!
-tenon_wait "$tmp" "$addr" "$pid"
+tenon_fleet_node "$tmp" "$port" 3
 
-PYTHONPATH=deploy:../tenon/scripts python3 -B - "$tmp" "$port" "$MORTISE_BIN" <<'PY'
+tenon_fleet_python "$tmp" "$port" "$MORTISE_BIN" <<'PY'
 from contextlib import contextmanager
 from pathlib import Path
 import json, os, subprocess, sys, time
 from urllib.request import urlopen
+from fleet_fixture import install_fleet
 from sandboxes import CUSTOMER_TYPES, HOST_TYPES, manifests
-from tenants import connection, events, namespaces, registration, request, scope, tenants, transactions, trds
+from tenants import connection, events, namespaces, request, scope, tenants, transactions
 
 tmp, port, binary = sys.argv[1:]
 admin = connection(Path(tmp), port)
-request(admin, namespaces, {'metadata': {'name': 'default'}})  # fleet checkpoints
+tenant = install_fleet(admin)
 api = '/apis/compute.tenon.io/v1alpha1/'
 ns = api + 'namespaces/default/'
-definitions = {}
 controllers = '/apis/mortise.tenon.io/v1alpha1/controllers'
-# Publish the normal managed types, but drive pool inventory and claim status by hand.
-# Installing vm-pools itself would race the fixture for those writes.
-pool_types = [o for o in manifests('vm-pools.yaml') if o['kind'] == 'TenonResourceDefinition']
-for obj in pool_types + manifests('../../tenon/deploy/keepalive.yaml', '../../mortise/deploy/trd.yaml',
-                                  '../../mortise/deploy/rbac.yaml', 'trd.yaml', 'sandboxes.yaml'):
-    if obj['kind'] == 'TenonResourceDefinition':
-        definitions[obj['spec']['names']['plural']] = obj
-        request(admin, trds, obj)
-    else:
-        request(admin, '/apis/tenon.io/v1/' + obj['kind'].lower() + 's', obj)
 
 # Two Mortise members would share a single Controller's leases. Give two
 # independent Controllers the same work instead, including on cold replay.
@@ -58,19 +33,12 @@ scheduler, = manifests('scheduler.yaml')
 request(admin, controllers, scheduler)
 request(admin, controllers, dict(scheduler, metadata={'name': 'blip-scheduler-race'}))
 
-def tenant(name, cell, *resources):
-    uid = request(admin, tenants, registration(name, cell=cell))['metadata']['uid']
-    request(admin, namespaces, {'metadata': {'name': 'default'}}, h=scope(uid))
-    for r in resources:
-        request(admin, trds, definitions[r], h=scope(uid))
-    return uid
-
-origin = tenant('customer', 0, *CUSTOMER_TYPES.split())
+origin = tenant('customer', 0, CUSTOMER_TYPES)
 profile = {'image': 'linux', 'class': 'small'}
 customer = dict(profile, uid=origin, pool='small', networks={}, egress='MeshOnly')
 hosts = []
 for i, name in enumerate(('east', 'west'), 1):
-    uid = tenant(name, i, *HOST_TYPES.split())
+    uid = tenant(name, i, HOST_TYPES)
     hosts.append(dict(name=name, uid=uid, cell=i, ring='zone', address=f'10.254.0.{i}',
                       endpoint=f'192.0.2.{i}:51820'))
     customer['networks'][name] = cidr = f'10.60.{i}.0/24'
