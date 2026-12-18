@@ -366,12 +366,6 @@ impl Thin {
         Ok(())
     }
 
-    /// The device recorded in state file `name`.
-    pub fn get(&self, name: &str) -> Option<Dev> {
-        let s = fs::read_to_string(self.dir.join(name)).ok()?;
-        Dev::parse(&s)
-    }
-
     /// Only genuine absence is None. Never normalize a damaged format token,
     /// follow a dangling symlink, or accept a truncated device record.
     pub fn checked(&self, name: &str) -> Result<Option<Dev>, String> {
@@ -563,19 +557,14 @@ impl Thin {
         with_records(from, Some(to), || {
             // Listing the directory while a file is renamed could miss it, and reuse its id.
             let _ids = IDS.lock().unwrap();
-            if device_record(from) {
-                rustix::fs::renameat_with(
-                    &self.directory,
-                    from,
-                    &self.directory,
-                    to,
-                    rustix::fs::RenameFlags::NOREPLACE,
-                )
-                .map_err(|err| e(err.into()))
-            } else {
-                // Range manifests can be regenerated while reconstructing a seed.
-                fs::rename(self.dir.join(from), self.dir.join(to)).map_err(e)
-            }
+            rustix::fs::renameat_with(
+                &self.directory,
+                from,
+                &self.directory,
+                to,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )
+            .map_err(|err| e(err.into()))
         })?;
         self.sync_dir().map_err(e)
     }

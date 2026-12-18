@@ -267,7 +267,7 @@ fn snapshot_recovery() {
 
     let thin = Thin::open("state".into()).unwrap();
     fs::write("state/origin", "p 1 1 - - origin").unwrap();
-    let d = thin.get("origin").unwrap();
+    let d = thin.checked("origin").unwrap().unwrap();
     // A prior reservation must be released before reserving, and a missing
     // thin_dump must still release the new reservation.
     fs::write("root", "17").unwrap();
@@ -297,7 +297,7 @@ fn snapshot_recovery() {
         .create_from("new", &d, Some("origin"), Some("raw"))
         .unwrap_err();
     assert!(err.contains("resume failed"), "{err}");
-    assert!(thin.get("new").is_some());
+    assert!(thin.checked("new").unwrap().is_some());
 }
 
 #[test]
@@ -350,9 +350,12 @@ fn reads_state() {
         key: "00ff".into(),
         info: "sha256:x docker.io/b:1".into(),
     };
-    assert_eq!(thin.get("image-a"), Some(d.clone()));
-    assert_eq!(thin.get("image-b").unwrap().format, Format::default());
-    assert_eq!(thin.get("volume-b"), None);
+    assert_eq!(thin.checked("image-a").unwrap(), Some(d.clone()));
+    assert_eq!(
+        thin.checked("image-b").unwrap().unwrap().format,
+        Format::default()
+    );
+    assert_eq!(thin.checked("volume-b").unwrap(), None);
     assert_eq!(thin.devices("p").unwrap(), ["image-a"]);
     let stack: Vec<String> = d
         .stack("blip-v", "blip-v")
@@ -362,6 +365,28 @@ fn reads_state() {
     assert_eq!(stack, ["blip-v-raw", "blip-v-int", "blip-v"]);
     assert_eq!(d.table(), "0 6291456 thin /dev/mapper/blip-p 3");
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_missing_records_are_absent_and_publication_never_replaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let thin = Thin::open(dir.path().into()).unwrap();
+    let file = dir.path().join("staged");
+    for invalid in ["p 3 1 - -", "p 3 1 EE key ", "p 3 0 - - ", "p 03 1 - - "] {
+        fs::write(&file, invalid).unwrap();
+        assert!(thin.checked("staged").is_err());
+        assert!(thin.published("staged").is_err());
+    }
+    fs::write(file, "p 3 1 - - ").unwrap();
+    let dst = dir.path().join("volume-old");
+    std::os::unix::fs::symlink("missing", &dst).unwrap();
+    assert!(thin.checked("volume-old").is_err());
+    assert!(thin.rename("staged", "volume-old").is_err());
+    assert!(dst.is_symlink());
+    fs::remove_file(dst).unwrap();
+    assert_eq!(thin.checked("volume-old").unwrap(), None);
+    thin.rename("staged", "volume-old").unwrap();
+    assert_eq!(thin.published("volume-old").unwrap().unwrap().id, 3);
 }
 
 #[test]
