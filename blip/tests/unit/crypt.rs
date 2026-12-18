@@ -76,6 +76,32 @@ fn seals_keys_to_hosts() {
 }
 
 #[test]
+fn key_index_preserves_request_order_and_only_reuses_exact_pairs() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = storage(dir.path()).unwrap();
+    let k = key(&Format::parse("E"));
+    let have = json!([
+        {"host":"gone", "publicKey":public, "key":"removed"},
+        {"host":"a", "publicKey":public, "key":"first"},
+        {"host":"a", "publicKey":public, "key":"duplicate"},
+        {"host":"b", "publicKey":"old", "key":"rotated"}
+    ]);
+    let hosts = [
+        ("b".into(), public.clone()),
+        ("bad".into(), "invalid".into()),
+        ("a".into(), public.clone()),
+        ("b".into(), public),
+    ];
+    let sealed = keys(&k, &hosts, &have);
+    assert_eq!(sealed.as_array().unwrap().len(), 3);
+    assert_eq!(sealed[0]["host"], "b");
+    assert_eq!(sealed[1], have[1]);
+    assert_eq!(sealed[2], sealed[0]);
+    assert_eq!(keys(&k, &hosts, &sealed), sealed);
+    assert_eq!(unseal(dir.path(), "b", &sealed).unwrap(), Some(k));
+}
+
+#[test]
 fn pairs_derive_the_same_secrets() {
     let dir = |h| std::env::temp_dir().join(format!("blip-pair-{h}-{}", std::process::id()));
     let (a, b) = (dir("a"), dir("b"));

@@ -3,6 +3,8 @@
 //! them as they are. A device and its snapshots and same-format copies share one key, kept in
 //! their state files; another host gets it sealed to that host's storage key.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -189,17 +191,26 @@ pub fn keys(key: &str, hosts: &[(String, String)], have: &Value) -> Value {
     if key == "-" || hosts.is_empty() {
         return Value::Null;
     }
-    let have = have.as_array().map(Vec::as_slice).unwrap_or_default();
+    // Preserve the first match and emit in request order, including after a
+    // host rotates its storage key. Seal each new pair at most once per pass.
+    let mut by_host = HashMap::new();
+    for e in have.as_array().into_iter().flatten() {
+        if let (Some(host), Some(public)) = (e["host"].as_str(), e["publicKey"].as_str()) {
+            by_host
+                .entry((host, public))
+                .or_insert(Some(Cow::Borrowed(&e["key"])));
+        }
+    }
     let seal = |public: &str| {
         let p = <[u8; 32]>::try_from(unhex(public)?).ok()?;
         let sealed = PublicKey::from(p).seal(&mut OsRng, key.as_bytes()).ok()?;
-        Some(Value::from(hex(&sealed)))
+        Some(Cow::Owned(Value::from(hex(&sealed))))
     };
     let entries = hosts.iter().filter_map(|(host, public)| {
-        let old = have
-            .iter()
-            .find(|e| e["host"] == *host && e["publicKey"] == *public);
-        let sealed = old.map(|e| e["key"].clone()).or_else(|| seal(public))?;
+        let sealed = by_host
+            .entry((host, public))
+            .or_insert_with(|| seal(public))
+            .as_deref()?;
         Some(json!({"host": host, "publicKey": public, "key": sealed}))
     });
     entries.collect()
