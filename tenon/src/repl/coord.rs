@@ -129,6 +129,40 @@ pub fn changed(a: &[(u64, u32)], b: &[(u64, u32)]) -> Vec<(u32, u32)> {
     v
 }
 
+/// Both owners of each changed range belong to the same placement component. Start
+/// each traversal at the lowest remaining group and remove each adjacency list once.
+fn move_roots(pairs: &[(u32, u32)]) -> BTreeMap<u32, u32> {
+    // A split or simple merge needs no adjacency lists.
+    if let &[(o, n)] = pairs {
+        let root = o.min(n);
+        return BTreeMap::from([(o, root), (n, root)]);
+    }
+    let mut edges = BTreeMap::<_, Vec<_>>::new();
+    for &(o, n) in pairs {
+        edges.entry(o).or_default().push(n);
+        edges.entry(n).or_default().push(o);
+    }
+    let mut roots = BTreeMap::new();
+    while let Some((root, mut pending)) = edges.pop_first() {
+        roots.insert(root, root);
+        while let Some(g) = pending.pop() {
+            if let Some(neighbors) = edges.remove(&g) {
+                roots.insert(g, root);
+                pending.extend(neighbors);
+            }
+        }
+    }
+    roots
+}
+
+/// A replacement covers the groups in ascending order, but its seal and snapshot
+/// evidence is for the original directed pairs, not the edges to the root.
+#[derive(Default)]
+struct MoveSet {
+    groups: Vec<u32>,
+    pairs: Vec<(u32, u32)>,
+}
+
 /// Width of hash range `i`.
 fn width(r: &[(u64, u32)], i: usize) -> u128 {
     r.get(i + 1).map_or(1 << 64, |x| x.0 as u128) - r[i].0 as u128
@@ -223,18 +257,13 @@ impl ClusterState {
         let minus = |a: &Group, b: &Group| -> Vec<NodeId> {
             (a.members.iter()).filter(|m| !b.members.contains(m)).copied().collect()
         };
-        let ps = changed(&self.topo[0].ranges, v);
+        let mut ps = changed(&self.topo[0].ranges, v);
         // Each group of a connected set of pairs joins the members of the set's lowest group:
         // a loser following each of its gainers oscillates when they differ (bug 132).
-        let mut root = BTreeMap::new();
-        for _ in 0..=ps.len() {
-            for &(o, n) in &ps {
-                let r = *root.get(&o).unwrap_or(&o).min(root.get(&n).unwrap_or(&n));
-                root.extend([(o, r), (n, r)]);
-            }
+        if !bug(132) {
+            ps = move_roots(&ps).into_iter().filter(|(g, root)| g != root).collect();
         }
-        let to = root.into_iter().filter(|(g, r)| g != r);
-        (if bug(132) { ps } else { to.collect() }.into_iter())
+        ps.into_iter()
             .map(|(o, n)| (o, &self.groups[o as usize], &self.groups[n as usize]))
             .map(|(o, a, b)| (o, minus(a, b), minus(b, a), a.prev.len() + b.prev.len()))
             .filter(|x| !x.1.is_empty() || !x.2.is_empty() || x.3 > 0)
@@ -1484,7 +1513,7 @@ impl Coordinator {
             }
         }
         // Prune once every member of every losing group reported its Seal applied.
-        let pairs = n.moving();
+        let mut pairs = n.moving();
         if let [_, l] = &n.topo[..] {
             // A joiner of both (no state, snapshot after prune) needs no Seal. Its `(g, MAX)`
             // reports carry no epoch: only from a heartbeat that knew this move (a delayed one
@@ -1511,15 +1540,17 @@ impl Coordinator {
             };
             if pairs.iter().all(|&p| sealed(p)) {
                 n.topo.remove(0);
+                pairs.clear();
             }
         }
-        let (pairs, e) = (n.moving(), n.topo.last().map_or(0, |t| t.e));
+        let e = n.topo.last().map_or(0, |t| t.e);
         for (id, i) in n.nodes.iter_mut() {
             let owes =
                 |&g: &u32| n.groups[g as usize].members.contains(id) && !self.has(id, (g, e));
             i.owes = pairs.iter().map(|p| p.0).filter(owes).collect();
         }
-        let moves = |g: u32| pairs.iter().any(|p| p.0 == g || p.1 == g);
+        let roots = move_roots(&pairs);
+        let moves = |g: u32| roots.contains_key(&g);
         let nodes = n.nodes.clone();
         let gone = |m: &NodeId| nodes.get(m).is_none_or(|i| i.dead);
         let leaving = |m: &NodeId| v.leaving.contains(m);
@@ -1547,15 +1578,16 @@ impl Coordinator {
         // current members only.
         // Connected sets of moving pairs (a group in several pairs): their members stay
         // identical, so a replacement covers every group of the set.
-        let mut root: BTreeMap<u32, u32> = BTreeMap::new();
-        for _ in 0..=pairs.len() {
-            for &(o, p) in &pairs {
-                let r = (*root.get(&o).unwrap_or(&o)).min(*root.get(&p).unwrap_or(&p));
-                root.extend([(o, r), (p, r)]);
-            }
+        let mut sets = BTreeMap::<_, MoveSet>::new();
+        for (&g, &root) in &roots {
+            sets.entry(root).or_default().groups.push(g);
         }
+        for &pair in &pairs {
+            sets.entry(roots[&pair.0]).or_default().pairs.push(pair);
+        }
+        // Keep pair order: a member can be stuck on just one edge of the set.
         for &(o, p) in &pairs {
-            let gs: Vec<u32> = (root.iter()).filter(|x| *x.1 == root[&o]).map(|x| *x.0).collect();
+            let MoveSet { groups: gs, pairs: lose } = &sets[&roots[&o]];
             let ms: Vec<NodeId> =
                 (gs.iter()).flat_map(|&g| n.groups[g as usize].members.iter().copied()).collect();
             // A tombstoned one first: a silent one may come back (rule (a): a joiner can't count).
@@ -1585,8 +1617,6 @@ impl Coordinator {
             // ...and only once the others applied the Seal of each losing group of the set (or
             // join all of it): prune needs them, and one that can no longer apply it (it needs a
             // snapshot, frozen by the move) would wedge the set behind the joiner (seed 985861).
-            let lose: Vec<(u32, u32)> =
-                (pairs.iter()).filter(|q| gs.contains(&q.0)).copied().collect();
             let sealed = |x: &NodeId| {
                 (lose.iter()).all(|&(g, q)| {
                     self.has(x, (g, e)) || self.has(x, (g, u64::MAX)) && self.has(x, (q, u64::MAX))
@@ -1614,7 +1644,7 @@ impl Coordinator {
             if !gs.iter().copied().all(drained) {
                 continue;
             }
-            for g in gs {
+            for &g in gs {
                 let gr = &mut n.groups[g as usize];
                 if gr.members.contains(&m) {
                     reconfig(gr, m, new, &live, &yielding, &mut load);
