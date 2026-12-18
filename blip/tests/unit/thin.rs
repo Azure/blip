@@ -25,6 +25,11 @@ case "$*" in
     info*) for dm in "$@"; do :; done; if [ -e "$dm.attr" ]; then /bin/cat "$dm.attr"; else /bin/cat attr; fi;;
     create\ blip-recovered-*) /bin/cat >> calls;;
     create\ blip-stripe-*-seed-raw\ --table\ *) :;;
+    create\ packed\ --table\ *)
+        [ /proc/self/fd/0 -ef state ] && [ ! -e packed ] || exit 1
+        echo "$4" > packed;;
+    table\ packed) if [ -e wrong ]; then echo stale; else /bin/cat packed; fi;;
+    remove\ --retry\ packed) [ /proc/self/fd/0 -ef state ] || exit 1; /bin/rm packed;;
     message\ blip-p\ 0\ delete\ 0) :;;
     message\ blip-p\ 0\ delete\ 2) :;;
     message\ blip-p\ 0\ create_thin\ 2) echo created > created; kill -KILL $$;;
@@ -68,6 +73,70 @@ esac
     }
     fs::write("entered", []).unwrap();
     true
+}
+
+#[test]
+fn staging_discards_pack_only_selected_extents_and_clean_up_under_lock() {
+    use std::os::unix::fs::PermissionsExt;
+    if !fake_dm() {
+        return;
+    }
+    let thin = Thin::open("state".into()).unwrap();
+    thin.lock().unwrap();
+    fs::write(
+        "blkdiscard",
+        r#"#!/bin/sh
+[ /proc/self/fd/0 -ef state ] || exit 1
+echo "$*" >> discarded
+if [ "$1" = /dev/mapper/packed ]; then
+    /bin/cat packed >> batches
+    echo end >> batches
+fi
+[ ! -e fail-discard ]
+"#,
+    )
+    .unwrap();
+    fs::set_permissions("blkdiscard", fs::Permissions::from_mode(0o755)).unwrap();
+    thin.discard_ranges("disk", std::iter::empty(), || false)
+        .unwrap();
+    let single = || std::iter::once((1 << 33, 65536));
+    assert!(thin.discard_ranges("disk", single(), || true).is_err());
+    thin.discard_ranges("disk", single(), || false).unwrap();
+    assert!(!Path::new("calls").exists());
+    assert_eq!(
+        fs::read_to_string("discarded").unwrap(),
+        "-o 8589934592 -l 65536 /dev/mapper/disk\n"
+    );
+
+    let runs = || crate::stripe::chunk_ranges(2051, |i| i % 2 == 0);
+    let packed = || thin.discard_many("packed", "253:1", runs(), || false);
+    fs::write("wrong", "").unwrap();
+    assert!(packed().unwrap_err().contains("unexpected staging table"));
+    assert!(!Path::new("packed").exists() && !Path::new("batches").exists());
+    fs::remove_file("wrong").unwrap();
+    fs::write("fail-discard", "").unwrap();
+    assert!(packed().unwrap_err().contains("blkdiscard"));
+    assert!(!Path::new("packed").exists());
+    fs::remove_file("fail-discard").unwrap();
+    fs::remove_file("batches").unwrap();
+    // Stop between batches. A retry starts again at the first absolute offset.
+    assert_eq!(
+        thin.discard_many("packed", "253:1", runs(), || Path::new("batches").exists())
+            .unwrap_err(),
+        "stopped"
+    );
+    assert!(!Path::new("packed").exists());
+    packed().unwrap();
+    let batches = fs::read_to_string("batches").unwrap();
+    let tables: Vec<_> = batches.split_terminator("end\n").map(str::trim).collect();
+    assert_eq!(tables.len(), 3);
+    assert_eq!(tables[0], tables[1]);
+    assert_eq!(tables[1].lines().count(), 1024);
+    assert_eq!(
+        tables[2],
+        "0 8192 linear 253:1 16777216\n8192 8192 linear 253:1 16793600"
+    );
+    assert!(!Path::new("packed").exists());
 }
 
 #[test]

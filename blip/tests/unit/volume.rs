@@ -267,18 +267,14 @@ fn writable_rechecks_both_pools_until_local() {
 }
 
 #[test]
-fn only_marked_chunks_can_be_discarded_even_across_batches() {
-    // The packed linear view restarts at sector zero each batch; the
-    // underlying offsets must stay absolute, including beyond 4 GiB.
-    let (table, sectors) = seed_table("253:1", 2048, &[0, 1, 1, 0, 1, 0]);
-    assert_eq!(
-        table,
-        "0 16384 linear 253:1 16785408\n16384 8192 linear 253:1 16809984"
-    );
-    assert_eq!(sectors, 24576);
-    assert_eq!(seed_table("253:1", 0, &[0; 2048]), (String::new(), 0));
+fn only_marked_chunks_can_be_hydrated_without_passdown() {
+    use crate::stripe::{CHUNK, chunk_ranges};
+    let have = [0, 1, 1, 0, 1, 0];
+    let ranges: Vec<_> = chunk_ranges(have.len(), |i| have[i] == 1).collect();
+    assert_eq!(ranges, [(CHUNK, 2 * CHUNK), (4 * CHUNK, CHUNK)]);
+    assert_eq!(chunk_ranges(2048, |_| false).next(), None);
     let status = "0 49152 clone 8 1/100 128 192/384 0 2 no_hydration no_discard_passdown 0 rw";
-    assert!(seed_status(status, 49152, sectors / 128));
+    assert!(seed_status(status, 49152, 192));
     assert!(!seed_status(status, 49152, 0));
     for bad in [
         status.replace("2 no_hydration no_discard_passdown", "1 no_hydration"),

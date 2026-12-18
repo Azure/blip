@@ -630,12 +630,92 @@ impl Thin {
         check_change(&["create", dm], &out)
     }
 
-    pub(crate) fn discard_mapping(&self, dm: &str) -> Result<(), String> {
-        let out = change_output(&self.directory, "blkdiscard", &[&path(dm)])?;
-        if !out.status.success() {
-            return Err(format!("blkdiscard {dm}: {}", out.status));
+    // An orphaned removal must also finish before a replacement can create
+    // another device under the same private name.
+    pub(crate) fn remove_mapping(&self, dm: &str) -> Result<(), String> {
+        if mapped(dm)? {
+            change(&self.directory, &["remove", "--retry", dm])?;
         }
         Ok(())
+    }
+
+    /// Also used on restart and finalization, before deleting a staging disk.
+    pub(crate) fn close_staging(&self, dm: &str) -> Result<(), String> {
+        self.remove_mapping(&format!("{dm}-chunks"))?;
+        self.remove_mapping(dm)
+    }
+
+    fn discard(&self, args: &[&str]) -> Result<(), String> {
+        let out = change_output(&self.directory, "blkdiscard", args)?;
+        if !out.status.success() {
+            return Err(format!(
+                "blkdiscard {}: {} {}",
+                args.join(" "),
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Discard validated, aligned byte ranges on an unpublished mapping only.
+    /// Callers must still prove hydration or mapping removal before publication.
+    pub(crate) fn discard_ranges(
+        &self,
+        dm: &str,
+        ranges: impl Iterator<Item = (u64, u64)>,
+        stopped: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let mut ranges = ranges.peekable();
+        let Some((at, len)) = ranges.next() else {
+            return Ok(());
+        };
+        if stopped() {
+            return Err("stopped".into());
+        }
+        let dev = path(dm);
+        if ranges.peek().is_none() {
+            return self.discard(&["-o", &at.to_string(), "-l", &len.to_string(), &dev]);
+        }
+        self.discard_many(
+            &format!("{dm}-chunks"),
+            &device_number(&dev)?,
+            std::iter::once((at, len)).chain(ranges),
+            stopped,
+        )
+    }
+
+    fn discard_many(
+        &self,
+        chunks: &str,
+        number: &str,
+        mut ranges: impl Iterator<Item = (u64, u64)>,
+        stopped: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        use std::fmt::Write as _;
+        // Bound both --table and the number of linear targets. Offsets on
+        // the underlying disk stay absolute as the packed view restarts.
+        let mut table = String::new();
+        loop {
+            table.clear();
+            let mut sectors = 0;
+            for (at, len) in ranges.by_ref().take(1024) {
+                let (at, len) = (at / 512, len / 512);
+                writeln!(table, "{sectors} {len} linear {number} {at}").unwrap();
+                sectors += len;
+            }
+            if table.is_empty() {
+                return Ok(());
+            }
+            if stopped() {
+                return Err("stopped".into());
+            }
+            self.create_mapping(chunks, table.trim_end())?;
+            let result =
+                check_staging(chunks, &table).and_then(|()| self.discard(&[&path(chunks)]));
+            change(&self.directory, &["remove", "--retry", chunks])?;
+            result?;
+        }
     }
 
     /// A Volume may have crashed with any prefix of its stack suspended.
@@ -728,6 +808,14 @@ pub(crate) fn device_record(name: &str) -> bool {
 pub(crate) fn mapped(dm: &str) -> Result<bool, String> {
     let p = path(dm);
     Path::new(&p).try_exists().map_err(|e| format!("{p}: {e}"))
+}
+
+pub(crate) fn check_staging(dm: &str, table: &str) -> Result<(), String> {
+    let live = run("dmsetup", &["table", dm])?;
+    if !live.split_whitespace().eq(table.split_whitespace()) {
+        return Err(format!("{dm}: unexpected staging table"));
+    }
+    Ok(())
 }
 
 /// Deactivates `path(dm)`, if active. Fails while it is open, e.g. by a VM.

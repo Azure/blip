@@ -104,11 +104,9 @@ impl Reconciler<Spec> for Volumes {
         let uid = v.metadata.uid.clone();
         blocking(&self.thin, move |thin| {
             let (name, top) = (format!("volume-{uid}"), format!("blip-{uid}"));
-            let all = [
-                "", "-chunks", "-seed", "-dst", "-int", "-raw", "-meta", "-src", "-src-int",
-                "-src-raw",
-            ];
-            for s in all {
+            thin::deactivate(&top)?;
+            close_seed(thin, &top)?;
+            for s in ["-int", "-raw", "-src", "-src-int", "-src-raw"] {
                 thin::deactivate(&format!("{top}{s}"))?;
             }
             for n in [format!("{name}.clone"), format!("{name}.new"), name] {
@@ -164,7 +162,7 @@ impl Disk<'_> {
             State::Copying(d, c) => self.provision(v, Some((&d, &c))),
             State::Fresh => self.provision(v, None),
             State::Preparing(_) => {
-                close_seed(&self.top)?;
+                close_seed(self.thin, &self.top)?;
                 self.thin.delete(&format!("{}.clone", self.name))?;
                 self.thin.delete(&format!("{}.new", self.name))?;
                 self.provision(v, None)
@@ -559,7 +557,7 @@ fn start_clone(
     {
         thin.create(&clone, c, None)?;
         let seeded = seed_clone(thin, name, top, view, have);
-        close_seed(top)?;
+        close_seed(thin, top)?;
         match seeded {
             Ok(()) => return state::publish_clone(thin, name),
             Err(e) => eprintln!("{name}: cannot reuse local chunks: {e}"),
@@ -578,7 +576,7 @@ fn start_clone(
 // a bitmap to reconstruct from a newer set of marks or replay over VM writes.
 fn seed_clone(thin: &Thin, name: &str, top: &str, view: &str, have: &[u8]) -> Result<(), String> {
     let (meta, dst) = (format!("{top}-meta"), format!("{top}-dst"));
-    let (seed, chunks) = (format!("{top}-seed"), format!("{top}-chunks"));
+    let seed = format!("{top}-seed");
     thin.activate(&meta, &format!("{name}.clone"))?;
     thin.activate(&dst, &format!("{name}.new"))?;
     let (meta, dst, src) = (
@@ -589,15 +587,8 @@ fn seed_clone(thin: &Thin, name: &str, top: &str, view: &str, have: &[u8]) -> Re
     let sectors = have.len() as u64 * (crate::stripe::CHUNK / 512);
     let table =
         format!("0 {sectors} clone {meta} {dst} {src} 128 2 no_hydration no_discard_passdown");
-    let create = |dm: &str, table: &str| {
-        thin.create_mapping(dm, table)?;
-        let live = run("dmsetup", &["table", dm])?;
-        if !live.split_whitespace().eq(table.split_whitespace()) {
-            return Err(format!("{dm}: unexpected staging table"));
-        }
-        Ok(())
-    };
-    create(&seed, &table)?;
+    thin.create_mapping(&seed, &table)?;
+    thin::check_staging(&seed, &table)?;
     let check = |done| {
         let status = run("dmsetup", &["status", &seed])?;
         if !seed_status(&status, sectors, done) {
@@ -606,47 +597,23 @@ fn seed_clone(thin: &Thin, name: &str, top: &str, view: &str, have: &[u8]) -> Re
         Ok(())
     };
     check(0)?;
-    let number = device_number(&path(&seed))?;
-    // One discard per batch rather than a process per stripe. Bound --table
-    // to at most 1024 linear targets even with alternating chunks.
-    const BATCH: usize = 2048;
-    let mut done = 0;
-    for (i, batch) in have.chunks(BATCH).enumerate() {
-        let (table, len) = seed_table(&number, i * BATCH, batch);
-        if len != 0 {
-            create(&chunks, &table)?;
-            thin.discard_mapping(&chunks)?;
-            thin::deactivate(&chunks)?;
-            done += len / 128;
-        }
-    }
+    let ranges = crate::stripe::chunk_ranges(have.len(), |i| have[i] == 1);
+    thin.discard_ranges(&seed, ranges, || false)?;
     std::fs::File::open(path(&seed))
         .and_then(|f| f.sync_all())
         .map_err(|e| format!("{seed}: {e}"))?;
-    check(done)
+    let marked = have.iter().filter(|&&b| b == 1).count() as u64;
+    check(marked * (crate::stripe::CHUNK / 512 / 128))
 }
 
-fn close_seed(top: &str) -> Result<(), String> {
-    for suffix in ["-chunks", "-seed", "-dst", "-meta"] {
-        thin::deactivate(&format!("{top}{suffix}"))?;
+fn close_seed(thin: &Thin, top: &str) -> Result<(), String> {
+    // Older constructors used this name for the packed linear mapping.
+    thin.remove_mapping(&format!("{top}-chunks"))?;
+    thin.close_staging(&format!("{top}-seed"))?;
+    for suffix in ["-dst", "-meta"] {
+        thin.remove_mapping(&format!("{top}{suffix}"))?;
     }
     Ok(())
-}
-
-fn seed_table(device: &str, first: usize, have: &[u8]) -> (String, u64) {
-    let chunk = crate::stripe::CHUNK / 512;
-    let mut offset = first as u64 * chunk;
-    let mut sectors = 0;
-    let mut rows = Vec::new();
-    for run in have.chunk_by(|a, b| a == b) {
-        let len = run.len() as u64 * chunk;
-        if run[0] == 1 {
-            rows.push(format!("{sectors} {len} linear {device} {offset}"));
-            sectors += len;
-        }
-        offset += len;
-    }
-    (rows.join("\n"), sectors)
 }
 
 fn seed_status(status: &str, sectors: u64, done: u64) -> bool {

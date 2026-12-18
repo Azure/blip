@@ -684,9 +684,8 @@ impl Reconciler<Spec> for Snapshots {
             nvme::unexport(&uid, std::slice::from_ref(&node))?;
             nvme::disconnect(&uid, &node);
             abort(thin, &uid)?;
-            for s in ["", "-new"] {
-                thin::deactivate(&format!("blip-{uid}{s}"))?;
-            }
+            thin::deactivate(&format!("blip-{uid}"))?;
+            thin.close_staging(&format!("blip-{uid}-new"))?;
             thin.delete(&format!("{st}.new"))?;
             if !striped {
                 let lock = rewrite_lock(&st);
@@ -905,7 +904,7 @@ impl Snapshots {
         if let Err(wait) = self.start(&m.uid, Kind::Replica, move |thin, job| {
             let r = fetch(thin, &n, &uid, (&addr, &public), fresh, base, &pools, job);
             if r.is_err() {
-                let _ = thin::deactivate(&format!("blip-{uid}-new"));
+                let _ = thin.close_staging(&format!("blip-{uid}-new"));
                 nvme::disconnect(&uid, &n);
             }
             r
@@ -1450,7 +1449,7 @@ fn fetch(
     // A process crash can leave the partially copied .new active. Retire
     // its mapping before create deletes the staging disk and reuses its id.
     let dm = format!("blip-{uid}-new");
-    thin::deactivate(&dm)?;
+    thin.close_staging(&dm)?;
     if let Some(from) = from {
         let b = state(from);
         let mut d = thin.checked(&b)?.ok_or(format!("missing {b}"))?;
@@ -1466,9 +1465,14 @@ fn fetch(
         thin.create(&new, &fresh, None)?;
     }
     thin.activate(&dm, &new)?;
+    let holes = ranges
+        .iter()
+        .filter(|r| r.0 == 'z')
+        .map(|&(_, at, len)| (at, len));
+    thin.discard_ranges(&dm, holes, || job.stopped())?;
     copy_mapped(&src, &thin::path(&dm), &ranges, job)
         .map_err(|e| format!("{uid} namespace 1 -> {dm}: {e}"))?;
-    thin::deactivate(&dm)?;
+    thin.close_staging(&dm)?;
     if ranges.iter().any(|r| r.0 == 'z') {
         let d = thin.checked(&new)?.ok_or("missing staged replica")?;
         check_discards(&metadata_xml(&d, None)?, &d, &ranges)?;
@@ -1481,20 +1485,14 @@ fn fetch(
     Ok(())
 }
 
-/// Apply a validated map to the private staging disk. Open at least one
+/// Copy mapped data after trimming the private staging disk. Open at least one
 /// descriptor so even a discard-only delta reaches the flush barrier.
 fn copy_mapped(src: &File, path: &str, ranges: &[Run], job: &Job) -> Result<(), String> {
     let mut total = 0;
     let mut count = 0;
-    for &(c, at, len) in ranges {
+    for &(_, _, len) in ranges.iter().filter(|r| r.0 == 'c') {
         if job.stopped() {
             return Err("stopped".into());
-        }
-        if c == 'z' {
-            // Blocks the base has and the Snapshot not: unmapped, they read as zeros.
-            let (o, l) = (at.to_string(), len.to_string());
-            run("blkdiscard", &["-o", &o, "-l", &l, path])?;
-            continue;
         }
         total += len;
         count += len.div_ceil(CHUNK);

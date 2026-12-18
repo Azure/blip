@@ -23,7 +23,7 @@ use crate::controller::Reconciler;
 use crate::crypt::{self, Format};
 use crate::snapshot::{self, Job, Kind, Snapshot, Snapshots, state};
 use crate::thin::{self, Dev, Thin, path};
-use crate::{cache, host, nvme, pool, run};
+use crate::{cache, host, nvme, pool};
 
 mod readers;
 use readers::{Peer, Readers};
@@ -161,6 +161,24 @@ fn slot_chunks(slot: usize, width: usize, count: usize) -> impl Iterator<Item = 
 
 fn complete(have: &[u8], slot: usize, width: usize) -> bool {
     slot_chunks(slot, width, have.len()).all(|i| have[i] == 1)
+}
+
+// Coalesce before batching, without materializing a fragmented disk's runs.
+pub(crate) fn chunk_ranges(
+    count: usize,
+    selected: impl Fn(usize) -> bool,
+) -> impl Iterator<Item = (u64, u64)> {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < count && !selected(i) {
+            i += 1;
+        }
+        let start = i;
+        while i < count && selected(i) {
+            i += 1;
+        }
+        (i != start).then(|| (start as u64 * CHUNK, (i - start) as u64 * CHUNK))
+    })
 }
 
 fn owners(chunk: usize, width: usize) -> [usize; 2] {
@@ -970,6 +988,7 @@ impl Parent {
         name: &str,
         dm: &str,
         transfer: Option<&Transfer>,
+        job: &Job,
     ) -> Result<bool, String> {
         thin.create_from(new, &self.dev, Some(&self.name), Some(&self.dm))?;
         let child = thin.checked(new)?.ok_or("missing shard fork")?;
@@ -981,34 +1000,17 @@ impl Parent {
             )
         };
         let mut map = mappings()?;
-        let dirty = |i: usize| self.have[i] == 0 && map[i] != 0;
-        // Bound the number of discard calls for a fragmented parent. A fresh
-        // disk also reuses local data, but copies it rather than sharing blocks.
-        let discards = (0..map.len())
-            .filter(|&i| dirty(i) && (i == 0 || !dirty(i - 1)))
-            .count();
-        if discards > 64 {
-            return Ok(false);
-        }
-        thin.activate(dm, new)?;
-        let mut i = 0;
-        while i < map.len() {
-            if !dirty(i) {
-                i += 1;
-                continue;
+        let mut dirty = chunk_ranges(map.len(), |i| self.have[i] == 0 && map[i] != 0).peekable();
+        if dirty.peek().is_some() {
+            thin.activate_checked(dm, new, &child)?;
+            let result = thin.discard_ranges(dm, dirty, || job.stopped());
+            thin.close_staging(dm)?;
+            result?;
+            if job.stopped() {
+                return Err("stopped".into());
             }
-            let start = i;
-            while i < map.len() && dirty(i) {
-                i += 1;
-            }
-            let offset = (start as u64 * CHUNK).to_string();
-            let length = ((i - start) as u64 * CHUNK).to_string();
-            run("blkdiscard", &["-o", &offset, "-l", &length, &path(dm)])?;
-        }
-        thin::deactivate(dm)?;
-        // A complete slot may go straight to export without a copy worker
-        // to flush or scrub it. Check the committed mappings after discard.
-        if discards != 0 {
+            // A complete slot may go straight to export without a copy worker
+            // to flush or scrub it. Check the committed mappings after discard.
             for (bits, &have) in map.iter_mut().zip(&self.have) {
                 if have == 0 {
                     *bits = 0;
@@ -1351,7 +1353,7 @@ fn remove(thin: &Thin, uid: &str, shared: &str, node: &str, kind: &str) -> Resul
     let name = state(&format!("{uid}-{kind}"));
     nvme::unexport(&export_id(shared, node, kind), &[])?;
     if kind == "shard" {
-        thin::deactivate(&format!("blip-{id}-fork"))?;
+        thin.close_staging(&format!("blip-{id}-fork"))?;
     }
     for dm in [wire(&id), raw(&id)] {
         thin::deactivate(&dm)?;
@@ -1861,7 +1863,7 @@ impl Snapshots {
                 ..Dev::default()
             };
             let fork = format!("blip-{id}-fork");
-            thin::deactivate(&fork)?;
+            thin.close_staging(&fork)?;
             if track {
                 transfer = Some(Transfer::open(thin, &id, true)?);
             }
@@ -1881,7 +1883,7 @@ impl Snapshots {
                     p.verify_columns(job);
                     if job.stopped()
                         || p.have.contains(&1)
-                            && p.fork_shard(thin, &new, &name, &fork, transfer.as_ref())?
+                            && p.fork_shard(thin, &new, &name, &fork, transfer.as_ref(), job)?
                     {
                         return Ok(());
                     }
