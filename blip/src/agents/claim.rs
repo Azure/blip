@@ -1,13 +1,14 @@
 //! Authenticate a guest route against records in this host's tenant. The VM's
 //! claim label is a lookup key, never authority to speak for a Sandbox.
 use super::*;
+use ring::digest::{SHA256, digest};
 use serde::Serialize;
-use tenon_client::Read;
+use tenon_client::{Api, Object, Read};
 
 pub(super) struct Binding {
     pub path: String,
     pub attempt: u64,
-    pub claim: Value,
+    pub session: Value,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -50,40 +51,81 @@ impl Offer {
 
 const CLAIM: &str = "compute.tenon.io/claim";
 
-pub(super) async fn active_claim(
-    client: &Client,
-    destination: &str,
-    vm: &str,
-    name: &str,
-) -> Result<(Object, Binding)> {
-    // The live service already pins the claim label. Use it only as a lookup
-    // key and read all three records together, even for the first hello.
-    let claim = key(name);
-    let rows = client
-        .begin()
-        .reads([
-            Read::get(&api(client, "sandboxattempts"), &claim).peek(),
-            Read::get(&api(client, "virtualmachineclaims"), &claim).peek(),
-            Read::get(&api(client, "virtualmachines"), &key(vm)).peek(),
-        ])
-        .await?;
-    check_route(destination, name, rows)
+impl Agent<'_> {
+    pub(super) async fn authenticate(&self) -> Result<Binding> {
+        if !self.live.active() {
+            return Err("inactive".into());
+        }
+        // The live service pins the claim label. Use it only as a lookup
+        // key and read all three records together, even for the first hello.
+        let api = |resource| Api::<Object>::new(self.client, crate::API_VERSION, resource);
+        let key = |name: &str| ("default".into(), name.into());
+        let claim = key(&self.guest.claim);
+        let rows = self
+            .client
+            .begin()
+            .reads([
+                Read::get(&api("sandboxattempts"), &claim).peek(),
+                Read::get(&api("virtualmachineclaims"), &claim).peek(),
+                Read::get(&api("virtualmachines"), &key(self.vm)).peek(),
+            ])
+            .await?;
+        let binding = check_route(
+            &self.relay.host,
+            &self.guest,
+            self.vm,
+            self.uid,
+            self.relay.local.session(),
+            rows,
+        )?;
+        if !self.live.active() {
+            return Err("stale VM".into());
+        }
+        Ok(binding)
+    }
 }
 
 fn check_route(
-    destination: &str,
-    name: &str,
+    host: &Host,
+    guest: &Guest,
+    vm: &str,
+    uid: &str,
+    session: Value,
     rows: Vec<Option<Value>>,
-) -> Result<(Object, Binding)> {
+) -> Result<Binding> {
     let mut rows = rows.into_iter();
     let attempt = rows.next().flatten().ok_or("missing attempt")?;
     let claim = rows.next().flatten().ok_or("missing claim")?;
     let v: Object = serde_json::from_value(rows.next().flatten().ok_or("missing VM")?)?;
-    if v.metadata.labels.get(CLAIM).map(String::as_str) != Some(name) {
+    if v.metadata.labels.get(CLAIM) != Some(&guest.claim) {
         return Err("stale VM claim".into());
     }
-    let binding = validate(destination, name, &attempt, claim)?;
-    Ok((v, binding))
+    let offer = validate(&host.uid, &guest.claim, &attempt, &claim)?;
+    let status = v.rest.get("status").ok_or("missing VM status")?;
+    let annotations = &claim["metadata"]["annotations"];
+    if session.is_null()
+        || v.metadata.uid != uid
+        || !v.metadata.deletion_timestamp.is_empty()
+        || status["session"] != session
+        || status["phase"] != "Running"
+        || annotations["compute.tenon.io/claim-vm-uid"] != uid
+        || annotations["compute.tenon.io/claim-vm"] != vm
+        || annotations["compute.tenon.io/claim-interface-uid"] != guest.iface.metadata.uid
+        || claim["status"]["node"] != host.name
+        || claim["status"]["address"] != guest.iface.spec.ip
+        || v.metadata
+            .annotations
+            .get("compute.tenon.io/claim-uid")
+            .map(String::as_str)
+            != claim["metadata"]["uid"].as_str()
+    {
+        return Err("stale VM".into());
+    }
+    Ok(Binding {
+        path: format!("/guest/{}/{}/{}", offer.origin, offer.name, offer.sandbox),
+        attempt: offer.attempt,
+        session,
+    })
 }
 
 // All three guest route segments are Tenon names or UIDs. In particular a
@@ -99,7 +141,7 @@ fn segment(s: &str) -> bool {
         })
 }
 
-fn validate(destination: &str, name: &str, attempt: &Value, claim: Value) -> Result<Binding> {
+fn validate(destination: &str, name: &str, attempt: &Value, claim: &Value) -> Result<Offer> {
     let spec = &attempt["spec"];
     let offer = Offer::deserialize(&spec["offer"])?;
     let held = attempt["metadata"]["finalizers"]
@@ -119,8 +161,8 @@ fn validate(destination: &str, name: &str, attempt: &Value, claim: Value) -> Res
     }
     // A matching name and spec alone cannot distinguish a recreated claim.
     let mut expected = json!({"pool":offer.pool, "disks":offer.disks});
-    if let Some(init) = offer.init {
-        expected["init"] = init.into();
+    if let Some(init) = &offer.init {
+        expected["init"] = init.as_str().into();
     }
     let m = &claim["metadata"];
     if m["uid"].as_str().is_none_or(str::is_empty)
@@ -136,11 +178,7 @@ fn validate(destination: &str, name: &str, attempt: &Value, claim: Value) -> Res
     {
         return Err("inactive claim".into());
     }
-    Ok(Binding {
-        path: format!("/guest/{}/{}/{}", offer.origin, offer.name, offer.sandbox),
-        attempt: offer.attempt,
-        claim,
-    })
+    Ok(offer)
 }
 
 #[cfg(test)]

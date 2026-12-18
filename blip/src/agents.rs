@@ -11,19 +11,17 @@ use std::time::Duration;
 
 use http_body_util::{BodyExt, Limited};
 use hyper::Request;
-use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tenon_client::Client;
 use tenon_client::proxy::{Tls, forward};
-use tenon_client::{Api, Client, Key, Object};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::{
-    API_VERSION,
     fabric::{Grants, Host},
     guest::Live,
     host,
@@ -49,14 +47,6 @@ pub struct Relay {
     local: host::Local,
     grants: Grants,
     limit: u64,
-}
-
-fn api(client: &Client, resource: &str) -> Api<Object> {
-    Api::new(client, API_VERSION, resource)
-}
-
-fn key(name: &str) -> Key {
-    ("default".into(), name.into())
 }
 
 fn token() -> String {
@@ -165,36 +155,8 @@ impl Agent<'_> {
     }
 
     async fn exchange(&self, mut input: Value) -> Result<Value> {
-        let (vm, uid, live) = (self.vm, self.uid, self.live);
-        if !live.active() {
-            return Err("inactive".into());
-        }
-        input["runner"] = json!(uid);
-        let (v, binding) =
-            claim::active_claim(self.client, &self.relay.host.uid, vm, &self.guest.claim).await?;
-        let c = &binding.claim;
-        let session = self.relay.local.session();
-        let status = v.rest.get("status").ok_or("missing VM status")?;
-        if session.is_null()
-            || v.metadata.uid != uid
-            || !v.metadata.deletion_timestamp.is_empty()
-            || status["session"] != session
-            || status["phase"] != "Running"
-            || c["metadata"]["annotations"]["compute.tenon.io/claim-vm-uid"] != uid
-            || c["metadata"]["annotations"]["compute.tenon.io/claim-vm"] != vm
-            || c["metadata"]["annotations"]["compute.tenon.io/claim-interface-uid"]
-                != self.guest.iface.metadata.uid
-            || c["status"]["node"] != self.relay.host.name
-            || c["status"]["address"] != self.guest.iface.spec.ip
-            || v.metadata
-                .annotations
-                .get("compute.tenon.io/claim-uid")
-                .map(String::as_str)
-                != c["metadata"]["uid"].as_str()
-            || !live.active()
-        {
-            return Err("stale VM".into());
-        }
+        let binding = self.authenticate().await?;
+        input["runner"] = json!(self.uid);
         let mut body = json!({"attempt":binding.attempt});
         body["input"] = input;
         let req = Request::post(binding.path).body(body.to_string().into())?;
@@ -204,7 +166,7 @@ impl Agent<'_> {
             .collect()
             .await?
             .to_bytes();
-        if !live.active() || self.relay.local.session() != session {
+        if !self.live.active() || self.relay.local.session() != binding.session {
             return Err("displaced".into());
         }
         let out = if status.is_success() {
