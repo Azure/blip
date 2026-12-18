@@ -401,7 +401,7 @@ pub async fn run(
     opts: Arc<controller::Opts>,
     script: &str,
     plan: &Plan,
-    mut reporter: controller::Lua,
+    mut reporter: controller::Reporter,
 ) {
     loop {
         let lease = match plan.placement {
@@ -440,7 +440,7 @@ async fn instance(
     script: &str,
     plan: &Plan,
     lease: Option<Lease>,
-    reporter: &mut controller::Lua,
+    reporter: &mut controller::Reporter,
 ) -> Result<()> {
     let (lua, budget) =
         Script::sandbox(&runtime.name, opts.memory, opts.timeout).map_err(Error::runtime)?;

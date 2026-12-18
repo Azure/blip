@@ -362,9 +362,6 @@ pub(crate) struct Reporter {
     failed: Arc<AtomicU64>,
 }
 
-// Fleet's existing controller::Lua parameter now receives only the reporter.
-pub(crate) use Reporter as Lua;
-
 async fn control(
     (name, definition, group, reconciles): (String, Arc<Definition>, u64, Arc<Semaphore>),
     client: Client,
