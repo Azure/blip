@@ -250,9 +250,12 @@ impl Links {
     }
 
     /// Hold through hotplug or boot so finalize cannot race the tap handoff.
-    pub async fn attach(&self, links: &[Arc<Iface>]) -> Result<Vec<MutexGuard<'_, Ready>>, String> {
+    pub async fn attach<'a>(
+        &self,
+        links: impl Iterator<Item = &'a Iface> + Clone,
+    ) -> Result<Vec<MutexGuard<'_, Ready>>, String> {
         // Lock once per bucket, in a common order even for a multihomed guest.
-        let mut order: Vec<_> = links.iter().map(|i| bucket(&i.metadata.uid)).collect();
+        let mut order: Vec<_> = links.clone().map(|i| bucket(&i.metadata.uid)).collect();
         order.sort_unstable();
         order.dedup();
         let mut guards = Vec::with_capacity(order.len());

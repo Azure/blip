@@ -27,18 +27,20 @@ fn only_a_bound_isolated_vm_gets_the_mortise_service() {
     }))
     .unwrap();
     let mesh = crate::net::Mesh::new(&policy, true).unwrap();
-    let iface = |ip| {
-        Arc::new(
+    let iface = |ip| Device {
+        source: Arc::new(
             serde_json::from_value::<Iface>(json!({
                 "metadata":{"name":"one", "labels":{POOL:"pool"}},
                 "spec":{"ip":ip, "prefixLength":24}
             }))
             .unwrap(),
-        )
+        ),
+        config: Value::Null,
     };
     let isolated = [iface("10.3.0.2")];
     let internet = [iface("10.2.0.2")];
-    let service = |v: &Vm, nets: &[Arc<Iface>]| v.service(Some(&mesh), nets, Path::new("/vm"));
+    let service =
+        |v: &Vm, nets: &[Device<Arc<Iface>>]| v.service(Some(&mesh), nets, Path::new("/vm"));
     let mut v = vm(json!({"networks":[{"interface":"one"}]}), json!({}));
     v.metadata.name = "one".into();
     v.metadata.namespace = "default".into();
@@ -65,7 +67,7 @@ fn only_a_bound_isolated_vm_gets_the_mortise_service() {
         service(&v, &internet),
         Ok(Some(Service::Agent(_)))
     ));
-    assert!(service(&v, &[internet[0].clone(), isolated[0].clone()]).is_err());
+    assert!(service(&v, &[iface("10.2.0.2"), iface("10.3.0.2")]).is_err());
     assert!(service(&v, &[iface("10.4.0.2")]).is_err());
     for edit in [
         |m: &mut Meta| m.namespace = "other".into(),
@@ -132,9 +134,12 @@ fn pending_attachment_follows_uid_across_backfill_but_not_replacement_or_unplug(
         json!({"running": true, "disks": [{"volume": "root"}]}),
         json!({}),
     );
-    let uids = ["original".to_string()];
+    let disks = [Device {
+        source: "original".into(),
+        config: Value::Null,
+    }];
     let check = |latest: &Vm, uid: &str, phase: &str| {
-        check_plan(&guest, Some(latest), &uids, |name| {
+        check_plan(&guest, Some(latest), &disks, |name| {
             assert_eq!(name, "root");
             let mut v = Volume::default();
             v.metadata.uid = uid.into();
@@ -146,7 +151,7 @@ fn pending_attachment_follows_uid_across_backfill_but_not_replacement_or_unplug(
         check(&guest, "original", phase).unwrap();
         assert!(check(&guest, "replacement", phase).is_err());
     }
-    assert!(check_plan(&guest, Some(&guest), &uids, |_| None).is_err());
+    assert!(check_plan(&guest, Some(&guest), &disks, |_| None).is_err());
     let mut latest = guest.clone();
     latest.metadata.uid = "same-name-replacement".into();
     assert!(check(&latest, "original", "Ready").is_err());
@@ -178,20 +183,23 @@ fn dependency_kicks_follow_namespaced_device_references() {
 
 #[test]
 fn acknowledges_only_the_requested_stop() {
-    let vm = vm(json!({"running": false, "stopToken": "second"}), json!({}));
+    let mut vm = vm(
+        json!({"running": false, "stopToken": "second",
+        "disks": [{"volume":"work"}, {"volume":"root"}]}),
+        json!({}),
+    );
     assert_eq!(
-        vm.status("Stopped", vec!["disk".into()]),
+        vm.status(),
         json!({
             "phase": "Stopped", "message": "", "volumes": [], "stoppedToken": "second",
             "userspace": false, "init": null
         })
     );
+    vm.spec.running = true;
+    assert_eq!(vm.status()["volumes"], json!(["work", "root"]));
+    assert_eq!(vm.status().get("stoppedToken"), Some(&Value::Null));
     assert_eq!(
-        vm.status("Running", vec![]).get("stoppedToken"),
-        Some(&Value::Null)
-    );
-    assert_eq!(
-        Vm::default().status("Stopped", vec![]).get("stoppedToken"),
+        Vm::default().status().get("stoppedToken"),
         Some(&Value::Null)
     );
 }
@@ -401,6 +409,33 @@ fn finds_volume_disks() {
     );
     assert_eq!(disk_uid(&json!({"path": "/dev/sda"})), None);
     assert_eq!(disk_uid(&json!({})), None);
+}
+
+#[tokio::test]
+async fn hotplug_ignores_defaults_and_readds_changed_devices_in_spec_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("api.sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let want = ["work", "data", "extra", "root"].map(|uid| Device {
+        source: uid,
+        config: json!({"path": volume::device(uid), "readonly": false}),
+    });
+    let live = json!([
+        {"id":"keep", "path":volume::device("data"), "readonly":false, "sparse":true},
+        {"id":"change", "path":volume::device("work"), "readonly":true}
+    ]);
+    let (add, request) = timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            changes(&sock, &live, &want),
+            serve(&listener, "204 No Content", "")
+        )
+    })
+    .await
+    .unwrap();
+    assert!(request.starts_with("PUT /api/v1/vm.remove-device "));
+    assert!(request.ends_with(r#"{"id":"change"}"#));
+    let added: Vec<_> = add.unwrap().iter().map(|d| d.source).collect();
+    assert_eq!(added, ["work", "extra", "root"]);
 }
 
 async fn serve(listener: &tokio::net::UnixListener, status: &str, body: &str) -> String {

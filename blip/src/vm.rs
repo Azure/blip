@@ -22,7 +22,7 @@ use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::{sleep, timeout};
 
 use crate::boot;
-use crate::controller::{Object, Reconciler};
+use crate::controller::{Object, Reconciler, applied};
 use crate::guest::{self, Proxy, Service};
 use crate::iface::{self, Iface};
 use crate::run;
@@ -116,6 +116,12 @@ struct Network {
     interface: String,
 }
 
+/// Keep the Volume UID or interface that must be locked with its VMM config.
+struct Device<T> {
+    source: T,
+    config: Value,
+}
+
 pub struct Vms {
     pub local: crate::host::Local,
     /// Holds a directory per VM, named after its uid.
@@ -158,7 +164,7 @@ impl Reconciler<Spec> for Vms {
                 "userspace": false, "init": null}),
             )
         };
-        let (mut disks, mut plugged) = (vec![], vec![]);
+        let mut disks = vec![];
         let mut exclusive = HashSet::new();
         for d in &vm.spec.disks {
             if d.volume.is_empty() {
@@ -191,8 +197,10 @@ impl Reconciler<Spec> for Vms {
             if !d.serial.is_empty() {
                 disk["serial"] = d.serial.clone().into();
             }
-            disks.push(disk);
-            plugged.push(d.volume.clone());
+            disks.push(Device {
+                source: uid.clone(),
+                config: disk,
+            });
         }
         let mut nets = vec![];
         let mut taps = HashSet::new();
@@ -209,10 +217,12 @@ impl Reconciler<Spec> for Vms {
             let Some(i) = i.filter(|i| i.status["phase"] == "Ready") else {
                 return waiting(format!("network interface {}", n.interface));
             };
-            if !taps.insert(iface::tap(&i.metadata.uid)) {
+            let tap = iface::tap(&i.metadata.uid);
+            let config = fields(&[("tap", &tap), ("mac", &i.spec.mac)]);
+            if !taps.insert(tap) {
                 return Err(format!("duplicate network interface {}", n.interface));
             }
-            nets.push(i);
+            nets.push(Device { source: i, config });
         }
         let b = &vm.spec.boot;
         let mut files = vec![];
@@ -232,7 +242,7 @@ impl Reconciler<Spec> for Vms {
         }
         let keep: Vec<_> = files.into_iter().map(|(_, p)| p).collect();
         boot::prune(&dir, &cache, &keep);
-        let mut status = vm.status("Running", plugged);
+        let mut status = vm.status();
         status["session"] = session;
         let guest = self.identity.guest(&vm.metadata.uid);
         status["userspace"] = guest.userspace.into();
@@ -263,7 +273,7 @@ impl Vm {
     fn service(
         &self,
         fabric: Option<&crate::net::Mesh>,
-        nets: &[Arc<Iface>],
+        nets: &[Device<Arc<Iface>>],
         dir: &Path,
     ) -> Result<Option<Service>, String> {
         let m = &self.metadata;
@@ -272,7 +282,7 @@ impl Vm {
             .get(CLAIM)
             .filter(|c| !c.is_empty() && self.spec.disks.iter().any(|d| d.serial == "root"));
         if let Some(mesh) = fabric {
-            for i in nets {
+            for Device { source: i, .. } in nets {
                 let policy = i
                     .address()
                     .and_then(|a| mesh.egress(a))
@@ -296,13 +306,13 @@ impl Vm {
                 return Ok(bound.then_some(Service::Mortise));
             }
         }
-        if let (Some(claim), Some(i)) = (claim, nets.first()) {
+        if let (Some(claim), Some(net)) = (claim, nets.first()) {
             return Ok(Some(Service::Agent(crate::agents::Guest {
                 claim: claim.clone(),
                 path: dir.join("vsock.sock"),
                 workspace: self.spec.disks.iter().any(|d| d.serial == "work"),
                 init: self.spec.init.is_some(),
-                iface: i.clone(),
+                iface: net.source.clone(),
             })));
         }
         // A pool guest must receive the claim's root and command together.
@@ -346,7 +356,7 @@ impl Vm {
             return Ok(None);
         }
         let _guard = stop(dir, grace, locks, &self.metadata.uid).await?;
-        Ok(Some(self.status("Stopped", vec![])))
+        Ok(Some(self.status()))
     }
 
     pub fn volumes(&self) -> impl Iterator<Item = &str> + Clone {
@@ -372,12 +382,11 @@ impl Vm {
         self.metadata.namespace == key.0 && self.interfaces().any(|name| name == key.1)
     }
 
-    fn status(&self, phase: &str, mut volumes: Vec<String>) -> Value {
-        let token = if phase == "Stopped" {
-            volumes.clear();
-            self.spec.stop_token.as_deref()
+    fn status(&self) -> Value {
+        let (phase, volumes, token) = if self.spec.running {
+            ("Running", self.volumes().collect(), None)
         } else {
-            None
+            ("Stopped", vec![], self.spec.stop_token.as_deref())
         };
         json!({"phase": phase, "message": "", "volumes": volumes, "stoppedToken": token,
             "userspace": false, "init": null})
@@ -397,7 +406,7 @@ impl Vms {
             .map_or(self.stop, Duration::from_secs)
     }
 
-    fn serve(&self, vm: &Vm, dir: &Path, nets: &[Arc<Iface>]) -> Result<(), String> {
+    fn serve(&self, vm: &Vm, dir: &Path, nets: &[Device<Arc<Iface>>]) -> Result<(), String> {
         let m = &vm.metadata;
         let mesh = self.fabric.as_ref().map(|f| f.borrow().mesh.clone());
         let service = vm.service(mesh.as_deref(), nets, dir);
@@ -412,7 +421,7 @@ impl Vms {
         // the host session, even when the VM name and UID have not changed.
         let pin = matches!(service, Service::Mortise).then(|| {
             let ifaces = self.ifaces.inf.clone();
-            let iface = nets[0].metadata.uid.clone();
+            let iface = nets[0].source.metadata.uid.clone();
             let pool = m.labels.get(POOL).cloned();
             let local = self.local.clone();
             let session = local.session();
@@ -497,8 +506,8 @@ async fn converge(
     vm: &Vm,
     dir: &Path,
     files: &[(&str, String)],
-    disks: Vec<Value>,
-    nets: Vec<Arc<Iface>>,
+    disks: Vec<Device<String>>,
+    nets: Vec<Device<Arc<Iface>>>,
 ) -> Result<Option<&'static str>, String> {
     let want = render(vm, dir, cx.host, files)?;
     let sock = dir.join("api.sock");
@@ -511,7 +520,7 @@ async fn converge(
     let fresh = plan == Action::Start;
     let started = Instant::now();
     if fresh {
-        for i in &nets {
+        for Device { source: i, .. } in &nets {
             if !cx.ifaces.prepared(i).await {
                 return Err(format!("waiting for network interface {}", i.metadata.name));
             }
@@ -534,18 +543,13 @@ async fn converge(
         let resize = json!({"desired_vcpus": r.cpus, "desired_ram": memory});
         ch(&sock, Method::PUT, "vm.resize", Some(&resize)).await?;
     }
-    let devices = nets
-        .iter()
-        .map(|i| fields(&[("tap", &iface::tap(&i.metadata.uid)), ("mac", &i.spec.mac)]))
-        .collect();
-    let add = changes(&sock, &live["net"], devices).await?;
-    let added: Vec<_> = nets
-        .into_iter()
-        .filter(|i| add.iter().any(|w| w["tap"] == iface::tap(&i.metadata.uid)))
-        .collect();
-    let links = cx.ifaces.attach(&added).await?;
-    for w in add {
-        ch(&sock, Method::PUT, "vm.add-net", Some(&w)).await?;
+    let add = changes(&sock, &live["net"], &nets).await?;
+    let links = cx
+        .ifaces
+        .attach(add.iter().map(|d| d.source.as_ref()))
+        .await?;
+    for net in add {
+        ch(&sock, Method::PUT, "vm.add-net", Some(&net.config)).await?;
     }
     // A running VMM has opened the taps. A fresh one may wait until vm.boot,
     // so only that path holds the ordered tap buckets while locking disks.
@@ -554,30 +558,26 @@ async fn converge(
     }
     {
         let current = live["disks"].as_array().into_iter().flatten();
-        let attach = lock_disks(current.chain(&disks).filter_map(disk_uid)).await;
+        let desired = disks.iter().map(|d| d.source.as_str());
+        let attach = lock_disks(current.filter_map(disk_uid).chain(desired)).await;
         // Boot fetches, shutdown and lock contention can outlive an unplug or
         // same-name Volume replacement. Never switch UIDs under the old locks.
-        let uids: Vec<_> = disks
-            .iter()
-            .filter_map(disk_uid)
-            .map(str::to_owned)
-            .collect();
         let m = &vm.metadata;
         let check = || {
             let latest = cx.vms.get(&(m.namespace.clone(), m.name.clone()));
-            check_plan(vm, latest.as_deref(), &uids, |name| {
+            check_plan(vm, latest.as_deref(), &disks, |name| {
                 cx.available(&(m.namespace.clone(), name.to_owned()))
             })
         };
         check()?;
-        let add = changes(&sock, &live["disks"], disks).await?;
+        let add = changes(&sock, &live["disks"], &disks).await?;
         let boot_with_disks = fresh && !add.is_empty();
-        for w in add {
-            let uid = disk_uid(&w).ok_or_else(|| format!("disk is not a Volume: {w}"))?;
+        for disk in add {
             // Eject is asynchronous. Wait for the old mapping to close even on re-add.
-            tokio::task::block_in_place(|| check_device(uid, w["readonly"] == true))?;
+            let read_only = disk.config["readonly"] == true;
+            tokio::task::block_in_place(|| check_device(&disk.source, read_only))?;
             check()?;
-            ch(&sock, Method::PUT, "vm.add-disk", Some(&w)).await?;
+            ch(&sock, Method::PUT, "vm.add-disk", Some(&disk.config)).await?;
         }
         // A fresh VMM may not open its configured disks until boot.
         if boot_with_disks {
@@ -598,7 +598,7 @@ async fn converge(
 fn check_plan(
     vm: &Vm,
     latest: Option<&Vm>,
-    uids: &[String],
+    disks: &[Device<String>],
     available: impl Fn(&str) -> Option<Arc<Volume>>,
 ) -> Result<(), String> {
     if !latest.is_some_and(|v| {
@@ -606,13 +606,13 @@ fn check_plan(
             && v.metadata.deletion_timestamp.is_empty()
             && v.spec.running
             && v.spec.disks == vm.spec.disks
-    }) || uids.len() != vm.spec.disks.len()
+    }) || disks.len() != vm.spec.disks.len()
     {
         return Err("VM disk request changed".into());
     }
     // Hydrating/Copying progress and completion do not invalidate an attachment.
-    for (d, uid) in vm.spec.disks.iter().zip(uids) {
-        if available(&d.volume).is_none_or(|v| v.metadata.uid != *uid) {
+    for (d, disk) in vm.spec.disks.iter().zip(disks) {
+        if available(&d.volume).is_none_or(|v| v.metadata.uid != disk.source) {
             return Err(format!("volume {} changed or unavailable", d.volume));
         }
     }
@@ -853,24 +853,23 @@ fn disk_uid(d: &Value) -> Option<&str> {
     Path::new(path).file_name()?.to_str()?.strip_prefix("blip-")
 }
 
-/// Removes unwanted devices and returns the missing devices. A live
-/// device matches the wanted one with the most fields among those whose fields it has all of.
-/// Removal completes when the guest acknowledges the eject.
-async fn changes(sock: &Path, live: &Value, mut want: Vec<Value>) -> Result<Vec<Value>, String> {
+/// Paths and taps are unique, so at most one request matches even with VMM defaults.
+/// Preserve spec order for the missing devices: the pool puts the root disk last.
+async fn changes<'a, T>(
+    sock: &Path,
+    live: &Value,
+    want: &'a [Device<T>],
+) -> Result<Vec<&'a Device<T>>, String> {
+    let mut add: Vec<_> = want.iter().collect();
     for d in live.as_array().into_iter().flatten() {
-        let fit = want.iter().enumerate().filter(|(_, w)| {
-            w.as_object()
-                .is_some_and(|w| w.iter().all(|(k, v)| d[k] == *v))
-        });
-        match fit.max_by_key(|(_, w)| w.as_object().map_or(0, |w| w.len())) {
-            Some((i, _)) => drop(want.remove(i)),
-            None => {
-                let id = json!({"id": d["id"]});
-                ch(sock, Method::PUT, "vm.remove-device", Some(&id)).await?;
-            }
+        if let Some(i) = add.iter().position(|w| applied(&w.config, d)) {
+            add.remove(i);
+        } else {
+            let id = json!({"id": d["id"]});
+            ch(sock, Method::PUT, "vm.remove-device", Some(&id)).await?;
         }
     }
-    Ok(want)
+    Ok(add)
 }
 
 async fn info(sock: &Path) -> Result<Value, String> {
