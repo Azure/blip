@@ -219,14 +219,14 @@ impl Transaction {
     }
 
     pub async fn get<T: Resource>(&mut self, api: &Api<T>, key: &Key) -> Result<Option<T>> {
-        let results = self.read_batch([Read::get(api, key)]).await?;
-        self.finish(results, |slots| {
+        self.reads_with([Read::get(api, key)], |slots| {
             slots[0]
                 .as_ref()
                 .map(T::deserialize)
                 .transpose()
                 .map_err(invalid)
         })
+        .await?
     }
 
     /// All objects under `values` in a declared index, across namespaces and pages.
@@ -236,10 +236,10 @@ impl Transaction {
         index: &str,
         values: impl Serialize,
     ) -> Result<Vec<T>> {
-        let results = self.read_batch([Read::list(api, index, values)]).await?;
-        self.finish(results, |slots| {
+        self.reads_with([Read::list(api, index, values)], |slots| {
             Vec::deserialize(slots[0].as_ref().expect("a list")).map_err(invalid)
         })
+        .await?
     }
 
     /// Read together, returning one value per request, in order: a get's object
@@ -252,6 +252,18 @@ impl Transaction {
         // The caller owns mutable JSON, independent of the originals retained for writes.
         self.remember(&mut results, |slot| slot.clone());
         Ok(results.slots)
+    }
+
+    /// Convert borrowed results and register the originals before returning, even
+    /// when conversion fails or the caller cancels subsequent work.
+    #[doc(hidden)]
+    pub async fn reads_with<'a, T>(
+        &mut self,
+        reads: impl IntoIterator<Item = Read<'a>>,
+        convert: impl FnOnce(&[Option<Value>]) -> T,
+    ) -> Result<T> {
+        let results = self.read_batch(reads).await?;
+        Ok(self.finish(results, convert))
     }
 
     async fn read_batch<'a>(

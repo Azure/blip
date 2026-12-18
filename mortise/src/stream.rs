@@ -86,23 +86,28 @@ pub enum ReadPage {
     Gone(Option<u64>),
 }
 
-/// Only the object's resourceVersion participates in the commit. The UID on the
-/// records request also fences replacement between the two reads.
-pub async fn fetch(
-    api: &Api<Object>,
-    key: &Key,
-    read: &Read,
+/// Check this slot's parent synchronously so the transaction can retain it before
+/// the records request yields. The UID also fences replacement between the reads.
+pub fn fetch<'a>(
+    api: &'a Api<Object>,
+    key: &'a Key,
+    read: &'a Read,
     object: Option<&serde_json::Value>,
-) -> tenon_client::Result<ReadPage> {
-    if !object.is_some_and(|o| {
+) -> impl Future<Output = tenon_client::Result<ReadPage>> + use<'a> {
+    let live = object.is_some_and(|o| {
         o["metadata"]["uid"] == read.uid && o["metadata"]["deletionTimestamp"].is_null()
-    }) {
-        return Ok(ReadPage::Gone(None));
-    }
-    match api.records(key, read).await {
-        Ok(page) => Ok(ReadPage::Records(page)),
-        Err(e) if matches!(e.code, 404 | 410) => Ok(ReadPage::Gone(e.details["earliest"].as_u64())),
-        Err(e) => Err(e),
+    });
+    async move {
+        if !live {
+            return Ok(ReadPage::Gone(None));
+        }
+        match api.records(key, read).await {
+            Ok(page) => Ok(ReadPage::Records(page)),
+            Err(e) if matches!(e.code, 404 | 410) => {
+                Ok(ReadPage::Gone(e.details["earliest"].as_u64()))
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 

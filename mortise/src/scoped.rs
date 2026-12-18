@@ -114,21 +114,28 @@ impl Scoped {
         fn get((api, key): &(Api<Object>, Key)) -> Read<'_> {
             Read::get(api, key)
         }
-        let reads = gets.iter().map(get);
-        let rows = self.tx.reads(reads).await.map_err(Error::external)?;
-        let mut values = MultiValue::with_capacity(rows.len());
-        for (i, row) in rows.iter().enumerate() {
-            if let Some((at, read)) = &stream
-                && i == *at
-            {
-                let (api, key) = &gets[i];
-                let page = stream::fetch(api, key, read, row.as_ref())
-                    .await
-                    .map_err(Error::runtime)?;
-                values.push_back(stream::value(lua, page)?);
-            } else {
-                values.push_back(lua.to_value_with(row, OPTS)?);
-            }
+        let (mut values, page) = self
+            .tx
+            .reads_with(gets.iter().map(get), |rows| -> Result<_> {
+                let mut page = None;
+                let mut values = MultiValue::with_capacity(rows.len());
+                for (i, row) in rows.iter().enumerate() {
+                    if let Some((at, read)) = &stream
+                        && i == *at
+                    {
+                        let (api, key) = &gets[i];
+                        page = Some((i, stream::fetch(api, key, read, row.as_ref())));
+                        values.push_back(Lv::Nil);
+                    } else {
+                        values.push_back(lua.to_value_with(row, OPTS)?);
+                    }
+                }
+                Ok((values, page))
+            })
+            .await
+            .map_err(Error::external)??;
+        if let Some((at, fetch)) = page {
+            values[at] = stream::value(lua, fetch.await.map_err(Error::runtime)?)?;
         }
         Ok(values)
     }

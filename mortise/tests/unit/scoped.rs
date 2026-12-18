@@ -47,6 +47,73 @@ async fn only_client_read_failures_have_a_status() {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
+async fn caught_records_failure_preserves_the_batch_and_uses_its_own_parent() {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::Response;
+    use serde_json::{Value, json};
+
+    let (_, client, mut calls) = crate::peer::peer().await;
+    let (lua, _) = Script::sandbox("test", 1 << 20, Duration::from_secs(2)).unwrap();
+    let watches = serde_json::from_value::<Vec<WatchSpec>>(json!([
+        {"name":"jobs", "apiVersion":"test/v1", "resource":"jobs"},
+        {"name":"logs", "apiVersion":"tenon.io/v1", "resource":"tenonstreams", "passive":true}
+    ]))
+    .unwrap();
+    install(&lua, client, &watches, false).unwrap();
+    let script = lua.load(r#"
+        local tx = begin('t')
+        local ok = pcall(tx.reads, tx, {'jobs','a'}, {'stream','logs','ns/log',{uid='u'}}, {'logs','ns/log'})
+        assert(not ok)
+        tx:patch('jobs', 'a', {ready=true}) -- no-op against the original
+        tx:delete('jobs', 'b')
+        assert(tx:commit())
+    "#);
+    let api = async {
+        let (_, reply) = calls.recv().await.unwrap();
+        let rows = json!({"reads":[
+            {"resourceVersion":"4","object":{"ready":true}},
+            {"resourceVersion":"5","object":{"metadata":{"uid":"u"}}},
+            {"resourceVersion":"6","object":{"metadata":{"uid":"replacement"}}}
+        ]});
+        reply
+            .send(Response::new(Full::new(Bytes::from(rows.to_string()))))
+            .unwrap();
+        let (req, reply) = calls.recv().await.unwrap();
+        assert!(req.uri().path().ends_with("/tenonstreams/log/records"));
+        reply
+            .send(
+                Response::builder()
+                    .status(403)
+                    .body(Full::new(Bytes::from_static(b"{}")))
+                    .unwrap(),
+            )
+            .unwrap();
+        let (req, reply) = calls.recv().await.unwrap();
+        let body = req.into_body().collect().await.unwrap().to_bytes();
+        let txn: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            txn["reads"],
+            json!([
+                {"apiVersion":"test/v1","resource":"jobs","name":"a","resourceVersion":"4"},
+                {"apiVersion":"tenon.io/v1","resource":"tenonstreams","namespace":"ns","name":"log","resourceVersion":"5"},
+            ])
+        );
+        assert_eq!(txn["writes"].as_array().unwrap().len(), 1);
+        assert_eq!(txn["writes"][0]["name"], "b");
+        reply
+            .send(Response::new(Full::new(Bytes::from_static(b"{}"))))
+            .unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(script.exec_async(), api).0.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
 async fn stream_read_conditions_the_checkpoint_on_the_object_only() {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
