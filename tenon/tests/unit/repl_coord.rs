@@ -674,6 +674,42 @@ fn moving_pair_drains_together() {
 }
 
 #[test]
+fn moving_set_needs_each_pair_and_drains_both_epochs() {
+    let mut s = base(3);
+    s.nodes.insert(4, NodeInfo::default());
+    for gr in &mut s.groups {
+        gr.home = 0;
+    }
+    s.topo[0].ranges = vec![(0, 0)];
+    s.topo.push(Epoch { e: 1, ranges: vec![(0, 1), (1 << 63, 2)] });
+    assert_eq!(s.moving(), [(0, 1), (0, 2)]);
+    let mut c = heard_all(s.clone(), 0);
+    c.v.seals.insert(1, vec![(0, 1)]);
+    // Node 3 is stuck only on the second pair. Node 2 can account for the first
+    // pair as a joiner, but that isn't enough to replace 3 across the set.
+    c.v.seals.insert(2, vec![(0, u64::MAX), (1, u64::MAX)]);
+    c.v.seals.insert(3, vec![(2, 0)]);
+    assert_eq!(step(&mut c, 1).groups, s.groups);
+    assert!(c.v.draining.is_empty());
+
+    let acts = c.handle(2, 1, Msg::Next { group: 0, bal: 1, req: 1, n: 1 });
+    let Action::Send { msg: Msg::Grant { first, .. }, .. } = acts[0] else { panic!() };
+    c.v.seals.get_mut(&2).unwrap().push((2, u64::MAX));
+    assert_eq!(step(&mut c, 3).groups, s.groups);
+    // The old-only owner has a grant in flight. Both new-only owners must freeze too.
+    for group in [1, 2] {
+        assert!(c.handle(4, group + 1, Msg::Next { group, bal: 1, req: 2, n: 1 }).is_empty());
+    }
+    c.handle(5, 1, Msg::Drained { group: 0, bal: 1, rev: first });
+    let moved = step(&mut c, 6);
+    for (old, gr) in s.groups.iter().zip(&moved.groups) {
+        assert_eq!(gr.prev, old.members);
+        assert_eq!(gr.new, [4]);
+        assert!(!gr.members.contains(&3));
+    }
+}
+
+#[test]
 fn silent_follower_replacement_drains_live_leader() {
     let mut s = base(1);
     s.nodes.insert(4, NodeInfo::default());
@@ -1445,6 +1481,22 @@ fn ranges_must_ascend_and_name_existing_groups() {
     assert!(s.next_epoch(&Admin::Ranges(vec![(0, 0), (0, 1)])).is_err());
     let ng = s.groups.len() as u32;
     assert!(s.next_epoch(&Admin::Ranges(vec![(0, 0), (5, ng)])).is_err());
+}
+
+#[test]
+fn apart_uses_each_components_lowest_group_in_group_order() {
+    let mut s = base(6);
+    for (i, gr) in (0..).zip(&mut s.groups) {
+        gr.home = 0;
+        gr.members = vec![1, 2, 10 + i];
+    }
+    // 2 -> 4 -> 0, 1 <-> 3, and 5 stays put. Group 0 only appears in the new map.
+    s.topo[0].ranges = vec![(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)];
+    let next = vec![(0, 3), (1, 4), (2, 1), (3, 0), (4, 5)];
+    assert_eq!(
+        s.apart(&next),
+        [(2, vec![12], vec![10]), (3, vec![13], vec![11]), (4, vec![14], vec![10])]
+    );
 }
 
 /// Seed 600: `Ranges` giving group 0's ranges to two groups with
