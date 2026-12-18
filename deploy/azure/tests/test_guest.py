@@ -60,6 +60,8 @@ class InstallTest(unittest.TestCase):
         self.assertLess(len(script), 40000)
         for prefix in ('/etc/', '/usr/local/bin/', '/opt/', '/run/'):
             script = script.replace(prefix, '.' + prefix)
+        # Unit arguments are data, not paths opened by the installer.
+        script = script.replace('--extensions ./etc/', '--extensions /etc/')
         script = script.replace('tar -xz -C /', 'tar -xzp --no-same-owner -C .')
         stubs = r'''
 id() { grep -Fxq "$2" users; }
@@ -207,6 +209,13 @@ curl() {
         self.assertIn('--max-requests-inflight 400 --max-mutating-requests-inflight 200',
                       (units / 'tenon-node.service').read_text())
 
+    def test_corrupt_executor_download_stops_before_unit_install(self):
+        (self.root / 'bundle.tar').write_bytes(b'unverified target')
+        with self.assertRaises(subprocess.CalledProcessError):
+            node.install_service(self.config, 'mortise', 3, self.run_guest, 'worker')
+        self.assertFalse(list((self.root / 'etc/systemd/system').iterdir()))
+        self.assertFalse((self.root / 'services').exists())
+
     def test_fleet_services_routes_and_rekeyable_worker(self):
         signers = {**self.signers, 'edge': Signer(), 'worker': Signer()}
         self.signers = signers
@@ -216,7 +225,7 @@ curl() {
         for d in ('edge', 'worker'):
             self.config[d + '_ca'] = certs.issue(signers[d], signers[d].key.public_key(), d).decode()
 
-        self.config['capacity'] = 4
+        self.config['capacity'] = node.SLOT_LIMIT
         self.enterContext(patch.object(node, 'secret', side_effect=AssertionError('executor read a vault secret')))
 
         def read(user):
@@ -231,11 +240,11 @@ curl() {
         self.check_cert('tenon/edge', 'edge', 'tenon')
         base = self.root
         self.root = base / 'controller'
-        self.root.mkdir()
+        (self.root / 'etc/systemd/system').mkdir(parents=True)
         shutil.copy(base / 'bundle.tar', self.root)
         node.install_service(config, 'mortise', 3, self.run_guest, 'worker')
         self.check_cert('mortise/client', 'service', 'mortise:mortise-3', 'mortise')
-        self.assertEqual(json.loads((self.root / 'etc/azurevm/config.json').read_text())['capacity'], 4)
+        self.assertEqual(json.loads((self.root / 'etc/azurevm/config.json').read_text())['capacity'], node.SLOT_LIMIT)
         service = read('mortise')
         self.assertEqual(set(service), {'listen', 'tls', 'workers', 'worker_tls', 'hosts'})
         self.assertEqual(service['workers'], node.private_ip('mortise-3') + ':14605')
@@ -264,7 +273,7 @@ curl() {
         worker = self.check_cert('blip/worker', 'worker', 'blip:blip-0')
         san = worker.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
         self.assertEqual(san.get_values_for_type(x509.UniformResourceIdentifier), [service['hosts']['blip-0']['uri']])
-        self.assertEqual(len(service['hosts']), 4)
+        self.assertEqual(len(service['hosts']), node.SLOT_LIMIT)
         client = tomllib.loads((self.root / 'etc/blip/tenon.toml').read_text())
         self.assertTrue(client['fleet'])
         self.assertEqual(client['servers'], [ip + ':6443' for ip in node.voters(config)])

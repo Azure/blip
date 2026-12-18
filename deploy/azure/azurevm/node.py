@@ -570,28 +570,23 @@ def replica(config, local, member, files, instance):
     service_client(config, files, 'mortise')
     files['etc/azurevm/config.json'] = json.dumps(dict(controller_config(config), local=local, vmID=instance))
     flags = extensions(config, files, 'mortise', private_ip(local))
-    script = binary(config, 'mortise') + binary(config, 'azurevm') + extract_controller(config['azurevm_sha'])
-    script += link('mortise', config['mortise_sha']) + link('azurevm', config['azurevm_sha'])
-    # An incumbent executor installs its own successor. In a mixed rollout
-    # render the units from the verified target bundle on the new VM.
-    if config.get('executor_sha', config['azurevm_sha']) == config['azurevm_sha']:
-        service_unit(files, 'mortise', name=member, extensions=flags)
-        service_unit(files, 'azurevm')
-    else:
-        script += f'''python3 -I - <<'UNITS'
+    sha = config['azurevm_sha']
+    script = binary(config, 'mortise') + binary(config, 'azurevm') + extract_controller(sha)
+    script += link('mortise', config['mortise_sha']) + link('azurevm', sha)
+    # Seeds, recovery workers and incumbent executors can all have different
+    # local templates. Render both units from the verified target on the VM.
+    return script + f'''python3 -I - <<'UNITS'
 from pathlib import Path
-source = Path('{ROOT}/active/azurevm/azurevm/systemd')
+source = Path('{ROOT}/releases/{sha}/controller/azurevm/systemd')
 for unit in ('mortise', 'azurevm'):
     template = (source / (unit + '.service.in')).read_text()
     text = template.format(name={member!r}, extensions={flags!r})
     (Path('/etc/systemd/system') / (unit + '.service')).write_text(text)
 UNITS
-'''
-    script += '''export DEBIAN_FRONTEND=noninteractive
+export DEBIAN_FRONTEND=noninteractive
 apt-get -qq update >/dev/null
 apt-get -qq install -y python3-asn1crypto python3-cryptography >/dev/null
 '''
-    return script
 
 
 def install_service(config, role, ordinal, run, instance):

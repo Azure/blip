@@ -27,25 +27,31 @@ DISK = COMPUTE + 'disks/tenon-0-osdisk'
 
 
 class InstallerTest(unittest.TestCase):
-    def test_incumbent_uses_successor_units_when_installing_new_executor(self):
+    def test_seed_recovery_and_live_executors_use_target_units(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         units = directory / 'systemd'
         units.mkdir()
         (directory / 'active').mkdir()
-        config = dict(executor_sha='0' * 64, azurevm_sha='1' * 64, mortise_sha='2' * 64)
+        config = dict(azurevm_sha='1' * 64, mortise_sha='2' * 64)
         target = directory / 'releases' / config['azurevm_sha'] / 'controller/azurevm/systemd'
         target.mkdir(parents=True)
         (target / 'mortise.service.in').write_text('successor {name}{extensions}')
         (target / 'azurevm.service.in').write_text('new executor')
-        files = {}
-        with patch.object(node, 'ROOT', str(directory)), patch.object(node, 'service_client'), \
-                patch.object(node, 'binary', return_value=''):
-            script = node.replica(config, 'mortise-1', 'mortise-1', files, 'instance')
-        self.assertFalse(any(name.startswith('etc/systemd/') for name in files))
-        script = script.replace('/etc/systemd/system', str(units))
-        subprocess.run(['bash', '-e'], input='apt-get() { :; }\n' + script, text=True, check=True)
-        self.assertEqual((units / 'mortise.service').read_text(), 'successor mortise-1')
-        self.assertEqual((units / 'azurevm.service').read_text(), 'new executor')
+        self.enterContext(patch.object(node, 'ROOT', str(directory)))
+        self.enterContext(patch.object(node, 'service_client'))
+        self.enterContext(patch.object(node, 'binary', return_value=''))
+        for local, member, settings in [('tenon-0', 'mortise-1000', {'genesis': True}),
+                                        ('mortise-1', 'mortise-1', {}),
+                                        ('mortise-2', 'mortise-2', {'executor_sha': '0' * 64}),
+                                        ('mortise-3', 'mortise-3', {'executor_sha': config['azurevm_sha']})]:
+            with self.subTest(local=local):
+                files = {}
+                script = node.replica(config | settings, local, member, files, 'instance')
+                self.assertFalse(any(name.startswith('etc/systemd/') for name in files))
+                script = script.replace('/etc/systemd/system', str(units))
+                subprocess.run(['bash', '-e'], input='apt-get() { :; }\n' + script, text=True, check=True)
+                self.assertEqual((units / 'mortise.service').read_text(), 'successor ' + member)
+                self.assertEqual((units / 'azurevm.service').read_text(), 'new executor')
 
     def test_role_inputs_are_the_files_shipped_in_the_self_hashed_bundle(self):
         sha, data = node.bundle()
