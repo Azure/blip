@@ -47,6 +47,7 @@ class DrainTest(unittest.TestCase):
                                           since=1, at=int(time.time()), expires=4102444800)
         self.capacity = dict(status=dict(healthy=True, parked=1, claimed=0), spec=dict(sandboxStriping=True))
         self.objects = {controller.ACTIONS + '/' + NAME: self.op,
+                        controller.VMS + '/' + NAME: self.slot,
                         drain.TENANTS + tenant['name']: dict(metadata=tenant, spec=dict(cell=1)),
                         drain.COMPUTE + 'blipnodenetworks/' + NAME: self.projection,
                         self.base + 'bliphosts/' + NAME: self.host}

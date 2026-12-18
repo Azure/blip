@@ -609,6 +609,9 @@ impl Client {
             .load(include_str!("placement/transport.lua"))
             .set_name("@transport.lua")
             .call((&fabric, lua.array_metatable()))?;
+        lua.load(include_str!("../controllers/lib/naming.lua"))
+            .set_name("@naming.lua")
+            .exec()?;
         lua.load(include_str!("../controllers/lib/seal.lua"))
             .set_name("@seal.lua")
             .exec()?;
