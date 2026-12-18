@@ -28,22 +28,25 @@ fn subscribe(
     (handle, rx)
 }
 
-fn source(sub: &Subscription) -> Output {
-    let routes = sub.routes.lock().unwrap();
-    let (&id, stream) = routes
+fn source(sub: &Subscription) -> Shared {
+    let Subscription::Shared { routes, uid, id } = sub else {
+        panic!("expected a shared subscription");
+    };
+    let state = routes.lock().unwrap();
+    let (&id, stream) = state
         .streams
         .iter()
         .find(|(_, stream)| {
             stream
                 .subscribers
-                .get(&sub.uid)
-                .is_some_and(|group| group.contains_key(&sub.id))
+                .get(uid)
+                .is_some_and(|group| group.contains_key(id))
         })
         .unwrap();
     stream.task.abort(); // drive delivery directly without yielding to HTTP
-    Output {
+    Shared {
         id,
-        routes: sub.routes.clone(),
+        routes: routes.clone(),
     }
 }
 
@@ -103,7 +106,21 @@ async fn guest_rotation_resumes_discovery_and_shard_watches_without_a_failure() 
         json!({"code":401,"reason":"Unauthorized","message":"Mortise assignment revoked"}),
     );
     tokio::time::timeout(Duration::from_secs(12), async {
-        let (_sub, mut events) = subscribe(&client, "", 51, None);
+        let (tx, mut events) = mpsc::channel(2);
+        let sub = Subscriber {
+            dest: (1, 51, 5),
+            tx,
+            uid: Arc::default(),
+        }
+        .follow(
+            &Handle::current(),
+            Api::new(&client, "v1", "hosts"),
+            Default::default(),
+            None,
+            false,
+            None,
+        );
+        assert!(matches!(sub, Subscription::Private(_)));
         let (req, mut scan) = incoming.recv().await.unwrap();
         assert_eq!(req.headers["authorization"], "Bearer one");
         assert!(req.uri.query().unwrap().contains("sendInitialEvents"));
@@ -154,6 +171,8 @@ async fn guest_rotation_resumes_discovery_and_shard_watches_without_a_failure() 
         latest.send_data(revoked, true).unwrap();
         assert!(matches!(events.recv().await,
             Some(Msg::Watch(_, 51, _, Some(e))) if e.contains("assignment revoked")));
+        drop(sub);
+        assert!(events.recv().await.is_none());
     })
     .await
     .unwrap();
@@ -237,7 +256,7 @@ async fn cell_routes_only_to_matching_uid_and_membership() {
     assert!(!out.join(at));
     for scope in [client.platform(), client.cell(1), client.tenant("a")] {
         let (different, _) = subscribe(&scope, "", 0, Some(at));
-        assert!(!Arc::ptr_eq(&out.routes, &different.routes));
+        assert!(!Arc::ptr_eq(&out.routes, &source(&different).routes));
     }
     out.send(Some("a"), None, |(w, s, e)| {
         Msg::Event(w, s, e, Some((Arc::default(), Some(false), None)), None)

@@ -43,7 +43,7 @@ type Destination = (usize, u32, u64);
 pub(crate) struct Feeds(Mutex<HashMap<Filter, Weak<Mutex<Routes>>>>);
 
 #[derive(Default)]
-struct Routes {
+pub(super) struct Routes {
     next: u64,
     streams: HashMap<u64, Stream>,
 }
@@ -63,19 +63,26 @@ pub(super) struct Subscriber {
     pub uid: Arc<str>,
 }
 
-pub(super) struct Subscription {
-    routes: Arc<Mutex<Routes>>,
-    uid: Arc<str>,
-    id: u64,
+pub(super) enum Subscription {
+    Private(AbortHandle),
+    Shared {
+        routes: Arc<Mutex<Routes>>,
+        uid: Arc<str>,
+        id: u64,
+    },
 }
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        self.routes.lock().unwrap().streams.retain(|_, stream| {
-            if let Some(group) = stream.subscribers.get_mut(&self.uid) {
-                group.remove(&self.id);
+        let (routes, uid, id) = match self {
+            Self::Private(task) => return task.abort(),
+            Self::Shared { routes, uid, id } => (routes, uid, id),
+        };
+        routes.lock().unwrap().streams.retain(|_, stream| {
+            if let Some(group) = stream.subscribers.get_mut(uid) {
+                group.remove(id);
                 if group.is_empty() {
-                    stream.subscribers.remove(&self.uid);
+                    stream.subscribers.remove(uid);
                 }
             }
             if !stream.subscribers.is_empty() {
@@ -119,11 +126,11 @@ impl Subscriber {
         shared: bool,
         resync: Option<u64>,
     ) -> Subscription {
-        let routes = if shared {
-            api.client.0.feeds.routes(&api, &filter)
-        } else {
-            Arc::default()
-        };
+        if !shared {
+            let task = rt.spawn(Output::Private(self).watch(api, filter, at, resync));
+            return Subscription::Private(task.abort_handle());
+        }
+        let routes = api.client.0.feeds.routes(&api, &filter);
         let mut state = routes.lock().unwrap();
         state.next += 1;
         let id = state.next;
@@ -138,10 +145,10 @@ impl Subscriber {
             })
             .map_or(id, |(&i, _)| i);
         let stream = state.streams.entry(source).or_insert_with(|| {
-            let out = Output {
+            let out = Output::Shared(Shared {
                 routes: routes.clone(),
                 id,
-            };
+            });
             let task = rt.spawn(out.watch(api, filter, at, resync));
             Stream {
                 task: task.abort_handle(),
@@ -156,16 +163,21 @@ impl Subscriber {
             .or_default()
             .insert(id, self);
         drop(state);
-        Subscription { routes, uid, id }
+        Subscription::Shared { routes, uid, id }
     }
 }
 
-struct Output {
+enum Output {
+    Private(Subscriber),
+    Shared(Shared),
+}
+
+struct Shared {
     routes: Arc<Mutex<Routes>>,
     id: u64,
 }
 
-impl Output {
+impl Shared {
     // Select recipients and move the join point together. Never hold the lock
     // across backpressure; one producer orders each subscriber's messages.
     async fn send(
@@ -220,6 +232,24 @@ impl Output {
             target.subscribers.entry(uid).or_default().extend(group);
         }
         true
+    }
+}
+
+impl Output {
+    async fn send(
+        &self,
+        uid: Option<&str>,
+        progress: Option<Progress>,
+        message: impl Fn(Destination) -> Msg,
+    ) {
+        match self {
+            Self::Private(sub) => {
+                if uid.is_none_or(|uid| uid == &*sub.uid) {
+                    let _ = sub.tx.send(message(sub.dest)).await;
+                }
+            }
+            Self::Shared(out) => out.send(uid, progress, message).await,
+        }
     }
 
     async fn watch(
@@ -327,7 +357,8 @@ impl Output {
                     if exists.is_none()
                         && at.is_some()
                         && position.resumable(cell)
-                        && self.join(position)
+                        && let Self::Shared(out) = &self
+                        && out.join(position)
                     {
                         return Ok(true);
                     }
@@ -354,7 +385,9 @@ impl Output {
             at = at.filter(|p| p.resumable(cell));
             // No catch-up stream should converge onto a disconnected watch
             // until the server accepts its cursor again.
-            if let Some(stream) = self.routes.lock().unwrap().streams.get_mut(&self.id) {
+            if let Self::Shared(out) = &self
+                && let Some(stream) = out.routes.lock().unwrap().streams.get_mut(&out.id)
+            {
                 stream.progress = at.map_or(Progress::Scanning, Progress::Resuming);
             }
             if !rotation.due {
