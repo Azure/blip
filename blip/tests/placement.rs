@@ -665,6 +665,7 @@ impl Job {
 fn step(job: &mut Job) -> bool {
     match job.resume() {
         Ok(None) if job.thread.is_resumable() => return true,
+        Ok(Some(step)) if step == "conflict" => assert_eq!(job.worker.commit_error, Some(409)),
         Ok(next) => assert!(
             matches!(
                 next.as_deref(),
@@ -676,10 +677,8 @@ fn step(job: &mut Job) -> bool {
             let read = e
                 .chain()
                 .any(|e| e.downcast_ref::<Error>().is_some_and(|e| e.code == 504));
-            let commit = job.worker.commit_error.is_some_and(|code| {
-                matches!(code, 409 | 504)
-                    && e.to_string().contains(&format!("commit failed: {code}"))
-            });
+            let commit = job.worker.commit_error == Some(504)
+                && e.to_string().contains("commit failed: 504");
             assert!(read || commit, "{e}");
         }
     }
