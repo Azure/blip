@@ -22,6 +22,10 @@ else:
 HERE = Path(__file__).resolve().parent
 HOST_TYPES = 'bliphosts diskpools networkinterfaces sandboxattempts snapshots virtualmachineclaims virtualmachinepools virtualmachines volumes'
 CUSTOMER_TYPES = 'sandboxes sandboxplacements snapshots transcripts'
+HOST_CONTROLLERS = ('host-status.yaml', 'vm-pools.yaml')
+FLEET_CONTROLLERS = ('fabric.yaml', 'fabric-stripes.yaml', 'agent-control.yaml', 'snapshot-gc.yaml')
+SCHEDULER = 'scheduler.yaml'
+REPLICAS = '../../mortise/deploy/replicas.yaml'
 
 
 def manifests(*paths):
@@ -30,7 +34,7 @@ def manifests(*paths):
 
 def schedulers(count):
     fabric.require(1 <= count <= 64, '--scheduler-shards must be in 1..64')
-    template, = manifests('scheduler.yaml')
+    template, = manifests(SCHEDULER)
     for shard in range(count):
         obj = deepcopy(template)
         # Keep the first name so ensure() also rejects a changed shard count.
@@ -62,9 +66,9 @@ def install(k, pool, scheduler_shards=1):
                                '../../mortise/deploy/rbac.yaml', 'trd.yaml'))
     # Fleet controllers checkpoint their watches in platform TenonStreams.
     fabric.ensure(k, [fabric.resource('TenonNamespace', 'default')])
-    fabric.ensure(k, manifests('sandboxes.yaml', 'host-status.yaml', 'vm-pools.yaml'))
+    fabric.ensure(k, manifests('sandboxes.yaml', *HOST_CONTROLLERS))
     fabric.ensure(k, [fabric.resource('SandboxDeployment', 'default', spec={'pool': pool})])
-    fleet = manifests('fabric.yaml', 'fabric-stripes.yaml', 'agent-control.yaml', 'snapshot-gc.yaml') + sched
+    fleet = manifests(*FLEET_CONTROLLERS) + sched
     # Match the Controller TRD's default before comparing the stored specs.
     for obj in fleet:
         if obj['kind'] == 'Controller':
@@ -233,7 +237,7 @@ def activate(k, delegated, allocation=None):
     execution = fabric.activate(k, delegated, allocation).get('mortise-system')
     if execution:
         fabric.ensure([*k, '-n', 'default'], manifests('../../mortise/deploy/scaling.yaml'))
-        manager, = manifests('../../mortise/deploy/replicas.yaml')
+        manager, = manifests(REPLICAS)
         spec = manager['spec']
         spec['settings'].update({'origin': execution['uid'], 'image': execution['image'], 'class': execution['class']})
         # An operator may tune compute ceilings between fabric activations.

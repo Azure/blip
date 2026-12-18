@@ -22,6 +22,41 @@ loader.exec_module(cli)
 
 
 class FleetTest(unittest.TestCase):
+    def test_update_scripts_preserves_incarnations_and_validates_all_partitions_before_writing(self):
+        live = {}
+        for name, spec in fleet.workload_controllers(3).items():
+            for watch in spec['watches']:
+                watch.setdefault('scope', 'shard')
+            meta = dict(name=name, uid='uid-' + name, resourceVersion='13')
+            live['Controller', name] = dict(metadata=meta, spec=spec)
+        first = live['Controller', 'blip-scheduler']
+        last = live['Controller', 'blip-scheduler-2']['spec']
+        manager = live['Controller', 'mortise-replicas']['spec']
+        manager['settings'].update(origin='pin', maxReplicas=9)
+        first['spec']['settings']['workers'] = 8
+        manager['script'] = first['spec']['script'] = last['script'] = 'previous'
+        self.enterContext(patch.object(fabric, 'get', return_value=first))
+        self.enterContext(patch.object(fabric, 'named', return_value=live))
+        replace = self.enterContext(patch.object(fabric, 'kubectl'))
+        last['settings']['shard'] = 1
+        with self.assertRaisesRegex(ValueError, 'changed partition'):
+            fleet.update_workload_scripts([])
+        replace.assert_not_called()
+        last['settings']['shard'] = 2
+        fleet.update_workload_scripts([])
+        self.assertEqual(replace.call_args.args, ([], 'replace'))
+        changes = {o['metadata']['name']: o for o in replace.call_args.kwargs['objects']}
+        self.assertEqual(set(changes), {'blip-scheduler', 'blip-scheduler-2', 'mortise-replicas'})
+        for name, new in changes.items():
+            previous = live['Controller', name]
+            self.assertEqual(new['metadata'], previous['metadata'])
+            self.assertNotEqual(new['spec']['script'], 'previous')
+            self.assertEqual(dict(new['spec'], script='previous'), previous['spec'])
+            live['Controller', name] = new
+        replace.reset_mock()
+        fleet.update_workload_scripts([])
+        replace.assert_not_called()
+
     def test_resume_selected_first_release_without_rebuilding_or_republishing(self):
         live = {'metadata': {'uid': 'plane'}, 'spec': {'release': 'first'},
                 'status': {'currentRelease': 'bootstrap', 'currentUID': 'boot', 'targetUID': 'one'}}

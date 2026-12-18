@@ -238,3 +238,36 @@ def health_controller(hosts):
 def install_health(kube, hosts):
     controller = health_controller(hosts)
     admin._kubectl(kube, 'apply', '--validate=false', '-f', '-', stdin=json.dumps(controller))
+
+
+def workload_controllers(shards=1):
+    manifests = sandboxes.manifests(*sandboxes.HOST_CONTROLLERS, *sandboxes.FLEET_CONTROLLERS, sandboxes.REPLICAS)
+    manifests.extend(sandboxes.schedulers(shards))
+    return {m['metadata']['name']: m['spec'] for m in manifests if m['kind'] == 'Controller'}
+
+
+def update_workload_scripts(k):
+    # The shard layout and guest identity come from the original installation.
+    # Preflight all contracts before replacing just the scripts, with UID and RV.
+    scheduler = fabric.get(k, 'controller', 'blip-scheduler')
+    fabric.require(scheduler, 'missing Controller/blip-scheduler')
+    desired = workload_controllers(scheduler['spec']['settings']['count'])
+    live = fabric.named(k, ['Controller/' + name for name in desired])
+    changes = []
+    for name, spec in desired.items():
+        current = live.get(('Controller', name))
+        fabric.require(current and not current['metadata'].get('deletionTimestamp'), f'missing Controller/{name}')
+        old = current['spec']
+        for watch in spec['watches']:
+            watch.setdefault('scope', 'shard')
+        settings = old.get('settings', {})
+        if 'shard' in spec.get('settings', {}):
+            for key in ('shard', 'count'):
+                fabric.require(settings.get(key) == spec['settings'][key], f'changed partition on Controller/{name}')
+        if 'settings' in spec:
+            spec['settings'] = settings
+        fabric.require(dict(old, script=spec['script']) == spec, f'incompatible Controller/{name}')
+        if old['script'] != spec['script']:
+            changes.append(dict(current, spec=spec))
+    if changes:
+        fabric.kubectl(k, 'replace', objects=changes)
