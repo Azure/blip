@@ -1,5 +1,6 @@
 -- lua blip/tests/vm-pools.lua: run the controller against in-memory watches.
 local controllers = (arg[0]:match("^(.*/)") or "") .. "../controllers/"
+dofile(controllers .. "lib/naming.lua")
 dofile(controllers .. "vm-pools.lua")
 
 local NODE, HOST = "compute.tenon.io/node", "hosts.compute.tenon.io/"
@@ -1259,7 +1260,7 @@ do
   reconcile("pool:ns/q")
   create("claims", {metadata={name="neighbor", namespace="ns"},
     spec={pool="q", disks={{name="root", snapshot="base"}}}})
-  -- A status echo withdrew the hint. Bind before either pool key gets a
+  -- A status echo invalidated placement. Bind before either pool key gets a
   -- turn, with the same guarded reads and no additional inventory scan.
   changed("pools", p.metadata)
   local guards, scans = {}, lists.vms
@@ -2247,7 +2248,7 @@ assert(db.claims["ns/blank1"].status.node ~= db.claims["ns/blank2"].status.node)
 assert(db.claims["ns/blank3"].status.virtualMachine == "" and lists.vms == before_lists + 1)
 
 -- Repeated binds, replacements, host heartbeats and status updates need only
--- point reads, even after the initial hints would have expired.
+-- point reads, even after the initial placement would have expired.
 pool(2)
 local start_scans = scans_by_pool
 for i = 1, 50 do
@@ -2303,17 +2304,53 @@ changed("ifaces", stub)
 round()
 assert(scans_by_pool == start_scans)
 
-local function pause_read(watch)
+local function pause_read(watch, k)
   function reads(q, ...)
     local result = table.pack(normal_reads(q, ...))
-    if q[3] == watch then coroutine.yield() end
+    if q[q[1] == "peek" and 3 or 2] == watch then coroutine.yield() end
     return table.unpack(result, 1, result.n)
   end
-  local job = coroutine.create(round)
-  assert(coroutine.resume(job))
+  local job = coroutine.create(k and reconcile or round)
+  assert(coroutine.resume(job, k))
   reads = normal_reads
   assert(coroutine.status(job) == "suspended")
   return job
+end
+
+-- A catch-up delete may supersede the first read of a speculative park.
+-- Neither half has an index entry yet, and the stub has no pool label.
+for _, watch in ipairs({"vms", "ifaces"}) do
+  pool(0)
+  db.hosts.b.status.ready = false
+  db.pools["ns/p"].spec.parkedPerHost = 1
+  round()
+  local k, scans = "ns/p-a-1", scans_by_pool
+  db.vms[k].status, db.ifaces[k].status = {phase="Running"}, {phase="Ready"}
+  local job = pause_read("vms")
+  changed(watch, {namespace="ns", name="p-a-1"})
+  db[watch][k].metadata.resourceVersion = "2"
+  assert(coroutine.resume(job))
+  assert(blank(1).virtualMachine == "", "published superseded " .. watch .. " read")
+  round()
+  reconcile("ns/blank1")
+  assert(expected[watch == "vms" and k or "iface:"..k] == "2" and scans_by_pool == scans)
+end
+
+-- A pool event during the release batch must not leave an outdated grace
+-- period cached for the next claim to stop.
+do
+  pool(1)
+  local p = db.pools["ns/p"]
+  blank(1)
+  local second = db.vms["ns/"..blank(2).virtualMachine]
+  for _, c in pairs(db.claims) do c.metadata.deletionTimestamp = "now" end
+  changed("pools", p.metadata)
+  local job = pause_read("pools", "ns/blank1")
+  p.spec.gracePeriodSeconds = 12
+  changed("pools", p.metadata)
+  assert(coroutine.resume(job))
+  reconcile("ns/blank2")
+  assert(second.spec.running == false and second.spec.gracePeriodSeconds == 12)
 end
 
 -- The pool reads the old park before the bind commits, but resumes after the
@@ -2394,6 +2431,62 @@ do
   assert(coroutine.resume(job))
 end
 
+-- The fast pool check can restore only the same placement. While withdrawn,
+-- changes to either half of a park still remove it from the shared heap.
+for _, watch in ipairs({"vms", "ifaces", "hosts"}) do
+  pool(1)
+  local scans, k = scans_by_pool, "ns/p-a-1"
+  changed("pools", db.pools["ns/p"].metadata)
+  local job = pause_read("pools", "poolcheck:ns/p")
+  if watch == "hosts" then
+    db.hosts.a.status.ready = false
+    changed(watch, db.hosts.a.metadata)
+    reconcile("host:a")
+  else
+    db[watch][k].metadata.resourceVersion = "2"
+    changed(watch, db[watch][k].metadata)
+  end
+  assert(coroutine.resume(job))
+  if watch == "hosts" then
+    assert(blank(1).virtualMachine == "", "pool check superseded a newer host observation")
+  else
+    assert(blank(1).node == "b" and blank(2).virtualMachine == "")
+  end
+  assert(scans_by_pool == scans)
+end
+
+-- A status-only check renews neither the repair deadline nor the age of
+-- placement. A different pool's event cannot invalidate this pool's check.
+do
+  pool(2)
+  local p, scans = db.pools["ns/p"], scans_by_pool
+  clock = clock + 4.875
+  changed("pools", p.metadata)
+  local job = pause_read("pools", "poolcheck:ns/p")
+  changed("pools", {namespace="ns", name="other"})
+  assert(coroutine.resume(job))
+  assert(blank(1).virtualMachine ~= "" and pool_delay == 0.125)
+  clock = clock + 11
+  assert(blank(2).virtualMachine == "")
+  round()
+  reconcile("ns/blank2")
+  assert(db.claims["ns/blank2"].status.virtualMachine ~= "" and scans_by_pool == scans)
+end
+
+-- Completing a slow inventory does not renew its earlier host observation.
+do
+  pool(1)
+  reset()
+  local job = pause_read("vms")
+  clock = clock + 16
+  assert(coroutine.resume(job))
+  local scans = scans_by_pool
+  assert(blank(1).virtualMachine == "")
+  round()
+  reconcile("ns/blank1")
+  assert(db.claims["ns/blank1"].status.virtualMachine ~= "" and scans_by_pool == scans)
+end
+
 -- The inventory must retain the host revision from before its lists yielded.
 -- The point check already updated the host cache, so the next list agrees
 -- with that cache but not with the placement used to build the inventory.
@@ -2454,6 +2547,24 @@ for _, race in ipairs({"status", "heartbeat", "read error", "unready"}) do
     for _, vm in pairs(db.vms) do if not vm.metadata.labels[CLAIM] then count = count + 1 end end
     assert(count == 6, "surplus or missing refill after " .. race)
   end
+end
+
+-- A pool event can also interrupt the capacity check between two batches.
+-- The unprobed tail already counts the last slot; planning it twice overfills.
+do
+  pool(0)
+  db.hosts.b = nil
+  local p, h = db.pools["ns/p"], db.hosts.a
+  h.status.session, h.status.capacity = "s", {cpus=200, memoryMiB=200*512}
+  p.spec.sandboxImage, p.spec.parkedPerHost, p.spec.resources = "base", 161, {cpus=1, memoryMiB=512}
+  round()
+  local scans = scans_by_pool
+  local job = pause_read("vms")
+  changed("pools", p.metadata)
+  assert(coroutine.resume(job))
+  assert(db.vms["ns/p-a-160"] and not db.vms["ns/p-a-161"])
+  round()
+  assert(db.vms["ns/p-a-161"] and not db.vms["ns/p-a-162"] and scans_by_pool == scans)
 end
 
 -- Losing the second request of a 160-park batch must neither duplicate the
@@ -2572,7 +2683,7 @@ do
   assert(blank(322).virtualMachine == "")
   queued = {}
   local job = pause_read("vms")
-  assert(queued[1] == "ns/blank322", "expired hint blocked behind dirty reads")
+  assert(queued[1] == "ns/blank322", "expired placement blocked behind dirty reads")
   reconcile(queued[1])
   assert(db.claims[queued[1]].status.virtualMachine ~= "")
   assert(coroutine.resume(job))
@@ -2627,7 +2738,7 @@ reconcile("ns/blank2")
 assert(expected[key(a)] == "3")
 assert(db.claims["ns/blank2"].metadata.annotations["compute.tenon.io/claim-vm-uid"] == "replacement")
 
--- A reset while a list is outstanding must not republish the pre-handoff hint.
+-- A reset while a list is outstanding must not republish the pre-handoff inventory.
 pool(1)
 reset()
 maintenance = pause_read("vms")

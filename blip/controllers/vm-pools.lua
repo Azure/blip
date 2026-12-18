@@ -46,9 +46,9 @@ local OFFER_GRACE = 2
 local BOOT_GRACE, BOOT_MAX = 120, 480
 -- Keep repair polls independent of the quiet interval for replacement boots.
 local QUIET, BURST_BOOTS = 0.25, 16
--- Seconds a cached hint or Snapshot version is trusted, so that one left behind by a shard
+-- Seconds a cached placement or Snapshot version is trusted, so that one left behind by a shard
 -- hand-off cannot outlive the event that would have cleared it.
-local HINT_AGE = 15
+local CACHE_AGE = 15
 
 -- This Controller is unsharded, so one Lua state holds it all. These make an event on an object
 -- queue the claims that wait for it: claims by the pool they wait for a VM of, in a FIFO, by
@@ -69,13 +69,18 @@ local polls = {}
 -- from here, not from Tenon, so that a change to the pool object (its status above all) is not a
 -- condition of every claim's commit. A claim that finds none reads it once.
 local pool_obj = {}
--- Only the pool lists all its VMs. Claims share its per-host heaps and condition their binds on
--- both versions popped. A cold start or an empty pool must not fan out into one list per claim.
-local hint, plans, revision = {}, {}, {}
+-- One inventory per pool, including while rebuilding or withdrawn. Claims share its
+-- per-host heaps and condition their binds on both versions popped. The revisions
+-- table itself is the host token; a pool event overrides just its own token.
+-- Replacing the table supersedes every token, including reads still in flight.
+local plans, revisions = {}, {}
+local function revision(k) return revisions[k] or revisions end
+local function current_plan(t) return t and t.revision == revision(t.pkey) end
+
 -- Snapshots a read has found, by key, with the version read and when: binds and clones
 -- need not read them again, but still condition their commits on that version. A
 -- Snapshot's change forgets it, a read that finds it absent forgets it, and one older than
--- HINT_AGE is ignored.
+-- CACHE_AGE is ignored.
 local function snapshot_cache()
   -- Only suspended readers keep a miss token alive. A failed batch or a
   -- cancelled coroutine must not leave an entry for an absent name.
@@ -96,7 +101,7 @@ local function name(k) return k:match("[^/]*$") end
 -- A Snapshot key's remembered version, if recent.
 local function memo(k)
   local s = snap_ok[k]
-  if s and s.at and now() - s.at <= HINT_AGE then return s end
+  if s and s.at and now() - s.at <= CACHE_AGE then return s end
 end
 
 -- Concurrent readers share a token. A watch event or reset removes it, so a
@@ -340,7 +345,7 @@ local function capacity(obj, h, t, pk)
   end
   local stock = reads({"list", "vms", "node", t.node})
   local n = room(obj, h, stock)
-  if full == f and t.host_revision == revision then
+  if full == f and t.host_revision == revisions then
     if n ~= 0 then full = nil; return n end
     if f.used then return n end
     local used = {}
@@ -421,7 +426,7 @@ end
 local function invalidate(except)
   -- Cached slot credit is valid only for the same host sessions.
   full = nil
-  revision, hint = {}, {}
+  revisions = {}
   snap_ok, snap_reads = snapshot_cache()
   for k in pairs(pools) do if k ~= except then queue(k) end end
 end
@@ -761,7 +766,7 @@ local function place(heap, i, v)
 end
 
 local function withdraw(t, k)
-  local v = t and t.vms[k]
+  local v = t.vms[k]
   if not v or not v.pos then return end
   local heap = t.free[v.node]
   local last = table.remove(heap)
@@ -775,12 +780,12 @@ local function withdraw(t, k)
   v.pos = nil
 end
 
--- A name covers both halves of a park. Watch notifications (including deletes and
--- replay) say only which name to reread. Also check our own speculative writes:
--- a failed commit has no event. A change during a read needs another turn.
-local function dirty(pkey, k, vm_only)
-  local t = plans[pkey]
+-- A name covers both halves of a park. Withdraw it immediately, even if the
+-- inventory itself is awaiting revalidation. Watch events and speculative
+-- writes (which may never get an echo) both supersede any in-flight read.
+local function dirty(t, k, vm_only)
   if not t then return end
+  withdraw(t, k)
   -- Defer replacement boots, not reports that a boot has finished.
   if t.parking[k] or t.starting[k] then t.boot_changed = true end
   -- A bind only changes the VM. An interface event or speculative park
@@ -804,24 +809,24 @@ local function unreserve(ck)
   local pkey = hold.skipped or hold.pkey
   local t = plans[pkey]
   if t and (hold.skipped or t.phase == "rebuild" or (t.pending[hold.vm] or math.huge) <= t.reading) then
-    dirty(pkey, hold.vm)
+    dirty(t, hold.vm)
     queue(PREFIX .. pkey)
   end
 end
 
 -- A relabel or catch-up delete may omit the old pool. Only probe other
 -- inventories for names not already indexed or being parked here.
-local function previous_pool(watch, ns, current, k)
-  local known = plans[current]
-  if known and (known[watch][k] or known.parking[k]) then return end
-  for pkey, t in pairs(plans) do
+local function previous_pool(watch, ns, pkey, k)
+  local here = plans[pkey]
+  if here and (here[watch][k] or here.parking[k]) then return end
+  for other, t in pairs(plans) do
     local v = t.vms[k]
-    if pkey ~= current and pkey:sub(1, #ns + 1) == ns .. "/" and (v or t.ifaces[k] or not t.at) then
-      withdraw(t, k)
-      if hint[pkey] ~= t then withdraw(hint[pkey], k) end
+    -- A first point read can be pending before either half is indexed.
+    if other ~= pkey and other:sub(1, #ns + 1) == ns .. "/"
+        and (v or t.ifaces[k] or t.pending[k] or not t.planned) then
+      dirty(t, k)
       if watch == "vms" and v and v.claim then queue(ns .. "/" .. v.claim) end
-      dirty(pkey, k)
-      queue(PREFIX .. pkey)
+      queue(PREFIX .. other)
     end
   end
 end
@@ -836,7 +841,7 @@ function changed(watch, meta)
   elseif watch == "pools" then
     -- A new selector or deleted pool must not serve binds during refill delay.
     local k = key(meta)
-    revision[k], hint[k], pool_obj[k] = {}, nil, nil
+    revisions[k], pool_obj[k] = {}, nil
     local t, fence = plans[k], (meta.annotations or {})[FENCE]
     -- A retired offer can leave a scheduler debit even without a claim.
     -- Notice each fence flip here, before pool reads can coalesce them.
@@ -847,44 +852,23 @@ function changed(watch, meta)
     pk = PREFIX .. k
     pools[pk] = true
     queue(pk)
-  elseif watch == "vms" then
-    local vk = key(meta)
-    if full then
+  elseif watch == "vms" or watch == "ifaces" then
+    local k = key(meta)
+    if watch == "vms" and full then
       full.changes = full.changes + 1
-      if pk and full.changes <= READ_MAX then full.dirty[vk] = true else full = nil end
+      if pk and full.changes <= READ_MAX then full.dirty[k] = true else full = nil end
+    elseif watch == "ifaces" and iface_claim[k] then
+      queue(iface_claim[k])
+      iface_claim[k] = nil
     end
-    previous_pool(watch, ns, pkey, vk)
+    previous_pool(watch, ns, pkey, k)
     if pk then
-      local index = hint[pkey]
-      withdraw(index, vk)
-      if index ~= plans[pkey] then withdraw(plans[pkey], vk) end
-      dirty(pkey, vk, claim and not meta.deletionTimestamp)
+      local t = plans[pkey]
+      local vm_only = watch == "vms" and claim and not meta.deletionTimestamp
+      dirty(t, k, vm_only)
       pools[pk] = true
       -- A local bind already scheduled refill. Its status updates only wake the claim.
-      if not claim or meta.deletionTimestamp or not (index and index.last_bind) then queue(pk) end
-    end
-    if claim then
-      local ck = ns .. "/" .. claim
-      -- A replay may name an old owner. Only the reserving claim releases its hold.
-      if not meta.deletionTimestamp then secondary[ck] = true end
-      queue(ck)
-    end
-  elseif watch == "volumes" then
-    if claim then
-      local ck = ns .. "/" .. claim
-      if not meta.deletionTimestamp then secondary[ck] = true end
-      queue(ck)
-    end
-  elseif watch == "ifaces" then
-    local ik = key(meta)
-    if iface_claim[ik] then queue(iface_claim[ik]); iface_claim[ik] = nil end
-    previous_pool(watch, ns, pkey, ik)
-    if pk then
-      withdraw(hint[pkey], ik)
-      if hint[pkey] ~= plans[pkey] then withdraw(plans[pkey], ik) end
-      dirty(pkey, ik)
-      pools[pk] = true
-      queue(pk)
+      if not (vm_only and current_plan(t) and t.last_bind) then queue(pk) end
     end
   elseif watch == "snapshots" then
     local sk = ns .. "/" .. meta.name
@@ -897,6 +881,12 @@ function changed(watch, meta)
     serial = serial + 1
     checking[meta.name] = serial
     queue(HOST .. meta.name)
+  end
+  if claim and (watch == "vms" or watch == "volumes") then
+    local ck = ns .. "/" .. claim
+    -- A replay may name an old owner. Only the reserving claim releases its hold.
+    if not meta.deletionTimestamp then secondary[ck] = true end
+    queue(ck)
   end
 end
 
@@ -1039,22 +1029,22 @@ local function volumes(k, ns, cname, pname, node, disks, vols, snaps, uid, blip)
 end
 
 local function refill_delay(pk, index, boots)
-  if index and index.last_bind and index.available > 0 and not waiters[pk] then
+  if index.last_bind and index.available > 0 and not waiters[pk] then
     local until_at = math.min(index.last_bind + QUIET, index.refill_at or math.huge)
-    if not boots then until_at = math.min(until_at, index.at + POLL) end
+    if not boots then until_at = math.min(until_at, index.planned + POLL) end
     local delay = until_at - now()
     if delay > 0 then return delay end
   end
 end
 
--- A pool metadata event withdraws the hint even for our own status write.
+-- A pool metadata event invalidates placement even for our own status write.
 -- Only a warm sandbox can use the old plan before check_pool runs: its
 -- bind reads the pool and host transactionally. Never infer exhaustion
 -- from a withdrawn plan or publish it to other callers.
 local function bind_index(k)
-  if hint[k] then return hint[k] end
   local t = plans[k]
-  if t and t.image and t.checked and t.host_revision == revision
+  if current_plan(t) then return t end
+  if t and t.image and t.checked and t.host_revision == revisions
       and t.available > 0 and t.room and t.room >= 0 then
     return t
   end
@@ -1137,9 +1127,8 @@ function bind(k, c, pk, ns, cname, disks, okey, objects)
   if w and (w.pk ~= pk or w.class ~= class or attempt and w.uid ~= attempt) then unwait(k) end
   local cached = bind_index(okey)
   local guard = objects.guard
-  if guard and (guard.plan ~= cached or plans[okey] ~= cached or cached.host_revision ~= revision
-      or guard.rev ~= (revision[okey] or revision)) then return queue(k) end
-  if not cached or now() - cached.checked > HINT_AGE then
+  if guard and (guard.plan ~= cached or guard.rev ~= revision(okey)) then return queue(k) end
+  if not cached or now() - cached.checked > CACHE_AGE then
     queue(pk)
     wait(k, pk, class, attempt)
     return report(c, "Pending", "waiting for pool " .. c.spec.pool)
@@ -1151,7 +1140,7 @@ function bind(k, c, pk, ns, cname, disks, okey, objects)
   if attempt and cached.image and cached.room and
       (cached.room < 0 or cached.room == 0 and cached.on[cached.node] == 0) then
     local since = waits[k] and waits[k].since
-    if not since or cached.at < since or cached.room_hint then
+    if not since or cached.planned < since or cached.room_hint then
       queue(pk)
     elseif now() - since >= OFFER_GRACE then
       unwait(k)
@@ -1194,8 +1183,7 @@ function bind(k, c, pk, ns, cname, disks, okey, objects)
   if checking[node] then return await_host(k, node) end
   local entry = cached.free[node][1]
   local best = entry.key
-  withdraw(cached, best)
-  dirty(okey, best, true)
+  dirty(cached, best, true)
   entry.binding = true
   cached.serial = cached.serial + 1
   cached.turn[node] = cached.serial
@@ -1369,8 +1357,8 @@ local function resources(c, disks, r)
   -- only after the batch returns. A newly eligible plan needs its own reads.
   local guard
   if not vk and not releasing and cached and cached.image and cached.available > 0
-      and now() - cached.checked <= HINT_AGE then
-    guard = {plan = cached, rev = revision[cached.pkey] or revision}
+      and now() - cached.checked <= CACHE_AGE then
+    guard = {plan = cached, rev = revision(cached.pkey)}
     r[1], r[2] = {"get", "pools", cached.pkey}, {"get", "hosts", cached.node}
   end
   local start = #r
@@ -1522,7 +1510,7 @@ end
 
 -- A deleted claim: retire its VM, save its disks, then release Volumes and finalizer.
 function release(k, c, pk, okey, ns, disks)
-  local pool = pool_obj[okey]
+  local pool, rev = pool_obj[okey], revision(okey)
   local r = {}
   if not pool then r[#r + 1] = {"peek", "get", "pools", okey} end
   local names, seen, saves = {}, {}, {}
@@ -1556,7 +1544,8 @@ function release(k, c, pk, okey, ns, disks)
   if not pool then
     pool = v[1]
     if pool and pool.metadata.deletionTimestamp then pool = nil end
-    pool_obj[okey] = pool
+    -- A newer pool event during the batch also invalidates this cache fill.
+    if rev == revision(okey) then pool_obj[okey] = pool end
     n = 2
   end
   local vk, found = vm and key(vm), {}
@@ -1593,7 +1582,7 @@ function release(k, c, pk, okey, ns, disks)
     -- A stop ack can be followed by a running=true patch. Wait for finalization
     -- before the first save so the guest cannot write after the disk is frozen.
     if objects.attached and next(saves) then
-      dirty(okey, vk)
+      dirty(plans[okey], vk)
       delete("vms", vk)
       later(k)
       return report(c, "Releasing", "waiting for VM removal", vk, node)
@@ -1662,7 +1651,7 @@ function release(k, c, pk, okey, ns, disks)
     end
   end
   if vk then
-    dirty(okey, vk)
+    dirty(plans[okey], vk)
     delete("vms", vk)
   end
   for i = 1, #disks do
@@ -1695,7 +1684,7 @@ function forget(k)
       local a, l = v.metadata.annotations or {}, labels(v)
       if a[OWNER] and a[OWNER] ~= "" and l[POOL] and l[NODE] and not v.metadata.deletionTimestamp
         and a[IDENTITY] == identity(k, a[OWNER], l[POOL], l[NODE], v.metadata.name) then
-        if w == "vms" then dirty(ns .. "/" .. l[POOL], key(v)) end
+        if w == "vms" then dirty(plans[ns .. "/" .. l[POOL]], key(v)) end
         delete(w, key(v))
         queue(PREFIX .. ns .. "/" .. l[POOL])
       end
@@ -1741,7 +1730,6 @@ local function unindex(t, k)
   if v.owned then t.count = t.count - 1 end
   if v.parked then t.on[node] = t.on[node] - 1 end
   if v.uid then t.running = t.running - 1 end
-  withdraw(t, k)
   t.vms[k] = nil
 end
 
@@ -1823,7 +1811,8 @@ local function index_vm(t, k, vm, prior)
 end
 
 local function inventory(pkey, ns, pname, obj, template, spec, hosts, net, config)
-  local t = {pkey = pkey, spec = spec, net = net, template = template, want = obj and (obj.spec.parkedPerHost or 1),
+  local t = {pkey = pkey, config = config, host_revision = revisions,
+    spec = spec, net = net, template = template, want = obj and (obj.spec.parkedPerHost or 1),
     vms = {}, ifaces = {}, used = {}, taken = {}, spare = {}, remove = {}, orphans = {}, fill = {},
     starting = {}, retry = {},
     on = {}, ready = {}, striping = {}, free = {}, claimed = {}, load = {}, count = 0, running = 0,
@@ -1831,7 +1820,6 @@ local function inventory(pkey, ns, pname, obj, template, spec, hosts, net, confi
     dirty = {}, pending = {}, vm_only = {}, parking = {}, reading = 0, first = 1, last = 0, phase = "rebuild"}
   -- Membership changes rebuild placement, not the pool's burst budget.
   local prior = plans[pkey]
-  t.config = config
   t.image = obj and obj.spec.sandboxImage
   t.sandboxStriping = t.image and obj.spec.sandboxStriping
   if t.image then t.resources = encode(obj.spec.resources) end
@@ -1872,7 +1860,7 @@ local function update(t, pname)
     local at = now()
     t.check = nil
     for k, boot in pairs(t.starting) do
-      if boot.due <= at then dirty(t.pkey, k)
+      if boot.due <= at then dirty(t, k)
       else t.check = math.min(t.check or boot.due, boot.due) end
     end
   end
@@ -1940,13 +1928,13 @@ end
 -- the spec on a separate key so warm claims need not wait for that commit.
 -- Only restore a still-current inventory; leave its repair and age clocks alone.
 local function check_pool(k)
-  local have, rev = plans[k], revision[k]
-  if hint[k] or not have or not have.checked or have.host_revision ~= revision then return end
+  local have, rev = plans[k], revision(k)
+  if not have or not have.checked or have.revision == rev or have.host_revision ~= revisions then return end
   local obj = reads({"peek", "get", "pools", k})
-  if hint[k] or plans[k] ~= have or rev ~= revision[k] or have.host_revision ~= revision
-      or now() - have.checked > HINT_AGE or not obj or obj.metadata.deletionTimestamp
+  if plans[k] ~= have or rev ~= revision(k) or have.revision == rev
+      or now() - have.checked > CACHE_AGE or not obj or obj.metadata.deletionTimestamp
       or have.config ~= encode({uid = obj.metadata.uid, spec = obj.spec}) then return end
-  hint[k] = have
+  have.revision = rev
   wake(PREFIX .. k, have.available)
 end
 
@@ -1958,9 +1946,7 @@ end
 
 local function plan(pkey, obj, have)
   local pk = PREFIX .. pkey
-  have.at = now()
-  have.checked = have.at
-  hint[pkey] = have
+  have.planned = now()
   if not obj then
     pools[pk] = nil
     status_want[pk] = nil
@@ -1986,8 +1972,8 @@ local function plan(pkey, obj, have)
     and have.count == 0 and backlog == 0 and st.backlog == 0
   have.interval = have.renew and 1 or (idle and IDLE_RENEW or POLL)
   if have.image or st.parked ~= parked or st.claimed ~= have.count or st.healthy ~= healthy
-      or st.backlog ~= backlog or have.at - (st.heartbeat or 0) >= have.interval then
-    status_want[pk] = {config = have.config, at = have.at, node = have.node, host_rv = have.host_rv, interval = have.interval,
+      or st.backlog ~= backlog or have.planned - (st.heartbeat or 0) >= have.interval then
+    status_want[pk] = {config = have.config, at = have.planned, node = have.node, host_rv = have.host_rv, interval = have.interval,
       striping = have.striping[have.node], completeOnly = have.mountHosts ~= nil,
       active = have.image and healthy and st.healthy and (parked ~= st.parked or have.count ~= st.claimed),
       healthy = healthy, parked = parked, claimed = have.count}
@@ -2016,33 +2002,34 @@ function pool(pkey)
   local ns, pname = pkey:match("^(.-)/(.*)$")
   local pk = PREFIX .. pkey
   local have = plans[pkey]
-  -- Coalesce new bursts, never the continuation of a bounded batch.
-  if have and not (have.phase or have.finish or have.boot_changed) then
-    local delay = refill_delay(pk, hint[pkey])
-    if delay then return queue(pk, delay) end
+  if current_plan(have) then
+    -- Coalesce new bursts, never the continuation of a bounded batch.
+    if not (have.phase or have.finish or have.boot_changed) then
+      local delay = refill_delay(pk, have)
+      if delay then return queue(pk, delay) end
+    end
+    -- The middle of a dirty prefix only refreshes names. Avoid listing and
+    -- encoding all hosts per batch. Always recheck on the last batch before
+    -- planning or writing anything.
+    if have.finish and now() - have.checked < POLL and have.first + POOL_BATCH <= have.finish then
+      update(have, pname)
+      return queue(pk)
+    end
   end
-  -- The middle of a dirty prefix only refreshes names. Avoid listing and
-  -- encoding all hosts per batch. A placement change clears the hint;
-  -- always recheck on the last batch before planning or writing anything.
-  if have and have.finish and hint[pkey] == have and now() - have.checked < POLL
-      and have.first + POOL_BATCH <= have.finish then
-    update(have, pname)
-    return queue(pk)
-  end
-  local rev, start, before = revision[pkey] or revision, serial, completed
+  local rev, start, before = revision(pkey), serial, completed
   local obj, list = reads({"peek", "get", "pools", pkey}, {"peek", "list", "hosts", "all"})
-  if rev ~= (revision[pkey] or revision) then return queue(pk) end
+  if rev ~= revision(pkey) then return queue(pk) end
   if not observe(list, start, before, pk) then return queue(pk) end
-  rev = revision[pkey] or revision
+  rev = revision(pkey)
+  local checked = now()
   if obj and obj.metadata.deletionTimestamp then obj = nil end
   pool_obj[pkey] = obj
   -- observe and check_host replace the revision table on any host change.
   -- A pool status echo only changes its entry. Avoid deriving and sorting
   -- the entire placement again on every refill batch with the same inputs.
-  local host_revision = revision
   local config = obj and encode({uid = obj.metadata.uid, spec = obj.spec})
   local template, net, hosts, spec
-  if have and have.phase ~= "rebuild" and have.host_revision == host_revision and have.config == config then
+  if have and have.phase ~= "rebuild" and have.host_revision == revisions and have.config == config then
     template, spec = have.template, have.spec
   else
     template = obj and encode({resources = obj.spec.resources, boot = obj.spec.boot,
@@ -2062,25 +2049,20 @@ function pool(pkey)
     end
     spec = obj and encode({config = config, hosts = hosts, net = net})
   end
-  -- A host change may have withdrawn a still valid hint. Restore it before
-  -- yielding; a changed template or host selection needs a fresh index.
-  if hint[pkey] and hint[pkey].spec ~= spec then hint[pkey] = nil end
   if not have or have.spec ~= spec or have.phase == "rebuild" then
     pools[pk] = true
     have = inventory(pkey, ns, pname, obj, template, spec, hosts, net, config)
   else
-    -- Placement is valid again even if draining or refilling takes many
-    -- rounds. Binds still expect both versions. Keep the repair
-    -- deadline (at) independent of these placement checks.
-    if have.at then
-      local checked = now()
-      local stale = not hint[pkey] or checked - have.checked > HINT_AGE
-      hint[pkey], have.checked = have, checked
+    -- Restore unchanged placement before yielding to a long dirty prefix or
+    -- refill. Only a completed inventory advances the repair clock (planned).
+    have.host_revision = revisions
+    if have.checked then
+      local stale = have.revision ~= rev or checked - have.checked > CACHE_AGE
+      have.revision, have.checked = rev, checked
       if stale then wake(pk, have.available) end
     end
     if not have.phase and not update(have, pname) then return queue(pk) end
   end
-  have.host_revision, have.config = host_revision, config
   if have.node then
     local h = list[1]
     have.host_rv = h.metadata.resourceVersion
@@ -2089,11 +2071,14 @@ function pool(pkey)
     have.room, have.room_hint = capacity(obj, h, have, pk)
     have.host = fingerprint(h)
   end
-  if rev ~= (revision[pkey] or revision) then
-    -- Recheck the spec before publishing the completed inventory.
-    have.phase = "plan"
+  if rev ~= revision(pkey) then
+    -- Recheck before publishing new stock or resuming a bounded write batch.
+    if have.phase ~= "write" then have.phase = "plan" end
     return queue(pk)
   end
+  -- A new inventory needs both lists and any sandbox capacity check before
+  -- publication. Time spent waiting for those reads cannot renew placement.
+  if obj and not have.checked then have.revision, have.checked = rev, checked end
   local waiting = waiters[pk]
   if have.phase ~= "write" then plan(pkey, obj, have) end
   local due = false
@@ -2127,7 +2112,7 @@ function pool(pkey)
   while left > 0 and #have.remove > 0 do
     local vk = table.remove(have.remove)
     if not have.pending[vk] then
-      dirty(pkey, vk)
+      dirty(have, vk)
       expect("vms", vk, have.vms[vk].rv)
       if have.vms[vk].failed then expect("ifaces", vk, have.vms[vk].failed) end
       delete("vms", vk)
@@ -2143,7 +2128,7 @@ function pool(pkey)
   for i, q in ipairs(checks) do
     table.remove(have.orphans)
     local pending = have.pending[q[3]]
-    dirty(pkey, q[3])
+    dirty(have, q[3])
     if not got[i] and not pending then
       expect("ifaces", q[3], have.ifaces[q[3]].rv)
       delete("ifaces", q[3])
@@ -2197,7 +2182,7 @@ function pool(pkey)
       qs[#qs + 1] = {"list", "ifaces", "address", p[3]}
     end
     local probed = fetch(qs)
-    if rev ~= (revision[pkey] or revision) then return queue(pk) end
+    if rev ~= revision(pkey) then return queue(pk) end
     for _, p in ipairs(parks) do
       if checking[p[1]] then return queue(pk) end
     end
@@ -2213,7 +2198,7 @@ function pool(pkey)
         local k = ns .. "/" .. p[2]
         -- Reserve the slot until a current read confirms or rolls back the
         -- create. A racing watch can defer that read past the next plan.
-        dirty(pkey, k)
+        dirty(have, k)
         have.parking[k] = p[1]
         have.on[p[1]] = have.on[p[1]] + 1
         park(obj, ns, p[1], template, p[2], p[3], p[4])
@@ -2294,7 +2279,7 @@ function reset()
   known, checking = nil, {}
   full = nil
   snap_ok, snap_reads = snapshot_cache()
-  hint, pool_obj, plans, revision = {}, {}, {}, {}
+  pool_obj, plans, revisions = {}, {}, {}
   reserved, holds, secondary, iface_claim = {}, {}, {}, {}
   status_want, status_at = {}, {}
 end
