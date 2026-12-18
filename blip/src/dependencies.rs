@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use tenon_client::{Cached, Index, Informer, Key, Resource};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Notify;
 
 use crate::iface::Iface;
 use crate::pool::DiskPool;
@@ -137,19 +137,29 @@ impl Index<Snapshot> for Snapshots {
 
 impl Snapshots {
     // Only completed jobs wake readers; retries wake the waiting job itself.
-    fn completed(&self, batch: Batch, snapshot: impl FnMut(&Key)) -> Vec<Key> {
+    fn completed(&self, batch: Batch, mut snapshot: impl FnMut(&Key)) -> Vec<Key> {
         // Children can share several bases that finished in the same burst.
+        // Give queued work a head start over a just-finished job that may
+        // immediately need another pass. Never reserve capacity for stale UIDs.
         let mut snapshots = HashSet::new();
+        let mut wake = |key| {
+            if snapshots.insert(key) {
+                snapshot(key);
+            }
+        };
+        batch
+            .retry
+            .iter()
+            .filter_map(|uid| self.uids.0.get(uid))
+            .for_each(&mut wake);
         let mut done = Vec::new();
         for uid in &batch.done {
             if let Some(key) = self.uids.0.get(uid) {
-                snapshots.insert(key);
-                snapshots.extend(self.descendants.get(key));
+                wake(key);
+                self.descendants.get(key).for_each(&mut wake);
                 done.push(key.clone());
             }
         }
-        snapshots.extend(batch.retry.iter().filter_map(|uid| self.uids.0.get(uid)));
-        snapshots.into_iter().for_each(snapshot);
         done
     }
 }
@@ -160,56 +170,79 @@ pub(crate) struct Batch {
     retry: HashSet<String>,
 }
 
-#[derive(Default)]
-struct Pending {
-    done: HashSet<String>,
+// A stalled mirror, a registry outage and a ring repair must not consume
+// each other's last slot. Only a release in the same class retries a waiter.
+#[derive(Clone, Copy)]
+pub(crate) enum Class {
+    Pull,
+    Replica,
+    Stripe,
+}
+
+struct Slots {
+    free: usize,
     waiting: HashSet<String>,
-    released: bool,
+}
+
+struct Pending {
+    batch: Batch,
+    slots: [Slots; 3],
 }
 
 /// Notify can coalesce a burst of completions. Keep the affected UIDs until
 /// drained, independent of the controller's full-cache resync notification.
-#[derive(Default)]
 pub struct Completions {
     ready: Notify,
     pending: Mutex<Pending>,
 }
 
 impl Completions {
-    pub fn try_pull(
-        &self,
-        slots: &Arc<Semaphore>,
-        uid: &str,
-    ) -> Result<OwnedSemaphorePermit, &'static str> {
-        // Serialize the failed try and registration with the worker's wake.
-        let mut pending = self.pending.lock().unwrap();
-        let slot = slots.clone().try_acquire_owned().map_err(|_| {
-            pending.waiting.insert(uid.to_owned());
-            "waiting for pull slot"
-        })?;
-        pending.waiting.remove(uid);
-        Ok(slot)
+    pub fn new(pulls: usize, replicas: usize, stripes: usize) -> Self {
+        let slots = [pulls, replicas, stripes].map(|free| Slots {
+            free,
+            waiting: HashSet::new(),
+        });
+        Self {
+            ready: Notify::new(),
+            pending: Mutex::new(Pending {
+                batch: Batch::default(),
+                slots,
+            }),
+        }
     }
 
-    pub fn finish(&self, uid: &str, pull: bool) {
+    // Admission, registration and release use one lock: a completion cannot
+    // slip between a failed nonblocking try and registering the retry.
+    pub fn try_start(&self, class: Class, uid: &str) -> Result<(), &'static str> {
         let mut pending = self.pending.lock().unwrap();
-        pending.done.insert(uid.to_owned());
-        pending.released |= pull;
+        let slots = &mut pending.slots[class as usize];
+        if slots.free == 0 {
+            slots.waiting.insert(uid.to_owned());
+            return Err(match class {
+                Class::Pull => "waiting for pull slot",
+                Class::Replica => "waiting for replica worker",
+                Class::Stripe => "waiting for stripe worker",
+            });
+        }
+        slots.free -= 1;
+        pending.batch.retry.remove(uid);
+        Ok(())
+    }
+
+    pub fn finish(&self, class: Class, uid: &str) {
+        let mut pending = self.pending.lock().unwrap();
+        let Pending { slots, batch } = &mut *pending;
+        let slots = &mut slots[class as usize];
+        slots.free += 1;
+        batch.retry.extend(slots.waiting.drain());
+        batch.done.insert(uid.to_owned());
         drop(pending);
         self.ready.notify_one();
     }
 
     pub(crate) async fn notified(&self) -> Batch {
         self.ready.notified().await;
-        let mut pending = self.pending.lock().unwrap();
-        Batch {
-            done: std::mem::take(&mut pending.done),
-            retry: if std::mem::take(&mut pending.released) {
-                std::mem::take(&mut pending.waiting)
-            } else {
-                HashSet::new()
-            },
-        }
+        std::mem::take(&mut self.pending.lock().unwrap().batch)
     }
 }
 

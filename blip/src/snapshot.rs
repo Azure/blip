@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::controller::{Object, Reconciler, applied};
-use crate::dependencies::Completions;
+use crate::dependencies::{Class, Completions};
 use crate::host::{self, Host};
 use crate::run;
 use crate::volume::Volume;
@@ -27,7 +27,6 @@ use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tenon_client::{Api, Informer, MERGE_PATCH};
-use tokio::sync::Semaphore;
 
 use crate::crypt::{self, Format};
 use crate::nvme;
@@ -276,10 +275,8 @@ pub struct Snapshots {
     pub complete_only: bool,
     pub thin: Arc<Thin>,
     pub crane: String,
-    /// Limits the pulls at once.
-    pub pulls: Arc<Semaphore>,
     pub api: Api<Snapshot>,
-    /// Revisit completed jobs and waiting imports when a slot is released.
+    /// Revisit completed jobs and waiters for the released capacity.
     pub kick: Arc<Completions>,
     pub pools: Arc<crate::dependencies::PoolCache>,
     pub volumes: Arc<crate::dependencies::VolumeCache>,
@@ -288,26 +285,59 @@ pub struct Snapshots {
     pub(crate) jobs: Mutex<BTreeMap<String, Arc<Job>>>,
 }
 
-/// An import or copy running on a thread of its own.
-#[derive(Default)]
+// Each replica can keep eight copy lanes busy. Limit those jobs separately
+// from both registry pulls and the writers needed to repair a stripe.
+pub(crate) const MAX_REPLICAS: usize = 8;
+
+pub(crate) enum Kind {
+    Import(Arc<Spec>),
+    Replica,
+    Compare,
+    Fork,
+    Backfill(Arc<crate::stripe::Backfill>),
+}
+
+impl Kind {
+    fn class(&self) -> Class {
+        match self {
+            Self::Import(_) => Class::Pull,
+            Self::Replica => Class::Replica,
+            Self::Compare | Self::Fork | Self::Backfill(_) => Class::Stripe,
+        }
+    }
+}
+
+/// Immutable request and live controls for one detached worker.
 pub(crate) struct Job {
+    pub kind: Kind,
     pub percent: AtomicU64,
     stop: AtomicBool,
     children: Mutex<Vec<OwnedFd>>,
-    // Only a regular image import. A striped seed has its own state machine.
-    import: Option<Spec>,
-    pub generation: u64,
-    uid: String,
-    pull: bool,
-    kick: Arc<Completions>,
     end: Mutex<Option<Result<(), String>>>,
 }
 
+#[cfg(test)]
+impl Default for Job {
+    fn default() -> Self {
+        Self::new(Kind::Replica)
+    }
+}
+
 impl Job {
-    fn finish(&self, result: Result<(), String>) {
+    pub(crate) fn new(kind: Kind) -> Self {
+        Self {
+            kind,
+            percent: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+            children: Mutex::default(),
+            end: Mutex::default(),
+        }
+    }
+
+    fn finish(&self, result: Result<(), String>, kick: &Completions, uid: &str) {
         self.children.lock().unwrap().clear();
         *self.end.lock().unwrap() = Some(if self.stopped() { Ok(()) } else { result });
-        self.kick.finish(&self.uid, self.pull);
+        kick.finish(self.kind.class(), uid);
     }
 
     pub fn cancel(&self) {
@@ -386,31 +416,16 @@ fn entry(node: &str, phase: &str, message: &str) -> Value {
 }
 
 impl Snapshots {
+    // No blocking or fallible setup between admission and launch. Every exit,
+    // including spawn failure, returns the slot after worker cleanup.
     pub(crate) fn start(
         &self,
         uid: &str,
-        generation: u64,
+        kind: Kind,
         work: impl FnOnce(&Thin, &Job) -> Result<(), String> + Send + 'static,
-    ) {
-        self.launch(
-            uid,
-            Job {
-                generation,
-                ..Job::default()
-            },
-            work,
-        );
-    }
-
-    fn launch(
-        &self,
-        uid: &str,
-        mut job: Job,
-        work: impl FnOnce(&Thin, &Job) -> Result<(), String> + Send + 'static,
-    ) {
-        job.uid = uid.to_owned();
-        job.kick = self.kick.clone();
-        let job = Arc::new(job);
+    ) -> Result<(), &'static str> {
+        self.kick.try_start(kind.class(), uid)?;
+        let job = Arc::new(Job::new(kind));
         let thin = self.thin.clone();
         self.jobs
             .lock()
@@ -419,34 +434,15 @@ impl Snapshots {
         // Reconciliation and finalization both wait for an explicit result.
         // Losing a detached worker must not leave the snapshot busy forever.
         let worker = job.clone();
+        let (kick, id) = (self.kick.clone(), uid.to_owned());
         if let Err(e) = std::thread::Builder::new().spawn(move || {
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&thin, &worker)))
                     .unwrap_or_else(|_| Err("snapshot worker panicked".into()));
-            worker.finish(result);
+            worker.finish(result, &kick, &id);
         }) {
-            job.finish(Err(format!("start snapshot worker: {e}")));
+            job.finish(Err(format!("start snapshot worker: {e}")), &self.kick, uid);
         }
-    }
-
-    // Keep the permit in the detached worker, including through cleanup. The
-    // controller must stay available for saves, copies and finalizers even if
-    // every pull slot is occupied.
-    fn try_pull(
-        &self,
-        s: &Snapshot,
-        work: impl FnOnce(&Thin, &Job) -> Result<(), String> + Send + 'static,
-    ) -> Result<(), &'static str> {
-        let permit = self.kick.try_pull(&self.pulls, &s.metadata.uid)?;
-        let job = Job {
-            pull: true,
-            import: s.spec.striping.is_none().then(|| s.spec.clone()),
-            ..Job::default()
-        };
-        self.launch(&s.metadata.uid, job, move |thin, job| {
-            let _permit = permit;
-            work(thin, job)
-        });
         Ok(())
     }
 
@@ -456,10 +452,14 @@ impl Snapshots {
             .pick(&self.pools())
             .ok_or("waiting for a disk pool")?;
         let m = &s.metadata;
-        let (spec, token, crane) = (s.spec.clone(), token.to_owned(), self.crane.clone());
+        let (spec, token, crane) = (
+            Arc::new(s.spec.clone()),
+            token.to_owned(),
+            self.crane.clone(),
+        );
         let key = (m.namespace.clone(), m.name.clone());
         let (node, snapshots) = (self.node.clone(), self.snapshots.clone());
-        self.try_pull(s, move |thin, job| {
+        self.start(&m.uid, Kind::Import(spec.clone()), move |thin, job| {
             let name = format!("{}/{}", key.0, key.1);
             let check = || {
                 if job.stopped() {
@@ -522,7 +522,8 @@ impl Reconciler<Spec> for Snapshots {
         let (uid, st) = (m.uid.clone(), state(&m.uid));
         let mut job = self.jobs.lock().unwrap().get(&uid).cloned();
         if let Some(j) = &job
-            && let Some(spec) = &j.import
+            && let Kind::Import(spec) = &j.kind
+            && spec.striping.is_none()
         {
             if !s.owns_import(&node, &uid, spec) {
                 j.cancel();
@@ -901,14 +902,18 @@ impl Snapshots {
         };
         fresh.pool = pool;
         let (uid, n) = (m.uid.clone(), node.clone());
-        self.start(&m.uid, 0, move |thin, job| {
+        if let Err(wait) = self.start(&m.uid, Kind::Replica, move |thin, job| {
             let r = fetch(thin, &n, &uid, (&addr, &public), fresh, base, &pools, job);
             if r.is_err() {
                 let _ = thin::deactivate(&format!("blip-{uid}-new"));
                 nvme::disconnect(&uid, &n);
             }
             r
-        });
+        }) {
+            // Keep the acknowledged export while waiting for local capacity.
+            e["message"] = wait.into();
+            return Ok(status);
+        }
         e["phase"] = "Copying".into();
         e["copied"] = 0.into();
         e["message"] = format!("copying from host {from}").into();

@@ -1163,7 +1163,7 @@ fn concurrent_backfills_keep_durable_shards_across_peer_changes() {
     File::create(&view).unwrap();
     s.snapshot["status"]["hosts"]["a"]["phase"] = "Hydrating".into();
 
-    let generation = |slots: &[Slot], copy: &Copy| {
+    let inputs = |slots: &[Slot], copy: &Copy| {
         let CopySource::Ring(readers) = &copy.source else {
             panic!("expected ring copy")
         };
@@ -1178,7 +1178,12 @@ fn concurrent_backfills_keep_durable_shards_across_peer_changes() {
                 })
             })
             .collect();
-        worker_generation(1, [true, true], None, None, &peers)
+        Backfill {
+            generation: 1,
+            slot: None,
+            width: peers.len(),
+            routes: Routes::ring(None, &peers),
+        }
     };
     // Pause all three readers after a committed fill. First d starts
     // exporting to them, then its slot is repaired onto a spare.
@@ -1189,8 +1194,7 @@ fn concurrent_backfills_keep_durable_shards_across_peer_changes() {
             if round == 0 {
                 copy.peers_mut()[3] = None;
             }
-            let mut job = Job::default();
-            job.generation = generation(&slots, &copy);
+            let job = Job::new(Kind::Backfill(Arc::new(inputs(&slots, &copy))));
             let dst = s.cache(&p.node);
             let chunk = (i + 1) % 4 + round * 4;
             assert_eq!(dst.have[chunk], 0);
@@ -1208,15 +1212,20 @@ fn concurrent_backfills_keep_durable_shards_across_peer_changes() {
         }
         for (p, (copy, job, dst)) in owners.iter().zip(active) {
             let n = &p.node;
-            let next = generation(&s.slots(), &s.worker(n, None, false, None));
+            let next = inputs(&s.slots(), &s.worker(n, None, false, None));
             let mine = &s.snapshot["status"]["hosts"][n];
             let mut patch = pending_status(n, "waiting for stripes");
             let entry = &mut patch["hosts"][n];
             let mounted = mounted_reader(true, mine, &view, entry).unwrap();
             entry["shard"] = mine["shard"].clone();
             entry["shardPool"] = mine["shardPool"].clone();
-            assert!(!cancel_worker(&job, job.generation, true, mounted, entry));
-            assert!(cancel_worker(&job, next, true, mounted, entry));
+            assert!(!cancel_worker(
+                &job,
+                Some(&inputs(&slots, &copy)),
+                mounted,
+                entry
+            ));
+            assert!(cancel_worker(&job, Some(&next), mounted, entry));
             assert!(job.stopped());
             copy.run(dst, &job).unwrap();
             assert_eq!(
@@ -1253,18 +1262,16 @@ fn demand_path_changes_only_restart_repairs_that_use_the_peer() {
             })
         })
         .collect();
-    let generation =
-        |slot, peers: &[Option<Source>]| worker_generation(3, [true, true], slot, None, peers);
-    let repair = generation(Some(0), &peers);
-    let hydrate = generation(None, &peers);
+    let repair = Routes::ring(Some(0), &peers);
+    let hydrate = Routes::ring(None, &peers);
     peers[3] = None;
-    assert_eq!(generation(Some(0), &peers), repair);
-    assert_ne!(generation(None, &peers), hydrate);
+    assert_eq!(Routes::ring(Some(0), &peers), repair);
+    assert_ne!(Routes::ring(None, &peers), hydrate);
     peers[5].as_mut().unwrap().public = "replacement".into();
-    assert_ne!(generation(Some(0), &peers), repair);
+    assert_ne!(Routes::ring(Some(0), &peers), repair);
     peers[5].as_mut().unwrap().public.clear();
     peers[1] = None;
-    assert_ne!(generation(Some(0), &peers), repair);
+    assert_ne!(Routes::ring(Some(0), &peers), repair);
 }
 
 #[test]
@@ -1278,19 +1285,15 @@ fn same_slot_return_refreshes_reader_without_an_offline_event() {
     let mut peer = me.clone();
     peer.spec.underlays[0].storage_address = "10.0.0.2".into();
     peer.status = json!({"storage":{"publicKey":"first"}});
-    let version = |h: &host::Host| {
-        Source::new(export_id("snap", "b", "shard"), &me, h)
-            .unwrap()
-            .version()
-    };
-    let original = version(&peer);
+    let route = |h: &host::Host| Source::new(export_id("snap", "b", "shard"), &me, h).unwrap();
+    let original = route(&peer);
     peer.status["storage"]["freeMiB"] = 1024.into();
-    assert_eq!(version(&peer), original);
+    assert_eq!(route(&peer), original);
     peer.spec.underlays[0].storage_address = "10.0.0.3".into();
-    let moved = version(&peer);
+    let moved = route(&peer);
     assert_ne!(moved, original);
     peer.status["storage"]["publicKey"] = "replacement".into();
-    assert_ne!(version(&peer), moved);
+    assert_ne!(route(&peer), moved);
 }
 
 #[test]

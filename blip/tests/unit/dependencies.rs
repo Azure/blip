@@ -111,7 +111,7 @@ fn storage_indexes_agree_with_scans_across_retarget_capture_projection_and_remov
 async fn completion_burst_targets_only_live_jobs_readers_and_shared_descendants() {
     let mut index = Snapshots::default();
     let mut readers = Users::default();
-    let jobs = Completions::default();
+    let jobs = Completions::new(1, 1, 1);
     let mut v = Volume::default();
     for i in 0..4096 {
         let name = format!("snap-{i}");
@@ -125,7 +125,9 @@ async fn completion_burst_targets_only_live_jobs_readers_and_shared_descendants(
     index.update(&key("child"), None, Some(&child));
     for _ in 0..100 {
         for i in 0..32 {
-            jobs.finish(&format!("uid-{i}"), false);
+            let uid = format!("uid-{i}");
+            jobs.try_start(Class::Stripe, &uid).unwrap();
+            jobs.finish(Class::Stripe, &uid);
         }
     }
     // Deletion and name reuse before the burst is drained.
@@ -149,24 +151,32 @@ async fn completion_burst_targets_only_live_jobs_readers_and_shared_descendants(
 }
 
 #[tokio::test]
-async fn only_releasing_a_pull_permit_retries_queued_imports() {
-    let jobs = Completions::default();
-    let slots = Arc::new(Semaphore::new(1));
-    let permit = jobs.try_pull(&slots, "pull").unwrap();
+async fn only_releasing_the_requested_capacity_retries_waiters() {
+    use Class::*;
+    let jobs = Completions::new(1, 1, 1);
+    jobs.try_start(Pull, "pull").unwrap();
+    jobs.try_start(Stripe, "stripe").unwrap();
+    jobs.try_start(Replica, "copy").unwrap();
     for uid in ["next", "last", "next"] {
-        assert!(jobs.try_pull(&slots, uid).is_err());
+        assert!(jobs.try_start(Pull, uid).is_err());
     }
-    jobs.finish("copy", false);
-    assert!(jobs.notified().await.retry.is_empty());
-    drop(permit);
-    jobs.finish("pull", true);
-    jobs.finish("stripe", false);
+    assert!(jobs.try_start(Stripe, "repair").is_err());
+    assert!(jobs.try_start(Replica, "mirror").is_err());
+    jobs.finish(Replica, "copy");
+    assert_eq!(
+        jobs.notified().await.retry,
+        HashSet::from(["mirror".into()])
+    );
+    jobs.finish(Pull, "pull");
+    jobs.finish(Stripe, "stripe");
     let batch = jobs.notified().await;
     assert_eq!(batch.done, HashSet::from(["pull".into(), "stripe".into()]));
-    assert_eq!(batch.retry, HashSet::from(["next".into(), "last".into()]));
-    let next = jobs.try_pull(&slots, "next").unwrap();
-    assert!(jobs.try_pull(&slots, "last").is_err());
-    drop(next);
-    jobs.finish("next", true);
+    assert_eq!(
+        batch.retry,
+        HashSet::from(["next".into(), "last".into(), "repair".into()])
+    );
+    jobs.try_start(Pull, "next").unwrap();
+    assert!(jobs.try_start(Pull, "last").is_err());
+    jobs.finish(Pull, "next");
     assert_eq!(jobs.notified().await.retry, HashSet::from(["last".into()]));
 }

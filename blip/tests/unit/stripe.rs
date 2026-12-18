@@ -393,13 +393,18 @@ fn recapture_invalidates_the_seed_map_and_comparison_together() {
 
 #[test]
 fn returning_peer_cannot_revive_a_cancelled_reader() {
-    let mut job = Job::default();
-    job.generation = 2;
+    let inputs = |generation| Backfill {
+        generation,
+        slot: None,
+        width: 3,
+        routes: Routes::Ring(vec![None; 3]),
+    };
+    let job = Job::new(Kind::Backfill(Arc::new(inputs(2))));
     let mut entry = json!({"shard":1, "phase":"Pending", "reading":false});
-    assert!(cancel_worker(&job, 3, true, false, &mut entry));
+    assert!(cancel_worker(&job, Some(&inputs(3)), false, &mut entry));
     assert!(entry.get("reading").is_none());
     entry["phase"] = "Pending".into();
-    assert!(cancel_worker(&job, 2, true, false, &mut entry));
+    assert!(cancel_worker(&job, Some(&inputs(2)), false, &mut entry));
     assert_eq!(entry["phase"], "Stored");
 }
 

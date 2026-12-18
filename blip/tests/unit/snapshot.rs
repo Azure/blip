@@ -105,9 +105,8 @@ fn controller(dir: &Path) -> Snapshots {
         complete_only: false,
         thin: Arc::new(Thin::open(dir.into()).unwrap()),
         crane: String::new(),
-        pulls: Arc::new(Semaphore::new(1)),
         api: Api::new(&client, "v1", "snapshots"),
-        kick: Default::default(),
+        kick: Arc::new(Completions::new(1, 1, 1)),
         pools: empty(&client),
         volumes: empty(&client),
         snapshots: empty(&client),
@@ -127,7 +126,8 @@ async fn saturated_pulls_leave_reconcile_and_finalization_available() {
     let (release, cleanup) = std::sync::mpsc::channel();
     let (exited, stopped) = tokio::sync::oneshot::channel();
     let limit = Duration::from_secs(3);
-    cx.try_pull(&s, move |_, job| {
+    let import = |s: &Snapshot| Kind::Import(Arc::new(s.spec.clone()));
+    cx.start(&s.metadata.uid, import(&s), move |_, job| {
         let mut child = job.spawn(Command::new("sleep").arg("30"))?;
         running.send(()).unwrap();
         exited.send(child.wait().unwrap()).unwrap();
@@ -142,7 +142,7 @@ async fn saturated_pulls_leave_reconcile_and_finalization_available() {
     let mut other = image();
     other.metadata.uid = "other".into();
     assert_eq!(
-        cx.try_pull(&other, |_, _| panic!()),
+        cx.start(&other.metadata.uid, import(&other), |_, _| panic!()),
         Err("waiting for pull slot")
     );
     assert_eq!(cx.jobs.lock().unwrap().len(), 1);
@@ -161,17 +161,21 @@ async fn saturated_pulls_leave_reconcile_and_finalization_available() {
         "stopping snapshot worker"
     );
     assert!(!timeout(limit, stopped).await.unwrap().unwrap().success());
-    assert_eq!(cx.pulls.available_permits(), 0);
+    assert_eq!(
+        cx.start(&other.metadata.uid, import(&other), |_, _| panic!()),
+        Err("waiting for pull slot")
+    );
     assert!(!cx.jobs.lock().unwrap()["u"].finished());
     release.send(()).unwrap();
     timeout(limit, cx.kick.notified()).await.unwrap();
     assert!(cx.jobs.lock().unwrap()["u"].finished());
-    assert_eq!(cx.pulls.available_permits(), 1);
 
     // A new incarnation can run right away. Its own failure is reported
     // once and doesn't consume the old UID's finalization record.
-    cx.try_pull(&other, |_, _| Err("registry unavailable".into()))
-        .unwrap();
+    cx.start(&other.metadata.uid, import(&other), |_, _| {
+        Err("registry unavailable".into())
+    })
+    .unwrap();
     timeout(limit, cx.kick.notified()).await.unwrap();
     assert_eq!(
         cx.reconcile(&other).await.unwrap_err(),
@@ -182,7 +186,50 @@ async fn saturated_pulls_leave_reconcile_and_finalization_available() {
         "waiting for a disk pool"
     );
     assert!(cx.jobs.lock().unwrap().contains_key("u"));
-    assert_eq!(cx.pulls.available_permits(), 1);
+    cx.start("next", import(&other), |_, _| Ok(())).unwrap();
+    timeout(limit, cx.kick.notified()).await.unwrap();
+}
+
+#[tokio::test]
+async fn stalled_replica_cannot_starve_repair_or_pulls_and_panic_releases_capacity() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+    let dir = tempfile::tempdir().unwrap();
+    let cx = controller(dir.path());
+    let limit = Duration::from_secs(3);
+    let (release, wait) = std::sync::mpsc::channel();
+    cx.start("copy", Kind::Replica, move |_, _| {
+        wait.recv_timeout(limit).unwrap();
+        panic!("failed writer");
+    })
+    .unwrap();
+    for kind in [Kind::Compare, Kind::Fork, Kind::Import(Default::default())] {
+        assert_eq!(
+            cx.start("waiting", Kind::Replica, |_, _| panic!()),
+            Err("waiting for replica worker")
+        );
+        cx.start("independent", kind, |_, _| Ok(())).unwrap();
+        timeout(limit, cx.kick.notified()).await.unwrap();
+        assert!(
+            cx.jobs
+                .lock()
+                .unwrap()
+                .remove("independent")
+                .unwrap()
+                .finished()
+        );
+    }
+    assert!(!cx.jobs.lock().unwrap().contains_key("waiting"));
+    release.send(()).unwrap();
+    timeout(limit, cx.kick.notified()).await.unwrap();
+    let mut failed = image();
+    failed.metadata.uid = "copy".into();
+    assert_eq!(
+        cx.reconcile(&failed).await.unwrap_err(),
+        "snapshot worker panicked"
+    );
+    cx.start("waiting", Kind::Replica, |_, _| Ok(())).unwrap();
+    timeout(limit, cx.kick.notified()).await.unwrap();
 }
 
 #[test]

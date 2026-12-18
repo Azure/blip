@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::controller::Reconciler;
 use crate::crypt::{self, Format};
-use crate::snapshot::{self, Job, Snapshot, Snapshots, state};
+use crate::snapshot::{self, Job, Kind, Snapshot, Snapshots, state};
 use crate::thin::{self, Dev, Thin, path};
 use crate::{cache, host, nvme, pool, run};
 
@@ -32,10 +32,7 @@ pub(crate) const CHUNK: u64 = 4 << 20;
 pub(crate) const REPLICA: &str = "blip.tenon.io/stripe-uid";
 const BRIDGE: &str = "blip.tenon.io/stripes";
 const COPY_WORKERS: usize = 8;
-// Reconciliation must not wait for disk or reader capacity. Keep the slot
-// through writer teardown; queued snapshots retry on their next reconcile.
-const MAX_JOBS: usize = 8;
-static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_JOBS);
+pub(crate) const MAX_JOBS: usize = 8;
 
 #[cfg(test)]
 #[path = "../tests/stripe/dst.rs"]
@@ -228,6 +225,9 @@ impl Reply {
     }
 }
 
+// A host can return with the same slot and name but a new storage key or
+// address, without the reader ever observing an offline transition.
+#[derive(Clone, Debug, PartialEq)]
 struct Source {
     id: String,
     addr: Vec<host::StoragePath>,
@@ -241,19 +241,6 @@ impl Source {
             addr: host::endpoint(me, peer, nvme::rdma())?,
             public: peer.status["storage"]["publicKey"].as_str()?.to_string(),
         })
-    }
-
-    // A host can return with the same slot and name but a new storage key
-    // or address, without the reader ever observing an offline transition.
-    fn version(&self) -> u64 {
-        crate::fnv1a(
-            self.id.bytes().chain([0]).chain(self.public.bytes()).chain(
-                self.addr
-                    .iter()
-                    .flat_map(|&path| std::iter::once(0).chain(nvme::address(path).into_bytes())),
-            ),
-        )
-        .max(1)
     }
 
     fn connect(&self, thin: &Thin, node: &str) -> Result<(File, File), String> {
@@ -716,20 +703,29 @@ enum Chunk {
     Unavailable(String),
 }
 
+// Check reachability before taking a slot as well as when feeding the writers.
+fn needed<'a, T>(
+    slot: Option<usize>,
+    width: usize,
+    have: &'a [u8],
+    peers: Option<&'a [Option<T>]>,
+) -> impl Iterator<Item = usize> + 'a {
+    let columns = slot
+        .into_iter()
+        .flat_map(move |s| slot_chunks(s, width, have.len()));
+    let all = if slot.is_none() { have.len() } else { 0 };
+    columns.chain(0..all).filter(move |&i| {
+        have[i] == 0 && peers.is_none_or(|p| owners(i, width).iter().any(|&s| p[s].is_some()))
+    })
+}
+
 impl Copy {
     fn needed<'a>(&'a self, have: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
-        let slot = self
-            .slot
-            .into_iter()
-            .flat_map(|s| slot_chunks(s, self.width, have.len()));
-        let all = if self.slot.is_none() { have.len() } else { 0 };
-        slot.chain(0..all).filter(|&i| {
-            have[i] == 0
-                && match &self.source {
-                    CopySource::Ring(peers) => mirrors(peers, i).iter().any(Option::is_some),
-                    _ => true,
-                }
-        })
+        let peers = match &self.source {
+            CopySource::Ring(peers) => Some(peers.as_slice()),
+            _ => None,
+        };
+        needed(self.slot, self.width, have, peers)
     }
 
     fn chunk(&self, dst: &Cache, i: usize) -> Result<Chunk, String> {
@@ -1433,43 +1429,46 @@ fn mounted_reader(
     Ok(mounted)
 }
 
-fn worker_generation(
-    version: u64,
-    flags: [bool; 2],
+// Compare the actual immutable inputs used to open the readers. Local and
+// remote distribution are distinct from repair of an already durable ring.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Backfill {
+    generation: u64,
     slot: Option<usize>,
-    seed: Option<&Source>,
-    peers: &[Option<Source>],
-) -> u64 {
-    // A mounted demand reader can use more peers than the repair. Changes
-    // to those routes must not repeatedly interrupt the two-column copy.
-    let sources = peers
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| supplies(*i, slot, peers.len()))
-        .map(|(_, peer)| peer.as_ref());
-    crate::fnv1a(
-        version
-            .to_le_bytes()
-            .into_iter()
-            .chain(flags.map(u8::from))
-            .chain(slot.map_or(0, |s| s as u64 + 1).to_le_bytes())
-            .chain(
-                std::iter::once(seed)
-                    .chain(sources)
-                    .flat_map(|src| src.map_or(0, Source::version).to_le_bytes()),
-            ),
-    )
-    .max(2)
+    width: usize,
+    routes: Routes,
 }
 
-fn cancel_worker(
-    job: &Job,
-    generation: u64,
-    needed: bool,
-    mounted: bool,
-    entry: &mut Value,
-) -> bool {
-    if needed && job.generation == generation && !job.stopped() {
+#[derive(Debug, PartialEq)]
+enum Routes {
+    Local(Dev),
+    Seed(Source),
+    Ring(Vec<Option<Source>>),
+}
+
+impl Routes {
+    // A demand view may mount every peer. Keep only the two suppliers of a
+    // repair, at their original indices, for both comparison and execution.
+    fn ring(slot: Option<usize>, peers: &[Option<Source>]) -> Self {
+        Self::Ring(
+            peers
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    p.as_ref()
+                        .filter(|_| supplies(i, slot, peers.len()))
+                        .cloned()
+                })
+                .collect(),
+        )
+    }
+}
+
+fn cancel_worker(job: &Job, next: Option<&Backfill>, mounted: bool, entry: &mut Value) -> bool {
+    if let Kind::Backfill(active) = &job.kind
+        && next == Some(active.as_ref())
+        && !job.stopped()
+    {
         return false;
     }
     job.cancel();
@@ -1584,14 +1583,10 @@ impl Snapshots {
                         status["striping"]["reuse"]["uid"] = parent.into();
                     }
                 } else if let Some(p) = Parent::compatible(thin, parent, node, &d) {
-                    let Ok(permit) = JOBS.try_acquire() else {
-                        return pending("waiting for stripe worker");
-                    };
-                    thin.activate(&raw(&id), &name)?;
-                    let seed = File::open(path(&raw(&id))).map_err(io)?;
                     let child = uid.clone();
-                    self.start(uid, 0, move |thin, job| {
-                        let _permit = permit;
+                    if let Err(wait) = self.start(uid, Kind::Compare, move |thin, job| {
+                        thin.activate_checked(&raw(&id), &name, &d)?;
+                        let seed = File::open(path(&raw(&id))).map_err(io)?;
                         let runs = p.diff(&seed, &d, job);
                         if job.stopped() {
                             return Ok(());
@@ -1609,7 +1604,9 @@ impl Snapshots {
                         fs::write(&tmp, [sum.as_ref(), &bytes].concat()).map_err(io)?;
                         File::open(&tmp).and_then(|f| f.sync_all()).map_err(io)?;
                         fs::rename(tmp, reuse).map_err(io)
-                    });
+                    }) {
+                        return pending(wait);
+                    }
                     return pending("comparing striped seed");
                 }
             }
@@ -1726,8 +1723,8 @@ impl Snapshots {
         }
         // Like seed comparison, checking a non-resident column can read a
         // large part of the disk. Let the preparation job finish before
-        // inspecting its new device. Copy worker generations start at two.
-        if job.is_some_and(|j| j.generation == 1) {
+        // inspecting its new device.
+        if job.is_some_and(|j| matches!(j.kind, Kind::Fork)) {
             return pending("comparing parent shard");
         }
         let seed_name = state(&format!("{uid}-seed"));
@@ -1880,12 +1877,7 @@ impl Snapshots {
                 && pools.contains(&p.dev.pool)
                 && thin.pick(std::slice::from_ref(&p.dev.pool)).is_some()
             {
-                let Ok(permit) = JOBS.try_acquire() else {
-                    entry["message"] = "waiting for stripe worker".into();
-                    return Ok(status);
-                };
-                self.start(uid, 1, move |thin, job| {
-                    let _permit = permit;
+                if let Err(wait) = self.start(uid, Kind::Fork, move |thin, job| {
                     p.verify_columns(job);
                     if job.stopped()
                         || p.have.contains(&1)
@@ -1895,7 +1887,9 @@ impl Snapshots {
                     }
                     thin.create(&new, &target, None)?;
                     thin.rename(&new, &name)
-                });
+                }) {
+                    entry["message"] = wait.into();
+                }
                 return Ok(status);
             } else {
                 thin.create(&new, &target, None)?;
@@ -2009,8 +2003,8 @@ impl Snapshots {
                     .flatten()
                     .any(|e| e["host"] == node.as_str())
         };
-        // Fingerprint exactly the sources the worker will capture. A second
-        // informer lookup could race a host update and miss it indefinitely.
+        // Resolve each source once. A second informer lookup could race a
+        // host update and leave the worker using a different route.
         let seed = (!durable && origin != node)
             .then(|| self.source(s, shared, origin, "seed"))
             .flatten();
@@ -2028,15 +2022,30 @@ impl Snapshots {
                 Some(src)
             })
             .collect();
-        let generation = worker_generation(
-            layout["generation"].as_u64().unwrap_or(1),
-            [durable, read || warm],
-            missing,
-            seed.as_ref(),
-            &peers,
-        );
+        let inputs = if backfill {
+            let routes = if durable {
+                Some(Routes::ring(missing, &peers))
+            } else if let Some(d) = local_seed {
+                Some(Routes::Local(d))
+            } else {
+                seed.clone().map(Routes::Seed)
+            };
+            routes.map(|routes| Backfill {
+                // An unrelated slot may move while we repair. Suppliers'
+                // own generations are already part of their subsystem IDs.
+                generation: missing.map_or_else(
+                    || layout["generation"].as_u64().unwrap_or(1),
+                    |i| slots[i].generation,
+                ),
+                slot: missing,
+                width,
+                routes,
+            })
+        } else {
+            None
+        };
         if let Some(j) = job
-            && cancel_worker(j, generation, backfill, mounted, entry)
+            && cancel_worker(j, inputs.as_ref(), mounted, entry)
         {
             return Ok(status);
         }
@@ -2111,59 +2120,59 @@ impl Snapshots {
         );
         entry["copied"] = copied.into();
         if let Some(dst) = cache.take().filter(|_| backfill) {
-            let Ok(permit) = JOBS.try_acquire() else {
-                entry["message"] = "waiting for stripe worker".into();
-                return Ok(status);
-            };
-            let readers = Readers::new();
-            let remote = |src: Source| src.reader(&readers, thin.clone(), node.clone(), count);
-            let source = if durable {
-                CopySource::Ring(
-                    peers
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, peer)| peer.filter(|_| supplies(i, missing, width)).map(remote))
-                        .collect(),
-                )
-            } else if let Some(seed) = &local_seed {
-                thin.activate(&raw(&seed_id), &seed_name)?;
-                let map = snapshot::map(thin, &seed_id, seed, "stripe", None)?;
-                CopySource::Local(
-                    File::open(path(&raw(&seed_id))).map_err(io)?,
-                    allocated(&map.to_string_lossy(), count)?,
-                )
-            } else {
-                let peer = remote(seed.ok_or("no route to source")?);
-                // Cross-pool saves (or interrupted copies made before the
-                // parent became available) can still avoid remote reads.
-                let parent = if let Some(p) = Parent::reusable(thin, s, node, &d)
-                    && dst
-                        .have
-                        .iter()
-                        .enumerate()
-                        .any(|(i, &b)| b == 0 && (p.have[i] == 1 || p.partial.contains_key(&i)))
-                    && let Ok(xml) = snapshot::metadata_xml(&p.dev, None)
-                    && let Ok(map) = shard_mask(&xml, p.dev.id, count)
-                {
-                    Some(Box::new((p, map)))
-                } else {
-                    None
-                };
-                CopySource::Seed { peer, parent }
-            };
-            let copy = Copy {
-                slot: missing,
-                width,
-                source,
-            };
-            if copy.needed(&dst.have).next().is_none() {
+            let inputs = Arc::new(inputs.ok_or("no route to source")?);
+            if let Routes::Ring(peers) = &inputs.routes
+                && needed(inputs.slot, width, &dst.have, Some(peers))
+                    .next()
+                    .is_none()
+            {
                 return Ok(status);
             }
+            // Cross-pool saves and interrupted copies may still reuse local data.
+            let parent = matches!(inputs.routes, Routes::Seed(_))
+                .then(|| Parent::reusable(thin, s, node, &d))
+                .flatten();
             // The ring may have become durable while this worker was down.
             // Peer repairs skip holes just like the initial seed copy.
             let resume = existing && !s.spec.volume.is_empty();
-            self.start(uid, generation, move |_, job| {
-                let _permit = permit;
+            let (thin, node) = (thin.clone(), node.clone());
+            if let Err(wait) = self.start(uid, Kind::Backfill(inputs.clone()), move |_, job| {
+                let readers = Readers::new();
+                let remote = |src: Source| src.reader(&readers, thin.clone(), node.clone(), count);
+                let source = match &inputs.routes {
+                    Routes::Ring(peers) => {
+                        CopySource::Ring(peers.iter().cloned().map(|p| p.map(remote)).collect())
+                    }
+                    Routes::Local(seed) => {
+                        thin.activate_checked(&raw(&seed_id), &seed_name, seed)?;
+                        let map = snapshot::map(&thin, &seed_id, seed, "stripe", None)?;
+                        CopySource::Local(
+                            File::open(path(&raw(&seed_id))).map_err(io)?,
+                            allocated(&map.to_string_lossy(), count)?,
+                        )
+                    }
+                    Routes::Seed(seed) => {
+                        let parent = parent.and_then(|p| {
+                            if !dst.have.iter().enumerate().any(|(i, &b)| {
+                                b == 0 && (p.have[i] == 1 || p.partial.contains_key(&i))
+                            }) {
+                                return None;
+                            }
+                            let xml = snapshot::metadata_xml(&p.dev, None).ok()?;
+                            let map = shard_mask(&xml, p.dev.id, count).ok()?;
+                            Some(Box::new((p, map)))
+                        });
+                        CopySource::Seed {
+                            peer: remote(seed.clone()),
+                            parent,
+                        }
+                    }
+                };
+                let copy = Copy {
+                    slot: inputs.slot,
+                    width: inputs.width,
+                    source,
+                };
                 if resume {
                     // Flush buffered writes before inspecting committed mappings.
                     dst.raw.sync_data().map_err(io)?;
@@ -2171,7 +2180,9 @@ impl Snapshots {
                     dst.clear_unmarked(&shard_mask(&xml, d.id, count)?)?;
                 }
                 copy.run(dst, job)
-            });
+            }) {
+                entry["message"] = wait.into();
+            }
         }
         Ok(status)
     }
