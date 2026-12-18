@@ -84,8 +84,8 @@ local function merge(o, p)
 end
 function patch(w, k, p)
   local o = assert(db[w][k])
-  if w == "vms" then
-    o.metadata.generation = (o.metadata.generation or 1) + 1
+  if w == "vms" or w == "pools" then
+    if p.spec then o.metadata.generation = (o.metadata.generation or 1) + 1 end
     o.metadata.resourceVersion = tostring(tonumber(o.metadata.resourceVersion) + 1)
   end
   merge(o, p)
@@ -1186,12 +1186,16 @@ do
   local idle = summary(1).heartbeat
   assert(st.healthy and st.parked == 1 and st.backlog == 0)
   assert(summary(5).heartbeat == idle and pool_delay == 5)
-  changed("pools", p.metadata)
+  changed("pools", p.metadata, true)
   assert(summary(4).heartbeat == idle and pool_delay == 1)
   assert(summary(1).heartbeat == idle + 10)
   -- A retired offer with no surviving claim can still block a reoffer.
-  p.metadata.annotations = {["compute.tenon.io/sandbox-fence"]="1"}
-  changed("pools", p.metadata)
+  for _, bit in ipairs({"1", "0", "1"}) do
+    p.metadata.annotations = {["compute.tenon.io/sandbox-fence"]=bit}
+    queued = {}
+    changed("pools", p.metadata, true)
+    assert(#queued == 1 and queued[1] == "pool:ns/p")
+  end
   assert(summary(1).heartbeat == idle + 11)
   assert(summary(1).heartbeat == idle + 12)
   assert(summary(5).heartbeat == idle + 12)
@@ -1260,9 +1264,8 @@ do
   reconcile("pool:ns/q")
   create("claims", {metadata={name="neighbor", namespace="ns"},
     spec={pool="q", disks={{name="root", snapshot="base"}}}})
-  -- A status echo invalidated placement. Bind before either pool key gets a
-  -- turn, with the same guarded reads and no additional inventory scan.
-  changed("pools", p.metadata)
+  -- A status echo keeps the plan, including during the guarded read.
+  changed("pools", p.metadata, true)
   local guards, scans = {}, lists.vms
   function reads(...)
     local result = table.pack(normal_reads(...))
@@ -1276,6 +1279,7 @@ do
   assert(coroutine.resume(job, ck))
   reads = normal_reads
   assert(guards.hosts == "a" and guards.pools == "ns/p" and not guards.vms)
+  changed("pools", p.metadata, true)
   reconcile("ns/neighbor")
   assert(db.vms[other].metadata.labels[CLAIM] == "neighbor")
   assert(not db.volumes["ns/neighbor-root"].metadata.finalizers)
@@ -1520,7 +1524,7 @@ for _, race in ipairs({"delete", "gone", "replace", "policy", "session", "expiry
   round()
   create("claims", {metadata={name="offer", namespace="ns", annotations={["compute.tenon.io/sandbox-attempt"]="offer"}},
     spec={pool="p", disks={{name="root", snapshot="base"}}}})
-  changed("pools", p.metadata)
+  changed("pools", p.metadata, true)
   if race == "delete" then p.metadata.deletionTimestamp = "now"
   elseif race == "gone" then db.pools["ns/p"] = nil
   elseif race == "replace" then p.metadata.uid = "other"
@@ -1534,8 +1538,8 @@ for _, race in ipairs({"delete", "gone", "replace", "policy", "session", "expiry
     if q[1] == "get" and q[2] == "pools" then
       guarded = true
       if race == "watch" then
-        p.spec.hostSelector = {zone="elsewhere"}
-        changed("pools", p.metadata)
+        patch("pools", "ns/p", {spec={hostSelector={zone="elsewhere"}}})
+        changed("pools", p.metadata, true)
       elseif race == "withdraw" then
         changed("ifaces", tap.metadata)
       end
@@ -1562,7 +1566,6 @@ for _, race in ipairs({"delete", "gone", "replace", "policy", "session", "expiry
     round()
     assert(next(db.vms) and next(db.ifaces))
   elseif race == "delete" or race == "gone" then
-    reconcile("poolcheck:ns/p")
     round(); round()
     assert(not next(db.vms) and not next(db.ifaces), "deleted pool retained a park")
   end
@@ -2026,9 +2029,8 @@ end
 -- A selector change during the quiet interval invalidates even warm placement.
 pool(3)
 blank(1)
-db.pools["ns/p"].spec.hostSelector = {zone="new"}
-db.pools["ns/p"].metadata.generation = 2
-changed("pools", db.pools["ns/p"].metadata)
+patch("pools", "ns/p", {spec={hostSelector={zone="new"}}})
+changed("pools", db.pools["ns/p"].metadata, true)
 assert(blank(2).virtualMachine == "", "bound through a stale pool selector")
 db.hosts.a.metadata.labels = {zone="new"}
 round()
@@ -2346,8 +2348,8 @@ do
   for _, c in pairs(db.claims) do c.metadata.deletionTimestamp = "now" end
   changed("pools", p.metadata)
   local job = pause_read("pools", "ns/blank1")
-  p.spec.gracePeriodSeconds = 12
-  changed("pools", p.metadata)
+  patch("pools", "ns/p", {spec={gracePeriodSeconds=12}})
+  changed("pools", p.metadata, true)
   assert(coroutine.resume(job))
   reconcile("ns/blank2")
   assert(second.spec.running == false and second.spec.gracePeriodSeconds == 12)
@@ -2398,46 +2400,60 @@ do
   reconcile("ns/blank3")
 end
 
--- A pool status echo during refill must not strand warm claims behind the
--- pool key. A newer selector event must still defeat an in-flight check.
+-- A live echo during refill neither queues more work nor withdraws warm
+-- stock. Restored keys from the previous script must not look like claims.
 do
   pool(3)
   blank(1)
   clock = clock + 1
   local job = pause_read("vms")
   local p = db.pools["ns/p"]
+  local gets, claims, scans, hosts = queries.pools, queries.claims, scans_by_pool, lists.hosts
   queued = {}
-  changed("pools", p.metadata)
-  assert(queued[1] == "poolcheck:ns/p")
-  assert(blank(2).virtualMachine == "")
-  local scans, hosts = scans_by_pool, lists.hosts
-  reconcile(queued[1])
-  assert(queued[#queued] == "ns/blank2")
-  reconcile("ns/blank2")
-  assert(db.claims["ns/blank2"].status.virtualMachine ~= "")
-  assert(scans_by_pool == scans and lists.hosts == hosts)
-  changed("pools", p.metadata)
-  function reads(q)
-    local old = normal_reads(q)
-    p.spec.hostSelector = {zone="elsewhere"}
-    changed("pools", p.metadata)
-    return old
-  end
+  patch("pools", "ns/p", {status={heartbeat=clock}})
+  changed("pools", p.metadata, true)
   reconcile("poolcheck:ns/p")
-  reads = normal_reads
+  assert(#queued == 0 and queries.claims == claims)
+  assert(blank(2).virtualMachine ~= "")
+  assert(queries.pools == gets and scans_by_pool == scans and lists.hosts == hosts)
+  patch("pools", "ns/p", {spec={hostSelector={zone="elsewhere"}}})
+  changed("pools", p.metadata, true)
   assert(blank(3).virtualMachine == "")
-  reconcile("poolcheck:ns/p")
-  assert(blank(4).virtualMachine == "")
   assert(coroutine.resume(job))
+  assert(blank(4).virtualMachine == "")
 end
 
--- The fast pool check can restore only the same placement. While withdrawn,
--- changes to either half of a park still remove it from the shared heap.
+-- A hard delete can carry the same metadata as a live entry. A resync or
+-- older runtime supplies no existence hint. A suspended read and a delayed
+-- echo of the old object must not undo the invalidation.
+for _, race in ipairs({"delete", "deleting", "replace", "generation", "no uid", "no generation", "unknown"}) do
+  pool(1)
+  local old = db.pools["ns/p"].metadata
+  local m, exists = copy(old), true
+  if race == "delete" then exists = false
+  elseif race == "deleting" then m.deletionTimestamp = "now"
+  elseif race == "replace" then m.uid = "new"
+  elseif race == "generation" then m.generation = 2
+  elseif race == "no uid" then m.uid = nil
+  elseif race == "no generation" then m.generation = nil
+  else exists = nil end
+  local job = pause_read("pools")
+  queued = {}
+  changed("pools", m, exists)
+  assert(#queued == 1 and queued[1] == "pool:ns/p", race)
+  changed("pools", old, true)
+  assert(coroutine.resume(job))
+  assert(blank(1).virtualMachine == "", race)
+  round()
+  reconcile("ns/blank1")
+  assert(db.claims["ns/blank1"].status.virtualMachine ~= "", race)
+end
+
+-- An echo cannot undo a host or park withdrawal during a pool read.
 for _, watch in ipairs({"vms", "ifaces", "hosts"}) do
   pool(1)
   local scans, k = scans_by_pool, "ns/p-a-1"
-  changed("pools", db.pools["ns/p"].metadata)
-  local job = pause_read("pools", "poolcheck:ns/p")
+  local job = pause_read("pools")
   if watch == "hosts" then
     db.hosts.a.status.ready = false
     changed(watch, db.hosts.a.metadata)
@@ -2446,25 +2462,24 @@ for _, watch in ipairs({"vms", "ifaces", "hosts"}) do
     db[watch][k].metadata.resourceVersion = "2"
     changed(watch, db[watch][k].metadata)
   end
-  assert(coroutine.resume(job))
+  changed("pools", db.pools["ns/p"].metadata, true)
   if watch == "hosts" then
-    assert(blank(1).virtualMachine == "", "pool check superseded a newer host observation")
+    assert(coroutine.resume(job))
+    assert(blank(1).virtualMachine == "", "echo superseded a newer host observation")
   else
     assert(blank(1).node == "b" and blank(2).virtualMachine == "")
+    assert(coroutine.resume(job))
   end
   assert(scans_by_pool == scans)
 end
 
--- A status-only check renews neither the repair deadline nor the age of
--- placement. A different pool's event cannot invalidate this pool's check.
+-- A status echo renews neither the repair deadline nor the age of placement.
 do
   pool(2)
   local p, scans = db.pools["ns/p"], scans_by_pool
   clock = clock + 4.875
-  changed("pools", p.metadata)
-  local job = pause_read("pools", "poolcheck:ns/p")
+  changed("pools", p.metadata, true)
   changed("pools", {namespace="ns", name="other"})
-  assert(coroutine.resume(job))
   assert(blank(1).virtualMachine ~= "" and pool_delay == 0.125)
   clock = clock + 11
   assert(blank(2).virtualMachine == "")
@@ -2502,10 +2517,10 @@ do
   assert(blank(1).node == "b" and blank(2).virtualMachine == "")
 end
 
--- The status publisher can invalidate placement between probing addresses and
+-- An unknown event can invalidate placement between probing addresses and
 -- staging creates. Recheck the very same slot without paging the pool again:
 -- concurrent claim arrivals keep changing that shared index value.
-for _, race in ipairs({"status", "heartbeat", "read error", "unready"}) do
+local function probe_race(race)
   pool(3)
   local scans = scans_by_pool
   local node = blank(1).node
@@ -2515,9 +2530,9 @@ for _, race in ipairs({"status", "heartbeat", "read error", "unready"}) do
     local result = table.pack(normal_reads(q, ...))
     if q[1] == "get" and q[3] == k then
       if race == "read error" then error("probe failed") end
-      if race == "status" then
+      if race == "status" or race == "resync" then
         reconcile("poolstatus:ns/p")
-        changed("pools", db.pools["ns/p"].metadata)
+        changed("pools", db.pools["ns/p"].metadata, race == "status" or nil)
       else
         changed("hosts", db.hosts[node].metadata)
       end
@@ -2527,6 +2542,10 @@ for _, race in ipairs({"status", "heartbeat", "read error", "unready"}) do
   local ok, err = pcall(round)
   reads = normal_reads
   if race == "read error" then assert(not ok and err:match("probe failed")) else assert(ok, err) end
+  if race == "status" then
+    assert(db.vms[k] and db.ifaces[k] and scans_by_pool == scans)
+    return
+  end
   assert(not db.vms[k] and not db.ifaces[k])
   if race == "unready" then db.hosts[node].status.ready = false end
   reconcile("host:" .. node)
@@ -2548,6 +2567,7 @@ for _, race in ipairs({"status", "heartbeat", "read error", "unready"}) do
     assert(count == 6, "surplus or missing refill after " .. race)
   end
 end
+for _, race in ipairs({"status", "resync", "heartbeat", "read error", "unready"}) do probe_race(race) end
 
 -- A pool event can also interrupt the capacity check between two batches.
 -- The unprobed tail already counts the last slot; planning it twice overfills.
@@ -2890,9 +2910,9 @@ end
 round()
 before_lists = lists.vms
 local ticks, assigned = 0, {}
--- A status echo still checks all 400 hosts, but should not sort and encode
+-- A periodic round still checks all 400 hosts without sorting and encoding
 -- the full placement again when neither the hosts nor the pool spec changed.
-changed("pools", db.pools["ns/p"].metadata)
+changed("pools", db.pools["ns/p"].metadata, true)
 local checks = lists.hosts
 debug.sethook(function() ticks = ticks + 1 end, "", 1000)
 round()
