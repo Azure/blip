@@ -15,7 +15,6 @@ export KUBECONFIG="$tmp/kubeconfig"
 tenon_kubeconfig "$tmp" "$addr" "$KUBECONFIG"
 kubectl create --validate=false -f manifests/trd.yaml
 .local/venv/bin/python3 -B - <<'PY'
-import json
 import os
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -25,10 +24,10 @@ api = cli.fabric
 k, delegated = api.platform(os.environ['KUBECONFIG'])
 sha = '1' * 64
 assets = {name + '_sha': sha for name in ('kernel', 'initramfs', 'cloud-hypervisor', 'mortise-rootfs')}
-old = json.loads(cli.resource('ComponentRelease', 'previous', tenon=sha, mortise=sha, blip=sha, azurevm=sha, assets=assets))
+old = cli.resource('ComponentRelease', 'previous', tenon=sha, mortise=sha, blip=sha, azurevm=sha, assets=assets)
 api.kubectl(k, 'create', objects=[old])
 releases = api.listing(k, 'componentreleases')
-plane = json.loads(cli.resource('AzureControlPlane', 'default', release='previous', blipCapacity=4))
+plane = cli.resource('AzureControlPlane', 'default', release='previous', blipCapacity=4)
 plane['status'] = dict(phase='Ready', currentRelease='previous', currentUID=releases['previous']['metadata']['uid'])
 api.kubectl(k, 'create', objects=[plane])
 start = api.get(k, 'azurecontrolplane', 'default')

@@ -60,65 +60,6 @@ class FleetTest(unittest.TestCase):
             cli.rollout([], None, Mock(vault='demo', dry_run=False, timeout=1))
         self.assertEqual([call.args[1] for call in run.call_args_list], ['get'] * 4)
 
-    def test_release_waits_for_exact_version_and_reuses_immutable_release(self):
-        args = Mock(vault='demo-kv', dry_run=False, timeout=60)
-        live = {'metadata': {'uid': 'plane', 'resourceVersion': '1'}, 'spec': {'release': 'previous'},
-                'status': {'currentRelease': 'previous', 'currentUID': 'old', 'phase': 'Ready'}}
-        releases = {'previous': {'metadata': {'uid': 'old'}, 'spec': {'controllers': json.loads(cli.release({}, 'previous'))['spec']['controllers']}}}
-        patches = []
-
-        def kubectl(k, verb, kind=None, name=None, *flags, objects=None):
-            if verb == 'get':
-                if kind == 'azurecontrolplane':
-                    return json.dumps(live)
-                return json.dumps(releases.get(name))
-            if verb == 'create':
-                item, = objects
-                self.assertEqual(item['spec']['from'], 'previous')
-                ref = item['metadata']['name']
-                self.assertNotIn(ref, releases)
-                item['metadata']['uid'] = 'new'
-                releases[ref] = item
-                # A status write during publication must not invalidate a fresh precondition.
-                live['metadata']['resourceVersion'] = '2'
-            else:
-                self.assertEqual(verb, 'patch')
-                change = json.loads(flags[flags.index('-p') + 1])
-                self.assertEqual(change['metadata']['resourceVersion'], '2')
-                patches.append(change)
-                live['spec'].update(change['spec'])
-
-        def complete(_):
-            # Old phase still says Ready immediately after patching the desired release.
-            self.assertIn(live['spec']['release'], releases)
-            live['status'].update(currentRelease=live['spec']['release'], currentUID='new')
-
-        def upload(config, skip, assets, env, *flags, dry_run):
-            self.assertEqual(flags, ('--auth-mode', 'login', '--account-name', 'demokv'))
-            self.assertNotIn('AZURE_STORAGE_KEY', env)
-            config.update({k + '_sha': 'a' * 64 for k in ('tenon', 'mortise', 'blip', 'azurevm')})
-
-        with patch.dict(cli.os.environ, AZURE_STORAGE_KEY='unused'), patch.object(cli.fabric, 'kubectl', kubectl), \
-                patch.object(cli, 'upload_artifacts', upload), patch.object(cli.time, 'sleep', side_effect=complete) as sleep:
-            cli.rollout([], None, args)
-            cli.rollout([], None, args)
-            sleep.assert_called_once()
-            self.assertEqual(len(patches), 1)
-            self.assertEqual(len(releases), 2)
-
-    def test_rollout_does_not_override_a_concurrent_selection(self):
-        current = {'metadata': {'uid': 'plane'}, 'spec': {'release': 'previous'},
-                   'status': {'currentRelease': 'previous', 'currentUID': 'old', 'phase': 'Ready'}}
-        old = {'metadata': {'uid': 'old'}, 'spec': {'controllers': json.loads(cli.release({}, 'previous'))['spec']['controllers']}}
-        other = dict(current, spec={'release': 'other'})
-        def upload(config, *args, **kwargs):
-            config.update({k + '_sha': 'a' * 64 for k in ('tenon', 'mortise', 'blip', 'azurevm')})
-        answers = [json.dumps(current), json.dumps(old), '', 'created', json.dumps(other)]
-        with patch.object(cli.fabric, 'kubectl', side_effect=answers) as run, patch.object(cli, 'upload_artifacts', upload):
-            with self.assertRaisesRegex(RuntimeError, 'control plane changed'):
-                cli.rollout([], None, Mock(vault='demo', dry_run=False))
-            self.assertNotIn('patch', [c.args[1] for c in run.call_args_list])
-
     def test_release_rejects_wider_custom_role(self):
         group = '/subscriptions/sub/resourceGroups/rg'
         existing = dict(roleType='CustomRole', roleName='writer', assignableScopes=[group],
@@ -234,7 +175,7 @@ class FleetTest(unittest.TestCase):
             written = []
             cli.rollout_api(config, written.append)
             self.assertIn('name: azure-capacity', written[2])
-            release, plane = map(json.loads, written[4:])
+            release, plane = written[4:]
             self.assertNotIn('blip', release['spec'])
             self.assertEqual(plane['spec']['release'], 'bootstrap')
             self.assertEqual(plane['spec']['blipCapacity'], capacity)
@@ -246,9 +187,9 @@ class FleetTest(unittest.TestCase):
                 self.assertNotIn(name, db)
                 obj['metadata']['uid'] = name + '-uid'
                 db[name] = obj
-            with patch.object(cli.fabric, 'kubectl', create):
+            with patch.object(fabric, 'kubectl', create), patch.object(fabric, 'get', lambda k, kind, name: db.get(name)):
                 for _ in range(2):
-                    cli.first_pools([], lambda _, name: db.get(name), config, release)
+                    cli.first_pools([], config, release)
             self.assertEqual(len(db), len(config['pools']) + 3)
             self.assertEqual(db['tenon-0']['spec']['poolUID'], db['tenon']['metadata']['uid'])
             self.assertEqual(db['mortise']['spec']['replicas'], settings.get('mortise_replicas', 3))

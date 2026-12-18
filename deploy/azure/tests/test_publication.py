@@ -61,15 +61,19 @@ class PublicationTest(unittest.TestCase):
         if blip:
             self.config.update(blip_sha=sha256(b'blip').hexdigest(), assets=dict(kernel_sha='1' * 64,
                                initramfs_sha='2' * 64, **{'cloud-hypervisor_sha': '3' * 64, 'mortise-rootfs_sha': '4' * 64}))
-        release = json.loads(cli.release(self.config, name))
+        digests = {k.removesuffix('_sha'): v for k, v in self.config.items() if k.endswith('_sha')}
+        release = cli.resource('ComponentRelease', name, **cli.release_spec(digests, self.config.get('assets')))
         release['metadata']['uid'] = name + '-uid'
         self.releases[name] = release
         return release['spec']
 
     def az(self, *cmd, env):
-        self.assertEqual(cmd[:3], ('storage', 'blob', 'upload'))
         self.assertEqual(cmd[-4:], ('--auth-mode', 'login', '--account-name', 'demokv'))
         self.assertFalse(any(k.startswith('AZURE_STORAGE_') for k in env))
+        self.verify_blob(cmd)
+
+    def verify_blob(self, cmd):
+        self.assertEqual(cmd[:3], ('storage', 'blob', 'upload'))
         data = Path(cmd[cmd.index('--file') + 1]).read_bytes()
         name, sha = cmd[cmd.index('-n') + 1].rsplit('-', 1)
         self.assertEqual(sha, sha256(data).hexdigest())
@@ -89,9 +93,9 @@ class PublicationTest(unittest.TestCase):
                 self.assertEqual(name, 'default')
                 return json.dumps(self.plane)
             if kind == 'controller':
-                return json.dumps(self.controllers.get(name))
+                return json.dumps(self.controllers[name]) if name in self.controllers else ''
             self.assertEqual(kind, 'componentrelease')
-            return json.dumps(self.releases.get(name))
+            return json.dumps(self.releases[name]) if name in self.releases else ''
         self.writes.append((verb, dry))
         if verb == 'create':
             obj, = objects
@@ -100,6 +104,7 @@ class PublicationTest(unittest.TestCase):
                 self.assertNotIn(name, self.releases)
                 obj['metadata']['uid'] = name + '-uid'
                 self.releases[name] = obj
+            return json.dumps(obj)
         elif verb == 'replace':
             for item in objects:
                 name = item['metadata']['name']
@@ -111,7 +116,7 @@ class PublicationTest(unittest.TestCase):
         else:
             self.assertEqual((verb, *args[:2]), ('patch', 'azurecontrolplane', 'default'))
             change = json.loads(args[args.index('-p') + 1])
-            self.assertEqual(change['metadata']['resourceVersion'], '8')
+            self.assertEqual(change['metadata']['resourceVersion'], self.plane['metadata']['resourceVersion'])
             if not dry:
                 name = change['spec']['release']
                 self.plane['spec']['release'] = name
@@ -312,6 +317,54 @@ class PublicationTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'replaced during rollout'):
             self.publish()
 
+    def test_replaced_candidate_is_not_selected_even_with_identical_spec(self):
+        (self.bin / 'mortise').write_bytes(b'new build')
+
+        def race(k, verb, *args, **kwargs):
+            result = self.kubectl(k, verb, *args, **kwargs)
+            if verb == 'create':
+                name = json.loads(result)['metadata']['name']
+                self.releases[name]['metadata']['uid'] = 'replacement'
+            return result
+
+        self.kube.side_effect = race
+        with self.assertRaisesRegex(RuntimeError, 'missing or replaced release'):
+            self.publish()
+        self.assertEqual(self.writes, [('create', False)])
+
+    def test_selection_uses_fresh_version_and_waits_for_exact_release(self):
+        (self.bin / 'tenon').write_bytes(b'upgrade')
+        ready = self.plane['status'].copy()
+
+        def delay(k, verb, *args, **kwargs):
+            result = self.kubectl(k, verb, *args, **kwargs)
+            if verb == 'create':
+                self.plane['metadata']['resourceVersion'] = '9'
+            if verb == 'patch':
+                # The old Ready status can outlive the patch selecting a new release.
+                self.plane['status'] = ready.copy()
+            return result
+
+        def complete(_):
+            name = self.plane['spec']['release']
+            self.plane['status'].update(currentRelease=name, currentUID=self.releases[name]['metadata']['uid'])
+
+        self.kube.side_effect = delay
+        with patch.object(cli.time, 'sleep', side_effect=complete) as sleep:
+            self.assertEqual(self.publish(), self.publish())
+            sleep.assert_called_once_with(5)
+        self.assertEqual(self.uploaded, ['tenon'])
+        self.assertEqual(self.writes, [('create', False), ('patch', False)])
+
+    def test_selection_changed_during_install_blocks_patch(self):
+        self.current('bootstrap')
+        self.secret.side_effect = None
+        self.secret.return_value = dict(vault=self.args.vault, rg_id=self.args.rg_id)
+        self.pools.side_effect = lambda *args: self.plane['spec'].update(release='other')
+        with self.assertRaisesRegex(RuntimeError, 'control plane changed'):
+            self.publish()
+        self.assertEqual(self.writes, [('create', False)])
+
     def test_first_control_only_release_always_hands_off_even_with_identical_bits(self):
         self.current('bootstrap')
         self.secret.side_effect = None
@@ -383,14 +436,30 @@ class PublicationTest(unittest.TestCase):
         pending = self.bin / 'pending'
         config = dict(rg_id=self.args.rg_id, vault=self.args.vault)
         target = dict(self.config, storage_id=config['rg_id'] + '/providers/Microsoft.Storage/storageAccounts/demokv')
-        pending.write_text(json.dumps({'target': target}))
-        with patch.object(cli, 'ensure_resource'), patch.object(cli.cloud, 'storage_key') as key:
-            cli.artifacts(config, pending)
+
+        def bootstrap(*cmd, env):
+            self.assertEqual(env['AZURE_STORAGE_ACCOUNT'], 'demokv')
+            self.assertEqual(env['AZURE_STORAGE_AUTH_MODE'], 'key')
+            self.assertEqual(env['AZURE_STORAGE_KEY'], 'temporary')
+            if cmd[:3] == ('storage', 'container', 'create'):
+                self.assertEqual(cmd, ('storage', 'container', 'create', '-n', 'binaries'))
+            else:
+                self.verify_blob(cmd)
+
+        with patch.object(cli, 'ensure_resource'), patch.object(cli.cloud, 'storage_key', return_value='temporary') as key, \
+                patch.object(cli, 'az', side_effect=bootstrap) as az:
+            pins = cli.artifacts(config, pending)
+            self.assertEqual(pins, target)
+            self.assertEqual(self.uploaded, ['tenon', 'mortise', 'azurevm'])
+            pending.write_text(json.dumps({'target': pins}))
+            key.reset_mock()
+            az.reset_mock()
+            self.assertEqual(cli.artifacts(config, pending), target)
             (self.bin / 'tenon').write_bytes(b'changed')
             with self.assertRaisesRegex(ValueError, 'artifacts differ'):
                 cli.artifacts(config, pending)
             key.assert_not_called()
-        self.assertFalse(self.uploaded)
+            az.assert_not_called()
 
     def test_bootstrap_resume_checks_immutable_controller_pin(self):
         pending = self.bin / 'pending'
