@@ -1,5 +1,5 @@
 //! Keyed scheduling shared by cached and transactional controllers.
-use crate::Error;
+use crate::{Error, RequestError};
 use serde_json::Value;
 use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
@@ -8,10 +8,9 @@ use std::hash::BuildHasher;
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// Failures back off, in seconds, up to this; Tenon being unavailable, overloaded or slow up
-/// to `MAX_TRANSIENT`.
-const MAX_BACKOFF: u64 = 300;
-const MAX_TRANSIENT: u64 = 10;
+/// Unavailability, overload and slow replies have a shorter backoff cap.
+const MAX_BACKOFF: Duration = Duration::from_secs(300);
+const MAX_TRANSIENT: Duration = Duration::from_secs(10);
 /// Conflicts are retried at once while a key has had fewer since it last reconciled cleanly.
 const CONFLICTS: u32 = 3;
 /// A key that has had this many conflicts in a row that reading cannot resolve (it creates an
@@ -29,19 +28,41 @@ const UNKNOWN: Duration = Duration::from_millis(100);
 /// a busy key.
 const DEBOUNCE: Duration = Duration::from_millis(1);
 
-/// How a failed request ends a reconcile. A 409 is a conflict: in a transaction across Tenon's
-/// groups, a write's group may fail it (an object created meanwhile) before the group of the
-/// read that changed. A commit whose outcome is unknown is read again after its own short
-/// backoff: the next run reads what it did. Tenon being unreachable, overloaded or slow is
-/// transient.
-pub(crate) fn fail(what: &str, e: &Error) -> Done {
-    let m = format!("{what}: {e}");
-    let unknown = e.code == 504 || e.message.contains("may or may not have been applied");
-    match e.code {
-        409 => Done::Conflict(m),
-        _ if unknown && what == "commit" => Done::Unknown(m),
-        0 | 429 | 500.. => Done::Transient(m),
-        _ => Done::Failed(m),
+pub(crate) enum Done {
+    Ok,
+    Conflict { exists: bool, message: String },
+    Unknown(String),
+    Transient(String),
+    Failed(String),
+}
+
+impl Done {
+    pub fn read(e: &Error) -> Self {
+        Self::request(e, format!("read: {e}"))
+    }
+
+    pub fn commit(e: RequestError) -> Self {
+        let message = format!("commit: {}", e.error);
+        // A read transaction also uses POST. Only a commit needs to reread
+        // after a lost reply or Tenon's timeout to find out what it wrote.
+        if e.ambiguous || e.error.code == 504 {
+            Self::Unknown(message)
+        } else {
+            Self::request(&e.error, message)
+        }
+    }
+
+    fn request(e: &Error, message: String) -> Self {
+        match e.code {
+            // A write's group may report a concurrent create before the
+            // group of the read that changed. Both require a fresh read.
+            409 => Self::Conflict {
+                exists: e.reason == "AlreadyExists",
+                message,
+            },
+            0 | 429 | 500.. => Self::Transient(message),
+            _ => Self::Failed(message),
+        }
     }
 }
 
@@ -82,103 +103,48 @@ impl<R> Item<R> {
     pub fn deadline(&self) -> Option<Instant> {
         self.at.filter(|_| self.started.is_none())
     }
-}
 
-pub(crate) enum Done {
-    Ok,
-    Conflict(String),
-    /// A commit whose outcome is unknown: it may or may not have been applied.
-    Unknown(String),
-    Transient(String),
-    Failed(String),
-}
-
-/// How a finished reconcile retries.
-#[derive(Debug, PartialEq)]
-enum Retry {
-    /// Reconciled cleanly: forget conflicts and failures.
-    Clean,
-    /// Run again at once, keeping the conflict count.
-    Now,
-    /// Run again after this delay.
-    Jitter(Duration),
-    /// Back off, from `base` doubling with each failure up to `max` seconds.
-    Backoff { base: Duration, max: u64 },
-}
-
-/// A jittered delay in milliseconds, from the key: keys that retry together may retry apart.
-fn jitter(key: &str, (lo, hi): (u64, u64)) -> Duration {
-    Duration::from_millis(lo + RandomState::new().hash_one(key) % (hi - lo + 1))
-}
-
-/// What a reconcile that ended with `d` does next. A conflict is the state changing under a
-/// read, not a failure: the first few run again at once, then after a short jitter. A conflict
-/// that can never resolve by reading again, because the object it creates is there already,
-/// backs off further after `CONFLICT_CAP` in a row, so that it cannot spin. An unknown commit
-/// outcome keeps the failure count and doubles from `UNKNOWN`; other failures double from 1
-/// second.
-fn retry(d: &Done, conflicts: u32, key: &str) -> Retry {
-    match d {
-        Done::Ok => Retry::Clean,
-        Done::Conflict(_) if conflicts < CONFLICTS => Retry::Now,
-        Done::Conflict(m) if m.contains("already exists") && conflicts >= CONFLICT_CAP => {
-            Retry::Jitter(jitter(key, CONFLICT_CAP_JITTER))
-        }
-        Done::Conflict(_) => Retry::Jitter(jitter(key, CONFLICT_JITTER)),
-        Done::Unknown(_) => Retry::Backoff {
-            base: UNKNOWN,
-            max: MAX_TRANSIENT,
-        },
-        Done::Transient(_) => Retry::Backoff {
-            base: Duration::from_secs(1),
-            max: MAX_TRANSIENT,
-        },
-        Done::Failed(_) => Retry::Backoff {
-            base: Duration::from_secs(1),
-            max: MAX_BACKOFF,
-        },
+    fn finish(&mut self, key: &str, done: &Done, now: Instant) {
+        let started = self.started.take().unwrap_or(now);
+        let (base, max) = match done {
+            Done::Ok => {
+                (self.conflicts, self.fails, self.until) = (0, 0, now);
+                self.at = self.at.map(|t| t.max(now + DEBOUNCE));
+                return;
+            }
+            Done::Conflict { exists, .. } => {
+                self.at = Some(self.conflict(key, *exists, now));
+                self.replayed = None;
+                return;
+            }
+            Done::Unknown(_) => (UNKNOWN, MAX_TRANSIENT),
+            Done::Transient(_) => (Duration::from_secs(1), MAX_TRANSIENT),
+            Done::Failed(_) => (Duration::from_secs(1), MAX_BACKOFF),
+        };
+        // Count the time spent waiting for the request against the backoff.
+        let delay = (base * (1 << self.fails.min(9))).min(max);
+        self.fails = self.fails.saturating_add(1);
+        let jitter = 0.5 + (RandomState::new().hash_one(key) % 1000) as f64 / 2000.0;
+        self.until = started + delay.mul_f64(jitter);
+        (self.at, self.replayed) = (Some(self.until), None);
     }
-}
 
-/// The message a finished reconcile records, if any.
-pub(crate) fn message(d: &Done) -> Option<String> {
-    match d {
-        Done::Ok => None,
-        Done::Conflict(m) | Done::Unknown(m) | Done::Transient(m) | Done::Failed(m) => {
-            Some(m.clone())
+    fn conflict(&mut self, key: &str, exists: bool, now: Instant) -> Instant {
+        let n = self.conflicts;
+        self.conflicts = n.saturating_add(1);
+        // Immediate retries keep a failed key reading alone.
+        if n < CONFLICTS {
+            return now;
         }
-    }
-}
-
-/// Applies a finished reconcile to its key's item: a key queued while it ran waits a quiet
-/// window after it, so that the changes its own commit caused and the agent's answers arrive
-/// first and the next run sees them all.
-fn apply<R>(i: &mut Item<R>, d: &Done, key: &str, started: Option<Instant>, now: Instant) {
-    if let Some(t) = i.at {
-        i.at = Some(t.max(now + DEBOUNCE));
-    }
-    match retry(d, i.conflicts, key) {
-        Retry::Clean => (i.conflicts, i.fails, i.until) = (0, 0, now),
-        Retry::Now => {
-            i.conflicts += 1;
-            (i.at, i.replayed) = (Some(now), None);
-        }
-        Retry::Jitter(delay) => {
-            i.conflicts = i.conflicts.saturating_add(1);
-            i.fails = 0;
-            i.until = now + delay;
-            (i.at, i.replayed) = (Some(i.until), None);
-        }
-        Retry::Backoff { base, max } => {
-            i.fails = i.fails.saturating_add(1);
-            let ms = (base.as_millis() as u64)
-                .saturating_mul(1u64 << (i.fails - 1).min(9))
-                .min(max.saturating_mul(1000));
-            // Keys that failed together retry apart.
-            let jitter = 0.5 + (RandomState::new().hash_one(key) % 1000) as f64 / 2000.0;
-            i.until = started.unwrap_or(now) + Duration::from_millis(ms).mul_f64(jitter);
-            (i.at, i.replayed) = (Some(i.until), None);
-        }
+        self.fails = 0;
+        let (lo, hi) = if exists && n >= CONFLICT_CAP {
+            CONFLICT_CAP_JITTER
+        } else {
+            CONFLICT_JITTER
+        };
+        let ms = lo + RandomState::new().hash_one(key) % (hi - lo + 1);
+        self.until = now + Duration::from_millis(ms);
+        self.until
     }
 }
 
@@ -305,8 +271,7 @@ impl<R: Default> Queue<R> {
 
     pub fn finish(&mut self, key: &str, d: &Done) -> Option<u32> {
         let i = self.keys.get_mut(key)?;
-        let started = i.started.take();
-        apply(i, d, key, started, Instant::now());
+        i.finish(key, d, Instant::now());
         let s = i.shard;
         match (i.at, i.replayed) {
             (Some(_), Some(v)) => drop(self.replays.insert((Reverse(v), key.to_string()))),

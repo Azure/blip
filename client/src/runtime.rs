@@ -7,10 +7,10 @@ pub use discovery::{Discovery, discover};
 
 pub use crate::election::Membership;
 use crate::election::hash;
-use crate::queue::{Done, Recovery, WorkQueue, fail, message};
+use crate::queue::{Done, Recovery, WorkQueue};
 use crate::transaction::{MAX_TXN, SLOW, WatchSpec as Watch, key_of, transaction};
 pub use crate::transaction::{Op, ReadBatch, ReadReply, ReadResults, Tx, WatchSpec};
-use crate::{Api, Client, Error, Meta, SHARD, SHARDS, Scope, Transaction};
+use crate::{Api, Client, Error, Meta, RequestError, SHARD, SHARDS, Scope, Transaction};
 pub(crate) use feed::Feeds;
 use feed::{Position, Subscriber, Subscription};
 use serde_json::{Map, Value, json};
@@ -381,7 +381,7 @@ pub(crate) enum Msg {
     /// What these reconciles (key, id, items) read.
     Read(Vec<(String, u64, usize)>, Result<Value, (Error, Value)>),
     /// A commit's outcome, and the key's object as written.
-    Commit(String, u64, Result<Option<Value>, Error>),
+    Commit(String, u64, Result<Option<Value>, RequestError>),
     Wake(String, u64),
 }
 
@@ -838,7 +838,7 @@ impl<P: Program> Ctl<P> {
                             }
                             Done::Ok
                         }
-                        Err(e) => fail("commit", &e),
+                        Err(e) => Done::commit(e),
                     };
                     self.finish(&key, d);
                 }
@@ -1286,7 +1286,7 @@ impl<P: Program> Ctl<P> {
                 run.read = None;
                 self.commit(key, *tx);
             }
-            Err(Failure::Request(e)) => self.finish(key, fail("read", &e)),
+            Err(Failure::Request(e)) => self.finish(key, Done::read(&e)),
             Err(Failure::Other(m)) => self.finish(key, Done::Failed(m)),
         }
     }
@@ -1414,13 +1414,13 @@ impl<P: Program> Ctl<P> {
             };
             let Some(permit) = permit else {
                 let e = Error::new("Election", format!("no longer holding shard {shard}"));
-                let _ = tx.send(Msg::Commit(key, id, Err(e)));
+                let _ = tx.send(Msg::Commit(key, id, Err(e.into())));
                 return;
             };
             // Never given up: one cut short leaves Tenon's locks on what it writes until Tenon
             // resolves it, and its outcome decides what the key does next. Boxed, so that
             // commits waiting for a permit are small.
-            let mut commit = Box::pin(client.transaction(&txn));
+            let mut commit = Box::pin(client.transaction_inner(&txn));
             let r = match timeout(SLOW, &mut commit).await {
                 Ok(r) => r,
                 Err(_) => {
@@ -1431,7 +1431,7 @@ impl<P: Program> Ctl<P> {
             let mut r = r.map(|mut v| own.map(|i| v["writes"][i]["object"].take()));
             // Tenon maps the failing condition back to its request index. Report
             // the resource, never the selector, token or body of the request.
-            if let Err(e) = &mut r
+            if let Err(RequestError { error: e, .. }) = &mut r
                 && e.code == 409
                 && let Some(i) = named(&e.message)
                 && let Some(resource) = txn["reads"][i]["resource"].as_str()
@@ -1450,21 +1450,19 @@ impl<P: Program> Ctl<P> {
                 run.started.elapsed(),
             );
         }
-        let result = match &d {
-            Done::Ok => "mode=\"keyed\",result=\"ok\"",
-            Done::Failed(_) => "mode=\"keyed\",result=\"failed\"",
-            Done::Unknown(_) => "mode=\"keyed\",result=\"unknown\"",
-            Done::Conflict(_) => "mode=\"keyed\",result=\"conflict\"",
-            Done::Transient(_) => "mode=\"keyed\",result=\"transient\"",
+        let shard = self.queue.finish(key, &d);
+        let (result, message) = match d {
+            Done::Ok => ("mode=\"keyed\",result=\"ok\"", None),
+            Done::Failed(m) => ("mode=\"keyed\",result=\"failed\"", Some(m)),
+            Done::Unknown(m) => ("mode=\"keyed\",result=\"unknown\"", Some(m)),
+            Done::Conflict { message, .. } => ("mode=\"keyed\",result=\"conflict\"", Some(message)),
+            Done::Transient(m) => ("mode=\"keyed\",result=\"transient\"", Some(m)),
         };
         crate::metrics::add("mortise_reconciles_total", result, 1);
-        let Some(s) = self.queue.finish(key, &d) else {
-            return;
-        };
-        match message(&d) {
+        let Some(s) = shard else { return };
+        match message {
             Some(m) => self.record(key.to_string(), s, m),
-            None if matches!(d, Done::Ok) => drop(self.failing.remove(key)),
-            None => {}
+            None => drop(self.failing.remove(key)),
         }
     }
 

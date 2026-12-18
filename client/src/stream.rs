@@ -104,6 +104,7 @@ impl<T: Resource> Api<T> {
         client
             .call_inner(Method::POST, &path, CBOR, CBOR, body.into(), false)
             .await
+            .map_err(|e| e.error)
     }
 
     /// Read one page after a position. With `follow`, wait a bounded time for records.
@@ -132,5 +133,6 @@ impl<T: Resource> Api<T> {
         client
             .call_inner(Method::GET, &q, CBOR, "", Bytes::new(), read.follow)
             .await
+            .map_err(|e| e.error)
     }
 }

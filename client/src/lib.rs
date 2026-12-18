@@ -93,6 +93,22 @@ pub struct Error {
     pub details: serde_json::Value,
 }
 
+// Only the transport knows whether it lost a possible success. Keep that
+// decision separate from the server's Status and the public diagnostic.
+struct RequestError {
+    error: Error,
+    ambiguous: bool,
+}
+
+impl From<Error> for RequestError {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            ambiguous: false,
+        }
+    }
+}
+
 impl Error {
     /// A later bookmark cannot certify a watch that missed an event.
     #[doc(hidden)]
@@ -100,10 +116,13 @@ impl Error {
         self.code == 410 || self.reason == "Decode"
     }
 
-    fn ambiguous(mut self) -> Self {
+    fn ambiguous(mut self) -> RequestError {
         self.message
             .push_str("; the request may or may not have been applied");
-        self
+        RequestError {
+            error: self,
+            ambiguous: true,
+        }
     }
 
     fn new(reason: &str, message: impl std::fmt::Display) -> Self {
@@ -1069,7 +1088,7 @@ impl Client {
         ctype: &str,
         body: Bytes,
         watch: bool,
-    ) -> Result<(Response<Incoming>, Option<Reservation>)> {
+    ) -> Result<(Response<Incoming>, Option<Reservation>), RequestError> {
         let mut tenant: Option<&str> = None;
         let scope = match &self.1 {
             Scope::Default => None,
@@ -1077,17 +1096,19 @@ impl Client {
             Scope::Tenant(uid) => {
                 // Direct mTLS requires the same path prefix that platform delegation accepts.
                 if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-                    return Err(Error::new("BadRequest", "invalid tenant UID"));
+                    return Err(Error::new("BadRequest", "invalid tenant UID").into());
                 }
                 if !path.starts_with('/') {
-                    return Err(Error::new("BadRequest", "expected absolute path"));
+                    return Err(Error::new("BadRequest", "expected absolute path").into());
                 }
                 tenant = Some(uid);
                 None
             }
             Scope::Cell(id) if method == Method::GET => Some(format!("cell/{id}")),
-            Scope::Cell(_) => return Err(Error::new("BadRequest", "cell scope is read-only")),
-            Scope::Fleet => return Err(Error::new("BadRequest", "select a single scope")),
+            Scope::Cell(_) => {
+                return Err(Error::new("BadRequest", "cell scope is read-only").into());
+            }
+            Scope::Fleet => return Err(Error::new("BadRequest", "select a single scope").into()),
         };
         let (mut auth, mut renewed) = (self.auth(None).await?, false);
         let deadline = Instant::now() + RETRY;
@@ -1107,7 +1128,7 @@ impl Client {
             let (err, sent) = match conn {
                 // A server that is not trusted is not worth retrying.
                 Err((s, e)) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    return Err(Error::new("Forbidden", format_args!("{s}: {e}")));
+                    return Err(Error::new("Forbidden", format_args!("{s}: {e}")).into());
                 }
                 Err((s, e)) => {
                     drop(reserved);
@@ -1220,7 +1241,7 @@ impl Client {
                                 && r.headers().contains_key(header::RETRY_AFTER)
                                 && wait.is_none()
                             {
-                                return Err(error(r).await);
+                                return Err(error(r).await.into());
                             }
                             let (e, rejected) = response_error(r).await;
                             // Tenon explicitly asks us to retry rejected operations. A
@@ -1245,7 +1266,7 @@ impl Client {
                             }
                             let wait = retry_delay(e.code, wait, attempt - usize::from(rerouted));
                             if wait >= deadline.saturating_duration_since(Instant::now()) {
-                                return Err(e);
+                                return Err(e.into());
                             }
                             drop(reserved);
                             stats
@@ -1266,7 +1287,7 @@ impl Client {
                 return Err(err.ambiguous());
             }
             if Instant::now() >= deadline {
-                return Err(err);
+                return Err(err.into());
             }
             if attempt % self.0.pool.len() == 0 {
                 sleep(BACKOFF).await;
@@ -1285,6 +1306,7 @@ impl Client {
     ) -> Result<R> {
         self.call_inner(method, path, JSON, ctype, body, false)
             .await
+            .map_err(|e| e.error)
     }
 
     async fn call_inner<R: DeserializeOwned>(
@@ -1295,13 +1317,13 @@ impl Client {
         ctype: &str,
         body: Bytes,
         long_poll: bool,
-    ) -> Result<R> {
+    ) -> Result<R, RequestError> {
         let write = method != Method::GET;
         let (r, _slot) = self
             .send_inner(method, path, accept, ctype, body, long_poll)
             .await?;
         if !r.status().is_success() {
-            return Err(error(r).await);
+            return Err(error(r).await.into());
         }
         // A lost or undecodable success body must not look like a transient
         // failure to callers deciding whether to resubmit a mutation.
@@ -1317,15 +1339,23 @@ impl Client {
                     serde_json::from_slice(&b.to_bytes()).map_err(|e| Error::new("Decode", e))
                 }
             })
-            .map_err(|e| if write { e.ambiguous() } else { e })
+            .map_err(|e| if write { e.ambiguous() } else { e.into() })
     }
 
     /// Posts a transaction, `{"reads": [...], "writes": [...]}`, returning the
     /// `TransactionResult`.
     pub async fn transaction(&self, txn: &serde_json::Value) -> Result<serde_json::Value> {
+        self.transaction_inner(txn).await.map_err(|e| e.error)
+    }
+
+    async fn transaction_inner(
+        &self,
+        txn: &serde_json::Value,
+    ) -> Result<serde_json::Value, RequestError> {
         let body = serde_json::to_vec(txn).map_err(|e| Error::new("BadRequest", e))?;
         let path = "/apis/tenon.io/v1/transactions";
-        self.call(Method::POST, path, JSON, body.into()).await
+        self.call_inner(Method::POST, path, JSON, JSON, body.into(), false)
+            .await
     }
 }
 
@@ -1633,7 +1663,7 @@ impl<T: Resource> Api<T> {
         let r = self
             .client
             .send_inner(Method::GET, &q, accept, "", Bytes::new(), true);
-        let (r, slot) = r.await?;
+        let (r, slot) = r.await.map_err(|e| e.error)?;
         if !r.status().is_success() {
             return Err(error(r).await);
         }

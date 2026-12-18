@@ -114,115 +114,102 @@ fn dependency_wakes_share_turns_with_live_and_replayed_keys() {
     assert_eq!(q.next(), Some(now + Duration::from_secs(60)));
 }
 
-#[test]
-fn classifies_failures() {
-    let e = |code, m: &str| Error {
+fn status(code: u16, reason: &str) -> Error {
+    Error {
         code,
-        message: m.into(),
+        reason: reason.into(),
         ..Error::default()
-    };
-    let conflict = fail("commit", &e(409, "reads[2] changed"));
-    assert!(matches!(conflict, Done::Conflict(_)));
-    let exists = fail("commit", &e(409, "writes[0]: already exists"));
-    assert!(matches!(exists, Done::Conflict(_)));
-    let lost = fail(
-        "commit",
-        &e(
-            0,
-            "x: no response; the request may or may not have been applied",
-        ),
-    );
-    assert!(matches!(lost, Done::Unknown(_)));
-    assert!(matches!(fail("commit", &e(504, "")), Done::Unknown(_)));
-    let forbidden = fail("read", &e(403, "reads[0]: forbidden"));
-    assert!(matches!(forbidden, Done::Failed(_)));
+    }
+}
+
+#[test]
+fn only_lost_or_timed_out_commits_are_unknown() {
+    assert!(matches!(Done::read(&status(403, "")), Done::Failed(_)));
     for code in [0, 429, 500, 503, 504] {
-        assert!(matches!(fail("read", &e(code, "")), Done::Transient(_)));
+        assert!(matches!(Done::read(&status(code, "")), Done::Transient(_)));
     }
-    assert!(matches!(fail("commit", &e(503, "")), Done::Transient(_)));
-}
-
-fn item() -> Item {
-    Item {
-        shard: 3,
-        started: None,
-        at: None,
-        replayed: None,
-        conflicts: 0,
-        fails: 0,
-        until: Instant::now(),
-        recovery: Recovery::Pending,
-        own: None,
+    let timeout = Done::commit(status(504, "").into());
+    assert!(matches!(timeout, Done::Unknown(_)));
+    for code in [0, 429, 503] {
+        let mut e = status(code, "");
+        e.message = "the request may or may not have been applied".into();
+        assert!(matches!(Done::commit(e.into()), Done::Transient(_)));
+        let mut lost = status(code, "").ambiguous();
+        assert!(matches!(Done::read(&lost.error), Done::Transient(_)));
+        lost.error.message.clear();
+        assert!(matches!(Done::commit(lost), Done::Unknown(_)));
     }
 }
 
-#[test]
-fn retries() {
+#[tokio::test(start_paused = true)]
+async fn conflicts_retry_immediately_then_jitter_by_reason() {
+    for reason in ["Conflict", "AlreadyExists"] {
+        let mut e = status(409, reason);
+        if reason == "Conflict" {
+            e.message = "already exists".into();
+        }
+        let conflict = Done::commit(e.into());
+        let mut q = WorkQueue::default();
+        q.push("k", 0, Instant::now(), None);
+        q.pop().unwrap();
+        q.finish("k", &Done::Unknown("lost".into()));
+        tokio::time::advance(UNKNOWN).await;
+        for n in 0..=CONFLICT_CAP {
+            // Immediate conflicts keep the prior failure's isolated read.
+            assert_eq!(q.pop().unwrap().2, n <= CONFLICTS);
+            let now = Instant::now();
+            q.finish("k", &conflict);
+            let delay = q.next().unwrap() - now;
+            let (lo, hi) = match n {
+                0..3 => (0, 0),
+                20.. if reason == "AlreadyExists" => (250, 1000),
+                _ => (10, 50),
+            };
+            assert!((Duration::from_millis(lo)..=Duration::from_millis(hi)).contains(&delay));
+            tokio::time::advance(delay).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn backoff_counts_from_start_and_holds_new_wakes_until_reread() {
+    for (done, base, cap) in [
+        (Done::commit(status(504, "").into()), 100, 10_000),
+        (Done::read(&status(503, "")), 1000, 10_000),
+        (Done::read(&status(403, "")), 1000, 300_000),
+    ] {
+        let mut q = WorkQueue::default();
+        q.push("k", 0, Instant::now(), None);
+        for n in 0..12 {
+            let start = Instant::now();
+            assert_eq!(q.pop().unwrap().2, n > 0);
+            let max = Duration::from_millis((base << n).min(cap));
+            tokio::time::advance(max / 2).await;
+            q.push("k", 0, Instant::now(), Some(7));
+            q.finish("k", &done);
+            let at = q.next().unwrap();
+            assert!((max / 2..=max).contains(&(at - start)));
+            q.push("k", 0, Instant::now(), None);
+            assert_eq!(q.next(), Some(at));
+            tokio::time::advance(at - Instant::now()).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn queues_a_key_after_a_quiet_window() {
     let now = Instant::now();
-    let conflict = Done::Conflict("changed".into());
-    let mut i = item();
-    for n in 0..CONFLICTS {
-        apply(&mut i, &conflict, "k", Some(now), now);
-        assert_eq!(i.at, Some(now), "conflict {n} is immediate");
-        assert_eq!(i.fails, 0, "a conflict is not a failure");
-        assert_eq!(i.conflicts, n + 1);
-    }
-    apply(&mut i, &conflict, "k", Some(now), now);
-    let d = i.at.unwrap() - now;
-    assert!(
-        d >= Duration::from_millis(10) && d <= Duration::from_millis(50),
-        "{d:?}"
-    );
-    assert_eq!(i.fails, 0);
-
-    // A conflict that reading cannot resolve backs off further, so it cannot spin; one that
-    // a later read may resolve (the state changed) keeps the short jitter.
-    let exists = Done::Conflict("writes[0]: already exists".into());
-    let mut i = item();
-    i.conflicts = CONFLICT_CAP;
-    apply(&mut i, &exists, "k", Some(now), now);
-    let d = i.at.unwrap() - now;
-    assert!(
-        d >= Duration::from_millis(250) && d <= Duration::from_millis(1000),
-        "{d:?}"
-    );
-    let mut i = item();
-    i.conflicts = CONFLICT_CAP;
-    apply(&mut i, &conflict, "k", Some(now), now);
-    let d = i.at.unwrap() - now;
-    assert!(d <= Duration::from_millis(50), "{d:?}");
-
-    // An unknown commit outcome keeps and doubles the failure count from 100 ms.
-    for (fails, lo, hi) in [(1, 50, 100), (2, 100, 200), (3, 200, 400)] {
-        let mut i = item();
-        i.fails = fails - 1;
-        apply(&mut i, &Done::Unknown("lost".into()), "k", Some(now), now);
-        assert_eq!(i.fails, fails);
-        let d = i.at.unwrap() - now;
-        assert!(d >= Duration::from_millis(lo), "{fails}: {d:?}");
-        assert!(d <= Duration::from_millis(hi), "{fails}: {d:?}");
-    }
-    let Retry::Backoff { base, max } = retry(&Done::Transient("".into()), 0, "k") else {
-        panic!("transient backs off")
-    };
-    assert_eq!((base, max), (Duration::from_secs(1), MAX_TRANSIENT));
-    let Retry::Backoff { base, max } = retry(&Done::Failed("".into()), 0, "k") else {
-        panic!("a failure backs off")
-    };
-    assert_eq!((base, max), (Duration::from_secs(1), MAX_BACKOFF));
-    assert_eq!(retry(&Done::Ok, 9, "k"), Retry::Clean);
-}
-
-#[test]
-fn queues_a_key_after_a_quiet_window() {
-    let now = Instant::now();
-    let mut i = item();
-    i.at = Some(now);
-    apply(&mut i, &Done::Ok, "k", Some(now), now);
-    assert_eq!(i.at, Some(now + DEBOUNCE));
+    let mut q = WorkQueue::default();
+    q.push("k", 0, now, None);
+    q.pop().unwrap();
+    q.push("k", 0, now, None);
+    q.finish("k", &Done::Ok);
+    assert_eq!(q.next(), Some(now + DEBOUNCE));
+    tokio::time::advance(DEBOUNCE).await;
     // A request already later than the window is not pulled earlier.
     let later = now + Duration::from_secs(1);
-    i.at = Some(later);
-    apply(&mut i, &Done::Ok, "k", Some(now), now);
-    assert_eq!(i.at, Some(later));
+    q.pop().unwrap();
+    q.push("k", 0, later, None);
+    q.finish("k", &Done::Ok);
+    assert_eq!(q.next(), Some(later));
 }
