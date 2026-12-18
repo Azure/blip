@@ -555,14 +555,14 @@ async fn converge(
         .into_iter()
         .filter(|i| add.iter().any(|w| w["tap"] == iface::tap(&i.metadata.uid)))
         .collect();
-    // A new VMM may only open the configured taps at boot.
-    let _links = if add.is_empty() {
-        None
-    } else {
-        Some(cx.ifaces.attach(&added).await?)
-    };
+    let links = cx.ifaces.attach(&added).await?;
     for w in add {
         ch(&sock, Method::PUT, "vm.add-net", Some(&w)).await?;
+    }
+    // A running VMM has opened the taps. A fresh one may wait until vm.boot,
+    // so only that path holds the ordered tap buckets while locking disks.
+    if !fresh {
+        drop(links);
     }
     {
         let current = live["disks"].as_array().into_iter().flatten();

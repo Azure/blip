@@ -1,5 +1,116 @@
 use super::*;
 
+async fn cancelled(server: tokio::task::JoinHandle<()>) {
+    let exit = tokio::time::timeout(Duration::from_secs(1), server)
+        .await
+        .unwrap();
+    assert!(exit.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn failed_tap_repair_and_rebind_revoke_attachment_but_keep_the_old_lease() {
+    let mut ready = Ready::default();
+    let mut i = Iface::default();
+    i.metadata.uid = "abc".into();
+    i.spec.ip = "10.1.0.5".into();
+    i.spec.prefix_length = 24;
+    let first = tokio::spawn(std::future::pending::<()>());
+    let reuse = || panic!("unexpected DHCP restart");
+    ready
+        .configure(&i, |_| Ok(7), || Ok(first.abort_handle()))
+        .unwrap();
+    assert_eq!(ready.index(&i), Some(7));
+    let failed = ready.configure(
+        &i,
+        |previous| {
+            assert_eq!(previous, Some(7));
+            Err("setup failed".into())
+        },
+        reuse,
+    );
+    assert!(failed.is_err());
+    assert!(ready.index(&i).is_none());
+    tokio::task::yield_now().await;
+    assert!(!first.is_finished());
+
+    let repair = |previous| {
+        assert_eq!(previous, None);
+        Ok(7)
+    };
+    ready.configure(&i, repair, reuse).unwrap();
+    let mut change = i.clone();
+    change.spec.mac = "52:54:00:12:34:56".into();
+    ready.configure(&change, repair, reuse).unwrap();
+    assert_eq!(ready.index(&change), Some(7));
+    assert!(ready.index(&i).is_none());
+
+    let mut dns = change.clone();
+    dns.spec.dns.push("1.1.1.1".into());
+    assert!(
+        ready
+            .configure(&dns, repair, || Err("bind failed".into()))
+            .is_err()
+    );
+    assert!(ready.index(&change).is_none() && ready.index(&dns).is_none());
+    tokio::task::yield_now().await;
+    assert!(!first.is_finished());
+    let second = tokio::spawn(std::future::pending::<()>());
+    ready
+        .configure(&dns, repair, || Ok(second.abort_handle()))
+        .unwrap();
+    cancelled(first).await;
+    assert_eq!(ready.index(&dns), Some(7));
+
+    // A recreated tap needs a new socket even with identical settings.
+    let third = tokio::spawn(async {});
+    ready
+        .configure(&dns, |_| Ok(8), || Ok(third.abort_handle()))
+        .unwrap();
+    cancelled(second).await;
+    third.await.unwrap();
+    assert!(ready.index(&dns).is_none());
+    let retry = tokio::spawn(std::future::pending::<()>());
+    ready
+        .configure(&dns, |_| Ok(8), || Ok(retry.abort_handle()))
+        .unwrap();
+    assert_eq!(ready.index(&dns), Some(8));
+    drop(ready);
+    cancelled(retry).await;
+}
+
+#[tokio::test]
+async fn waiting_for_a_handoff_does_not_block_the_network_or_abort_dhcp() {
+    let sys = tempfile::tempdir().unwrap();
+    let net = sys.path();
+    let links = Lock::new(Ready::default());
+    let mut handoff = links.lock().await;
+    let mut i = Iface::default();
+    i.metadata.uid = "abc".into();
+    let server = tokio::spawn(std::future::pending::<()>());
+    handoff
+        .configure(&i, |_| Ok(7), || Ok(server.abort_handle()))
+        .unwrap();
+    let mut finalize = std::pin::pin!(teardown(&links, &i.metadata.uid, net));
+    assert!(futures_util::poll!(&mut finalize).is_pending());
+    let network = net::TEARDOWN
+        .try_lock()
+        .expect("network blocked behind vm.boot");
+    drop(handoff);
+    assert!(futures_util::poll!(&mut finalize).is_pending());
+    assert!(links.try_lock().is_err());
+    drop(network);
+
+    // Missing sysfs cannot confirm removal. Retry once absence is provable.
+    assert!(finalize.await.is_err());
+    assert!(links.lock().await.index(&i).is_none());
+    tokio::task::yield_now().await;
+    assert!(!server.is_finished());
+    fs::create_dir(net.join("lo")).unwrap();
+    fs::write(net.join("lo/ifindex"), "1\n").unwrap();
+    teardown(&links, &i.metadata.uid, net).await.unwrap();
+    cancelled(server).await;
+}
+
 #[test]
 fn offers_and_acks_the_lease() {
     let guest = Cidr::parse("10.43.225.255/20").unwrap();

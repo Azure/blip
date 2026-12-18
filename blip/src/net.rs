@@ -139,7 +139,8 @@ struct Plan {
 
 // On Linux 6.8, NETDEV_UNREGISTER takes nft's commit_mutex while holding RTNL,
 // which even a VMM closing a persistent tap needs. Keep link deletions out of
-// Blip's nft transactions and queue them here rather than behind RTNL.
+// Blip's nft transactions and queue them here rather than behind RTNL. A
+// finalizer locks its tap bucket first; never wait on a bucket under TEARDOWN.
 pub static TEARDOWN: Mutex<()> = Mutex::const_new(());
 pub static ROUTES: AtomicUsize = AtomicUsize::new(0);
 
@@ -217,6 +218,9 @@ impl Net {
     ) -> Result<(), String> {
         // Keep the taps we observe through route setup and firewall commit.
         let guard = TEARDOWN.lock().await;
+        if crate::host::displaced() {
+            return Ok(());
+        }
         let (found, next, network) = match &self.mode {
             Mode::Fabric(grants) => {
                 // Only the local key goes into host inventory. Publish it even

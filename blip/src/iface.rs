@@ -165,8 +165,73 @@ impl Addresses {
 
 const NET: &str = "/sys/class/net";
 
-/// A Ready status can outlive both the spec and the kernel device it described.
-type Ready = HashMap<String, (Spec, u32)>;
+/// The running guest can still need its old lease after a failed repair or
+/// teardown. Only a successful setup and bind authorize a new attachment.
+struct Link {
+    spec: Spec,
+    index: u32,
+    dhcp: AbortHandle,
+    ready: bool,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.dhcp.abort();
+    }
+}
+
+#[derive(Default)]
+pub struct Ready(HashMap<String, Link>);
+
+impl Ready {
+    fn index(&self, i: &Iface) -> Option<u32> {
+        let link = self.0.get(&i.metadata.uid)?;
+        (link.ready && link.spec == i.spec && !link.dhcp.is_finished()).then_some(link.index)
+    }
+
+    fn invalidate(&mut self, uid: &str) {
+        if let Some(link) = self.0.get_mut(uid) {
+            link.ready = false;
+        }
+    }
+
+    fn configure(
+        &mut self,
+        i: &Iface,
+        setup: impl FnOnce(Option<u32>) -> Result<u32, String>,
+        bind: impl FnOnce() -> Result<AbortHandle, String>,
+    ) -> Result<(), String> {
+        let uid = &i.metadata.uid;
+        let previous = self.index(i);
+        self.invalidate(uid);
+        let index = setup(previous)?;
+        if let Some(link) = self.0.get_mut(uid)
+            && link.index == index
+            && link.spec.ip == i.spec.ip
+            && link.spec.prefix_length == i.spec.prefix_length
+            && link.spec.dns == i.spec.dns
+            && !link.dhcp.is_finished()
+        {
+            // MAC and tap type don't affect the lease.
+            if link.spec != i.spec {
+                link.spec.clone_from(&i.spec);
+            }
+            link.ready = true;
+        } else {
+            let dhcp = bind()?;
+            self.0.insert(
+                uid.clone(),
+                Link {
+                    spec: i.spec.clone(),
+                    index,
+                    dhcp,
+                    ready: true,
+                },
+            );
+        }
+        Ok(())
+    }
+}
 
 // A boot may wait for a VMM. Only serialize contenders for the same set of
 // device names, including different UIDs with the same truncated tap name.
@@ -186,18 +251,16 @@ pub struct Links {
 impl Links {
     /// Check before replacing a guest, while it may still hold the device.
     pub async fn prepared(&self, i: &Iface) -> bool {
+        if !attachable(i) {
+            return false;
+        }
         let uid = &i.metadata.uid;
         let sys = Path::new(NET).join(tap(uid));
-        attachable(i)
-            && self.ready[bucket(uid)]
-                .lock()
-                .await
-                .get(uid)
-                .is_some_and(|(spec, index)| {
-                    *spec == i.spec
-                        && number(&sys, "ifindex") == Ok(*index)
-                        && owned(&sys, &format!("blip:{uid}")).is_ok()
-                })
+        let ready = self.ready[bucket(uid)].lock().await;
+        !crate::host::displaced()
+            && ready.index(i).is_some_and(|index| {
+                number(&sys, "ifindex") == Ok(index) && owned(&sys, &format!("blip:{uid}")).is_ok()
+            })
     }
 
     /// Hold through hotplug or boot so finalize cannot race the tap handoff.
@@ -218,14 +281,11 @@ impl Links {
                 .get(&m.namespace, &m.name)
                 .await
                 .map_err(|e| e.to_string())?;
-            if !current(i, &live) {
+            if crate::host::displaced() || !current(i, &live) {
                 return Err(format!("network interface {} is no longer ready", m.name));
             }
             let index = block_in_place(|| idle(Path::new(NET), &m.uid))?;
-            if !ready
-                .get(&m.uid)
-                .is_some_and(|(spec, n)| *spec == i.spec && *n == index)
-            {
+            if ready.index(i) != Some(index) {
                 return Err(format!(
                     "waiting for network interface {} reconciliation",
                     m.name
@@ -269,8 +329,6 @@ pub struct Ifaces {
     pub ifaces: Arc<Links>,
     pub addresses: Mutex<Addresses>,
     pub taps: Mutex<Taps>,
-    /// The DHCP server of each interface by uid, with the settings it serves.
-    pub dhcp: Mutex<HashMap<String, (String, AbortHandle)>>,
 }
 
 impl Ifaces {
@@ -338,45 +396,47 @@ impl Reconciler for Ifaces {
         let dns = dns.map_err(|_| "spec.dns must hold IPv4 addresses".to_string())?;
         let alias = format!("blip:{}", i.metadata.uid);
         let mut ready = self.ifaces.ready[bucket(&i.metadata.uid)].lock().await;
-        let previous = ready
-            .remove(&i.metadata.uid)
-            .filter(|(spec, _)| *spec == i.spec)
-            .map(|(_, index)| index);
-        let ifindex =
-            block_in_place(|| setup(tap, &alias, address.router(), previous, &self.taps))?;
-        let conf = format!("{ifindex} {address} {dns:?}");
-        let mut servers = self.dhcp.lock().expect("dhcp");
-        if servers
-            .get(&i.metadata.uid)
-            .is_none_or(|(c, task)| *c != conf || task.is_finished())
-        {
-            let sock = bind_dhcp(tap).map_err(|e| format!("dhcp on {tap}: {e}"))?;
-            let task = tokio::spawn(serve_dhcp(sock, address, dns)).abort_handle();
-            if let Some((_, old)) = servers.insert(i.metadata.uid.clone(), (conf, task)) {
-                old.abort();
-            }
+        if crate::host::displaced() {
+            return Err("displaced".into());
         }
-        ready.insert(i.metadata.uid.clone(), (i.spec.clone(), ifindex));
+        ready.configure(
+            i,
+            |previous| {
+                block_in_place(|| setup(tap, &alias, address.router(), previous, &self.taps))
+            },
+            || {
+                let sock = bind_dhcp(tap).map_err(|e| format!("dhcp on {tap}: {e}"))?;
+                Ok(tokio::spawn(serve_dhcp(sock, address, dns)).abort_handle())
+            },
+        )?;
         Ok(json!({"phase": "Ready", "tap": tap, "message": ""}))
     }
 
     async fn finalize(&self, i: &Iface) -> Result<(), String> {
-        let _guard = net::TEARDOWN.lock().await;
-        let tap = tap(&i.metadata.uid);
-        let mut ready = self.ifaces.ready[bucket(&i.metadata.uid)].lock().await;
-        ready.remove(&i.metadata.uid);
-        if present(Path::new(NET), &tap)? {
-            block_in_place(|| idle(Path::new(NET), &i.metadata.uid))?;
-            block_in_place(|| run("ip", &["link", "del", "dev", &tap]))?;
-            if present(Path::new(NET), &tap)? {
-                return Err(format!("tap {tap} still exists"));
-            }
-        }
-        if let Some((_, task)) = self.dhcp.lock().expect("dhcp").remove(&i.metadata.uid) {
-            task.abort();
-        }
-        Ok(())
+        let uid = &i.metadata.uid;
+        teardown(&self.ifaces.ready[bucket(uid)], uid, Path::new(NET)).await
     }
+}
+
+async fn teardown(links: &Lock<Ready>, uid: &str, net: &Path) -> Result<(), String> {
+    // A VMM can own the bucket through vm.boot. Never stall the entire
+    // network loop while waiting for it; acquire TEARDOWN last.
+    let mut ready = links.lock().await;
+    ready.invalidate(uid);
+    let _guard = net::TEARDOWN.lock().await;
+    if crate::host::displaced() {
+        return Err("displaced".into());
+    }
+    let tap = tap(uid);
+    if present(net, &tap)? {
+        block_in_place(|| idle(net, uid))?;
+        block_in_place(|| run("ip", &["link", "del", "dev", &tap]))?;
+        if present(net, &tap)? {
+            return Err(format!("tap {tap} still exists"));
+        }
+    }
+    ready.0.remove(uid);
+    Ok(())
 }
 
 fn present(net: &Path, tap: &str) -> Result<bool, String> {
@@ -557,6 +617,9 @@ async fn serve_dhcp(sock: UdpSocket, guest: Cidr, dns: Vec<Ipv4Addr>) {
             Ok(n) => n,
             Err(e) => return eprintln!("blip: dhcp {}: {e}", guest.addr),
         };
+        if crate::host::displaced() {
+            return;
+        }
         // The guest has no address yet, so replies are broadcast on the tap.
         if let Some(r) = reply(&buf[..n], guest, &dns) {
             drop(sock.send_to(&r, (Ipv4Addr::BROADCAST, 68)).await);
