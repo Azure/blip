@@ -98,11 +98,6 @@ fn install(
     changes: Arc<Changes>,
 ) -> Result<()> {
     let globals = lua.globals();
-    for name in [
-        "get", "list", "reads", "steer", "expect", "create", "patch", "delete", "resync",
-    ] {
-        globals.set(name, Value::Nil)?;
-    }
     globals.set(
         "queue",
         lua.create_function(move |_, (key, seconds): (String, Option<f64>)| {
@@ -442,8 +437,6 @@ async fn instance(
     lease: Option<Lease>,
     reporter: &mut controller::Reporter,
 ) -> Result<()> {
-    let (lua, budget) =
-        Script::sandbox(&runtime.name, opts.memory, opts.timeout).map_err(Error::runtime)?;
     let queue = Arc::new(Mutex::new(KeyQueue::checkpointed()));
     let added = Arc::new(Notify::new());
     let changes = Arc::new(Changes::default());
@@ -458,15 +451,17 @@ async fn instance(
             added.notify_one();
         }
     };
-    register(&lua, || install(&lua, enqueue, changes.clone()))?;
+    let (lua, budget) = Script::sandbox(&runtime.name, opts.memory, opts.timeout, |lua| {
+        install(lua, enqueue, changes.clone())?;
+        scoped::install(
+            lua,
+            client.clone(),
+            &runtime.watches,
+            plan.placement == Placement::Serving,
+        )
+    })?;
     lua.set_app_data(lease.clone());
     lua.set_app_data(Rows::default());
-    scoped::install(
-        &lua,
-        client.clone(),
-        &runtime.watches,
-        plan.placement == Placement::Serving,
-    )?;
     let globals = lua.globals();
     globals.set(
         "persist",

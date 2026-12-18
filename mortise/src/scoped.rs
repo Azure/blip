@@ -44,26 +44,25 @@ pub fn install(lua: &Lua, client: Client, watches: &[WatchSpec], serving: bool) 
         Ok((error.map(|e| e.code), error.map(|e| e.reason.clone())))
     })?;
     lua.globals().set("request_status", status)?;
-    crate::fleet::register(lua, || {
-        begin.call::<()>("")?;
-        // Appends are independent writes, never part of an object transaction.
-        let append = lua.create_async_function(
-            move |lua, (uid, name, k, opts): (String, String, String, Table)| {
-                let scope = scope(uid);
-                async move {
-                    let batch = stream::batch(&lua, scope.resource(&name)?, opts)?;
-                    let api = scope.api(&name)?;
-                    let _permit = permit(&lua).await?;
-                    match api.append(&key(&k)?, &batch).await {
-                        Ok(r) => lua.to_value_with(&r, OPTS)?.into_lua_multi(&lua),
-                        Err(e) => (Lv::Nil, if e.code == 0 { 503 } else { e.code }, e.message)
-                            .into_lua_multi(&lua),
-                    }
+    // Register the userdata's async methods before the sandbox hides coroutine.
+    begin.call::<()>("")?;
+    // Appends are independent writes, never part of an object transaction.
+    let append = lua.create_async_function(
+        move |lua, (uid, name, k, opts): (String, String, String, Table)| {
+            let scope = scope(uid);
+            async move {
+                let batch = stream::batch(&lua, scope.resource(&name)?, opts)?;
+                let api = scope.api(&name)?;
+                let _permit = permit(&lua).await?;
+                match api.append(&key(&k)?, &batch).await {
+                    Ok(r) => lua.to_value_with(&r, OPTS)?.into_lua_multi(&lua),
+                    Err(e) => (Lv::Nil, if e.code == 0 { 503 } else { e.code }, e.message)
+                        .into_lua_multi(&lua),
                 }
-            },
-        )?;
-        lua.globals().set("append", append)
-    })?;
+            }
+        },
+    )?;
+    lua.globals().set("append", append)?;
     lua.globals().set("begin", begin)
 }
 

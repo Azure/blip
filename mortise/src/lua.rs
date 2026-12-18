@@ -29,10 +29,8 @@ pub(crate) const OPTS: SerializeOptions = SerializeOptions::new()
 
 const PRELUDE: &str = r#"
 local array, expired = ...
-local yield, ask = coroutine.yield, read
 local pcall_, xpcall_, error_ = pcall, xpcall, error
 local setmetatable_, rawget_, type_ = setmetatable, rawget, type
-coroutine, read = nil, nil
 -- Lua runs __gc metamethods with hooks disabled, so one could loop past the deadline.
 _G.setmetatable = function(t, mt)
   if type_(mt) == "table" and rawget_(mt, "__gc") ~= nil then
@@ -60,6 +58,23 @@ _G.xpcall = function(f, h, ...)
     return h(e)
   end, ...))
 end
+function key(o)
+  local m = o.metadata or o
+  if m.namespace ~= nil and m.namespace ~= "" then return m.namespace .. "/" .. m.name end
+  return m.name
+end
+function copy(t)
+  if type(t) ~= "table" then return t end
+  local c = {}
+  for k, v in pairs(t) do c[k] = copy(v) end
+  -- JSON arrays have a metatable that hides itself, so they stay arrays when empty.
+  local m = getmetatable(t)
+  return setmetatable(c, m == false and array or m)
+end
+"#;
+
+const ORDINARY: &str = r#"
+local yield, ask = coroutine.yield, ...
 function get(...)
   ask("get", ...)
   return yield()
@@ -76,19 +91,6 @@ end
 function steer(...)
   ask("steer", ...)
   return yield()
-end
-function key(o)
-  local m = o.metadata or o
-  if m.namespace ~= nil and m.namespace ~= "" then return m.namespace .. "/" .. m.name end
-  return m.name
-end
-function copy(t)
-  if type(t) ~= "table" then return t end
-  local c = {}
-  for k, v in pairs(t) do c[k] = copy(v) end
-  -- JSON arrays have a metatable that hides itself, so they stay arrays when empty.
-  local m = getmetatable(t)
-  return setmetatable(c, m == false and array or m)
 end
 "#;
 
@@ -226,9 +228,10 @@ impl Script {
         name: &str,
         memory: usize,
         timeout: Duration,
-    ) -> Result<(Lua, Arc<Budget>), String> {
+        install: impl FnOnce(&Lua) -> mlua::Result<()>,
+    ) -> mlua::Result<(Lua, Arc<Budget>)> {
         let libs = StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE;
-        let lua = Lua::new_with(libs, LuaOptions::default()).map_err(|e| e.to_string())?;
+        let lua = Lua::new_with(libs, LuaOptions::default())?;
         // Most read results die with a reconcile. Collect them without repeatedly
         // tracing the controller's long-lived inventory on every collection.
         // A minor collection stops every reconcile in this state. At 100k VMs
@@ -244,13 +247,15 @@ impl Script {
         let hook = HookTriggers::new().every_nth_instruction(10_000);
         let limit = format!("the script ran longer than {timeout:?}");
         // Global: coroutines inherit it.
-        let r = lua.set_global_hook(hook, move |_, _| match late.expired() {
+        lua.set_global_hook(hook, move |_, _| match late.expired() {
             true => Err(mlua::Error::runtime(&limit)),
             false => Ok(VmState::Continue),
-        });
-        r.map_err(|e| e.to_string())?;
-        install(&lua, name, budget.clone()).map_err(|e| e.to_string())?;
-        lua.set_memory_limit(memory).map_err(|e| e.to_string())?;
+        })?;
+        common(&lua, name, budget.clone())?;
+        // Both the ordinary wrappers and mlua's async wrappers capture yield.
+        install(&lua)?;
+        lua.globals().set("coroutine", Lv::Nil)?;
+        lua.set_memory_limit(memory)?;
         budget.reset();
         Ok((lua, budget))
     }
@@ -262,7 +267,8 @@ impl Script {
         memory: usize,
         timeout: Duration,
     ) -> Result<Script, String> {
-        let (lua, budget) = Self::sandbox(name, memory, timeout)?;
+        let (lua, budget) =
+            Self::sandbox(name, memory, timeout, ordinary).map_err(|e| e.to_string())?;
         lua.set_app_data(host);
         let chunk = lua.load(source).set_name(format!("={name}"));
         chunk.exec().map_err(|e| message(name, &e))?;
@@ -537,7 +543,7 @@ fn pattern_cost(p: &[u8]) -> (usize, usize) {
     (q, class)
 }
 
-fn install(lua: &Lua, name: &str, budget: Arc<Budget>) -> mlua::Result<()> {
+fn common(lua: &Lua, name: &str, budget: Arc<Budget>) -> mlua::Result<()> {
     let g = lua.globals();
     for f in ["load", "loadfile", "dofile", "require", "collectgarbage"] {
         g.set(f, Lv::Nil)?;
@@ -566,100 +572,126 @@ fn install(lua: &Lua, name: &str, budget: Arc<Budget>) -> mlua::Result<()> {
     )?;
     g.set("controller", name)?;
     g.set("null", Lv::NULL)?;
+    g.set("now", lua.create_function(|_, ()| Ok(unix()))?)?;
     g.set(
-        "read",
-        lua.create_function(|lua, (kind, args): (String, Variadic<Lv>)| {
-            let mut host = host(lua)?;
-            let Some(tx) = &host.active else {
-                return Err(mlua::Error::runtime(
-                    "get, list, reads and steer only work in reconcile",
-                ));
-            };
-            if host.budget.is_some() && args.len() > 128 {
-                return Err(mlua::Error::runtime("too many read arguments"));
-            }
-            host.request = Some(match kind.as_str() {
-                "steer" => {
-                    if tx.intent_count() != 0 {
-                        return Err(mlua::Error::runtime(
-                            "steer: commit intent in a previous reconcile before steering",
-                        ));
-                    }
-                    let request = steer::Request::new(lua, &host.sandboxes, &args)?;
-                    if let Some(bytes) = &mut host.budget {
-                        Host::charge(bytes, request.bytes()).map_err(mlua::Error::runtime)?;
-                    }
-                    Request::Steer(request)
-                }
-                "reads" => {
-                    // No items: no request, and the script goes on with the call's nil values.
-                    if args.is_empty() {
-                        return Ok(());
-                    }
-                    let mut batch = ReadBatch::with_capacity(args.len());
-                    let mut stream = None;
-                    for (at, a) in args.iter().enumerate() {
-                        let bad = |m: String| {
-                            mlua::Error::runtime(format!("reads: item {}: {m}", at + 1))
-                        };
-                        let Lv::Table(t) = a else {
-                            return Err(bad("expected a table of kind, watch, ...".into()));
-                        };
-                        let len = t.raw_len();
-                        let mut kind = lua
-                            .unpack::<String>(t.raw_get(1)?)
-                            .map_err(|e| bad(e.to_string()))?;
-                        // A peek is read for its value, but what it lists is not a condition.
-                        let cond = kind != "peek";
-                        let first = if cond {
-                            2
-                        } else {
-                            kind = lua
-                                .unpack::<String>(t.raw_get(2)?)
-                                .map_err(|e| bad(e.to_string()))?;
-                            3
-                        };
-                        let n = len.saturating_sub(first - 1);
-                        let mut a = Vec::with_capacity(n);
-                        // Raw: an __index metamethod here would call back into the host while it
-                        // is borrowed.
-                        for i in first..=len {
-                            a.push(t.raw_get(i)?);
-                        }
-                        let a = a.as_slice();
-                        match kind.as_str() {
-                            "get" if n != 2 => {
-                                return Err(bad("get takes a watch and a key".into()));
-                            }
-                            "list" if n < 2 => {
-                                return Err(bad("list takes a watch and an index".into()));
-                            }
-                            "get" | "list" => add_read(lua, &host, &mut batch, &kind, a, cond),
-                            "stream" if !cond => return Err(bad("cannot peek a stream".into())),
-                            "stream" if stream.is_some() => {
-                                return Err(bad("at most one stream per call".into()));
-                            }
-                            "stream" => stream_req(lua, &host, &mut batch, at, a)
-                                .map(|read| stream = Some(read)),
-                            _ => return Err(bad("kind must be get, list, stream or peek".into())),
-                        }
-                        .map_err(|e| match e {
-                            mlua::Error::RuntimeError(m) => bad(m),
-                            e => e,
-                        })?;
-                    }
-                    Request::Read(batch, stream)
-                }
-                _ => {
-                    let n = if kind == "get" { args.len() / 2 } else { 1 };
-                    let mut batch = ReadBatch::with_capacity(n);
-                    add_read(lua, &host, &mut batch, &kind, &args, true)?;
-                    Request::Read(batch, None)
-                }
-            });
-            Ok(())
-        })?,
+        "time",
+        lua.create_function(|_, s: Option<String>| Ok(s.as_deref().and_then(time)))?,
     )?;
+    g.set(
+        "rfc3339",
+        lua.create_function(|_, t: f64| Ok(rfc3339(t.floor() as i64)))?,
+    )?;
+    let prefix = format!("mortise: {name}:");
+    let log = lua.create_function(move |_, args: Variadic<Lv>| {
+        let mut line = prefix.clone();
+        for a in args.iter() {
+            line.push(' ');
+            line += &a.to_string()?;
+        }
+        eprintln!("{line}");
+        Ok(())
+    })?;
+    g.set("log", log.clone())?;
+    g.set("print", log)?;
+    let expired = lua.create_function(move |_, ()| Ok(budget.expired()))?;
+    lua.load(PRELUDE)
+        .set_name("=prelude")
+        .call((lua.array_metatable(), expired))
+}
+
+fn ordinary(lua: &Lua) -> mlua::Result<()> {
+    let g = lua.globals();
+    let ask = lua.create_function(|lua, (kind, args): (String, Variadic<Lv>)| {
+        let mut host = host(lua)?;
+        let Some(tx) = &host.active else {
+            return Err(mlua::Error::runtime(
+                "get, list, reads and steer only work in reconcile",
+            ));
+        };
+        if host.budget.is_some() && args.len() > 128 {
+            return Err(mlua::Error::runtime("too many read arguments"));
+        }
+        host.request = Some(match kind.as_str() {
+            "steer" => {
+                if tx.intent_count() != 0 {
+                    return Err(mlua::Error::runtime(
+                        "steer: commit intent in a previous reconcile before steering",
+                    ));
+                }
+                let request = steer::Request::new(lua, &host.sandboxes, &args)?;
+                if let Some(bytes) = &mut host.budget {
+                    Host::charge(bytes, request.bytes()).map_err(mlua::Error::runtime)?;
+                }
+                Request::Steer(request)
+            }
+            "reads" => {
+                // No items: no request, and the script goes on with the call's nil values.
+                if args.is_empty() {
+                    return Ok(());
+                }
+                let mut batch = ReadBatch::with_capacity(args.len());
+                let mut stream = None;
+                for (at, a) in args.iter().enumerate() {
+                    let bad =
+                        |m: String| mlua::Error::runtime(format!("reads: item {}: {m}", at + 1));
+                    let Lv::Table(t) = a else {
+                        return Err(bad("expected a table of kind, watch, ...".into()));
+                    };
+                    let len = t.raw_len();
+                    let mut kind = lua
+                        .unpack::<String>(t.raw_get(1)?)
+                        .map_err(|e| bad(e.to_string()))?;
+                    // A peek is read for its value, but what it lists is not a condition.
+                    let cond = kind != "peek";
+                    let first = if cond {
+                        2
+                    } else {
+                        kind = lua
+                            .unpack::<String>(t.raw_get(2)?)
+                            .map_err(|e| bad(e.to_string()))?;
+                        3
+                    };
+                    let n = len.saturating_sub(first - 1);
+                    let mut a = Vec::with_capacity(n);
+                    // Raw: an __index metamethod here would call back into the host while it
+                    // is borrowed.
+                    for i in first..=len {
+                        a.push(t.raw_get(i)?);
+                    }
+                    let a = a.as_slice();
+                    match kind.as_str() {
+                        "get" if n != 2 => {
+                            return Err(bad("get takes a watch and a key".into()));
+                        }
+                        "list" if n < 2 => {
+                            return Err(bad("list takes a watch and an index".into()));
+                        }
+                        "get" | "list" => add_read(lua, &host, &mut batch, &kind, a, cond),
+                        "stream" if !cond => return Err(bad("cannot peek a stream".into())),
+                        "stream" if stream.is_some() => {
+                            return Err(bad("at most one stream per call".into()));
+                        }
+                        "stream" => stream_req(lua, &host, &mut batch, at, a)
+                            .map(|read| stream = Some(read)),
+                        _ => return Err(bad("kind must be get, list, stream or peek".into())),
+                    }
+                    .map_err(|e| match e {
+                        mlua::Error::RuntimeError(m) => bad(m),
+                        e => e,
+                    })?;
+                }
+                Request::Read(batch, stream)
+            }
+            _ => {
+                let n = if kind == "get" { args.len() / 2 } else { 1 };
+                let mut batch = ReadBatch::with_capacity(n);
+                add_read(lua, &host, &mut batch, &kind, &args, true)?;
+                Request::Read(batch, None)
+            }
+        });
+        Ok(())
+    })?;
+    lua.load(ORDINARY).set_name("=prelude").call::<()>(ask)?;
     g.set(
         "create",
         lua.create_function(|lua, (w, obj): (String, Lv)| {
@@ -727,32 +759,7 @@ fn install(lua: &Lua, name: &str, budget: Arc<Budget>) -> mlua::Result<()> {
             host(lua)?.resync = true;
             Ok(())
         })?,
-    )?;
-    g.set("now", lua.create_function(|_, ()| Ok(unix()))?)?;
-    g.set(
-        "time",
-        lua.create_function(|_, s: Option<String>| Ok(s.as_deref().and_then(time)))?,
-    )?;
-    g.set(
-        "rfc3339",
-        lua.create_function(|_, t: f64| Ok(rfc3339(t.floor() as i64)))?,
-    )?;
-    let prefix = format!("mortise: {name}:");
-    let log = lua.create_function(move |_, args: Variadic<Lv>| {
-        let mut line = prefix.clone();
-        for a in args.iter() {
-            line.push(' ');
-            line += &a.to_string()?;
-        }
-        eprintln!("{line}");
-        Ok(())
-    })?;
-    g.set("log", log.clone())?;
-    g.set("print", log)?;
-    let expired = lua.create_function(move |_, ()| Ok(budget.expired()))?;
-    lua.load(PRELUDE)
-        .set_name("=prelude")
-        .call((lua.array_metatable(), expired))
+    )
 }
 
 pub fn unix() -> f64 {

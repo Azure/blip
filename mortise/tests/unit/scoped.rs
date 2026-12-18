@@ -11,12 +11,14 @@ async fn only_client_read_failures_have_a_status() {
     use hyper::Response;
 
     let (_, client, mut calls) = crate::peer::peer().await;
-    let (lua, _) = Script::sandbox("test", 1 << 20, Duration::from_secs(2)).unwrap();
     let watches = serde_json::from_str::<Vec<WatchSpec>>(
         r#"[{"name":"a","apiVersion":"test/v1","resource":"objects"}]"#,
     )
     .unwrap();
-    install(&lua, client, &watches, false).unwrap();
+    let (lua, _) = Script::sandbox("test", 1 << 20, Duration::from_secs(2), |lua| {
+        install(lua, client, &watches, false)
+    })
+    .unwrap();
     let script = lua.load(
         r#"
         local t = begin('t')
@@ -54,13 +56,15 @@ async fn caught_records_failure_preserves_the_batch_and_uses_its_own_parent() {
     use serde_json::{Value, json};
 
     let (_, client, mut calls) = crate::peer::peer().await;
-    let (lua, _) = Script::sandbox("test", 1 << 20, Duration::from_secs(2)).unwrap();
     let watches = serde_json::from_value::<Vec<WatchSpec>>(json!([
         {"name":"jobs", "apiVersion":"test/v1", "resource":"jobs"},
         {"name":"logs", "apiVersion":"tenon.io/v1", "resource":"tenonstreams", "passive":true}
     ]))
     .unwrap();
-    install(&lua, client, &watches, false).unwrap();
+    let (lua, _) = Script::sandbox("test", 1 << 20, Duration::from_secs(2), |lua| {
+        install(lua, client, &watches, false)
+    })
+    .unwrap();
     let script = lua.load(r#"
         local tx = begin('t')
         local ok = pcall(tx.reads, tx, {'jobs','a'}, {'stream','logs','ns/log',{uid='u'}}, {'logs','ns/log'})
@@ -121,13 +125,15 @@ async fn stream_read_conditions_the_checkpoint_on_the_object_only() {
     use serde_json::{Value, json};
 
     let (_, client, mut calls) = crate::peer::peer().await;
-    let (lua, _) = Script::sandbox("test", 32 << 20, Duration::from_secs(5)).unwrap();
     let watches = serde_json::from_value::<Vec<WatchSpec>>(json!([
         {"name":"jobs", "apiVersion":"test/v1", "resource":"jobs"},
         {"name":"logs", "apiVersion":"tenon.io/v1", "resource":"tenonstreams", "passive":true}
     ]))
     .unwrap();
-    install(&lua, client, &watches, true).unwrap();
+    let (lua, _) = Script::sandbox("test", 32 << 20, Duration::from_secs(5), |lua| {
+        install(lua, client, &watches, true)
+    })
+    .unwrap();
     let script = lua.load(r#"
         local tx = begin('t')
         local job, page = tx:reads({'jobs','ns/job'}, {'stream','logs','ns/log',{uid='u',after=7,limit=1}})
@@ -218,12 +224,14 @@ async fn sandbox_transactions_are_independent_and_single_use() {
         ..Default::default()
     })
     .unwrap();
-    let (lua, _) = Script::sandbox("test", 1 << 20, Duration::from_secs(2)).unwrap();
     let watches = serde_json::from_str::<Vec<WatchSpec>>(
         r#"[{"name":"a","apiVersion":"test/v1","resource":"objects"}]"#,
     )
     .unwrap();
-    install(&lua, client, &watches, false).unwrap();
+    let (lua, _) = Script::sandbox("test", 1 << 20, Duration::from_secs(2), |lua| {
+        install(lua, client, &watches, false)
+    })
+    .unwrap();
     lua.load(
         r#"
         assert(coroutine == nil)

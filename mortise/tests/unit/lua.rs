@@ -145,6 +145,7 @@ fn sandbox() {
            if k == 'fail' then error('asked to fail') end
            assert(require == nil and dofile == nil and os == nil and debug == nil)
            assert(coroutine == nil and read == nil)
+           assert(begin == nil and append == nil and subscribe == nil and sleep == nil)
          end
          function changed(w, m) get('a', 'x') end",
     )

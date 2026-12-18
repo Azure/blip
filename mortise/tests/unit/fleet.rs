@@ -3,19 +3,25 @@ use checkpoint::WorkEdits;
 
 #[tokio::test(start_paused = true)]
 async fn subscription_precedes_reads_and_survives_a_yield() -> Result<()> {
-    let (lua, _) = Script::sandbox("fleet", 1 << 20, Duration::from_secs(2)).unwrap();
     let changes = Arc::new(Changes::default());
     let queue = Arc::new(Mutex::new(KeyQueue::checkpointed()));
     let keys = queue.clone();
-    register(&lua, || {
+    let (lua, _) = Script::sandbox("fleet", 1 << 20, Duration::from_secs(2), |lua| {
         install(
-            &lua,
+            lua,
             move |k, d| keys.lock().unwrap().push(k, d, unix()),
             changes.clone(),
         )
     })?;
-    lua.load("wait = subscribe('key'); assert(not coroutine and not get)")
-        .exec()?;
+    lua.load(
+        r#"
+        wait = subscribe('key')
+        assert(not coroutine and not read and not get and not list and not reads and not steer)
+        assert(not expect and not create and not patch and not delete and not resync)
+        assert(key(copy({name='n'})) == 'n' and time(rfc3339(0)) == 0)
+    "#,
+    )
+    .exec()?;
     changes.wake("other");
     changes.wake("key");
     lua.load(
@@ -40,9 +46,10 @@ async fn subscription_precedes_reads_and_survives_a_yield() -> Result<()> {
 
 #[tokio::test(start_paused = true)]
 async fn subscriptions_isolate_busy_uids_and_release_the_last_listener() -> Result<()> {
-    let (lua, _) = Script::sandbox("fleet", 1 << 20, Duration::from_secs(2)).unwrap();
     let changes = Arc::new(Changes::default());
-    register(&lua, || install(&lua, |_, _| (), changes.clone()))?;
+    let (lua, _) = Script::sandbox("fleet", 1 << 20, Duration::from_secs(2), |lua| {
+        install(lua, |_, _| (), changes.clone())
+    })?;
     lua.load("a = subscribe('hot'); b = subscribe('hot'); c = subscribe('cold')")
         .exec()?;
     // More changes than would fit in the former shared broadcast ring.
@@ -64,9 +71,10 @@ async fn subscriptions_isolate_busy_uids_and_release_the_last_listener() -> Resu
 
 #[tokio::test(start_paused = true)]
 async fn long_poll_times_out_then_wakes_only_for_its_own_uid() -> Result<()> {
-    let (lua, _) = Script::sandbox("fleet", 1 << 20, Duration::from_secs(2)).unwrap();
     let changes = Arc::new(Changes::default());
-    register(&lua, || install(&lua, |_, _| (), changes.clone()))?;
+    let (lua, _) = Script::sandbox("fleet", 1 << 20, Duration::from_secs(2), |lua| {
+        install(lua, |_, _| (), changes.clone())
+    })?;
     let poll = lua.load("local wait = subscribe('a'); assert(not wait(20)); assert(wait(20))");
     let events = async {
         sleep(Duration::from_secs(10)).await;

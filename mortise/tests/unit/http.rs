@@ -2,14 +2,13 @@ use super::*;
 use crate::lua::Script;
 
 fn handler(script: &str) -> Result<Arc<Handler>> {
-    let (lua, budget) = Script::sandbox("http", 1 << 20, Duration::from_secs(2))?;
-    let wait = crate::fleet::register(&lua, || {
-        lua.create_async_function(|_, ()| async {
+    let (lua, budget) = Script::sandbox("http", 1 << 20, Duration::from_secs(2), |lua| {
+        let wait = lua.create_async_function(|_, ()| async {
             sleep(WAIT * 2).await;
             Ok(())
-        })
+        })?;
+        lua.globals().set("wait", wait)
     })?;
-    lua.globals().set("wait", wait)?;
     Ok(Arc::new(Handler {
         request: lua.load(script).eval()?,
         lua,
