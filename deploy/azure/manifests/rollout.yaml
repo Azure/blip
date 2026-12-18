@@ -15,74 +15,74 @@ spec:
     do -- controllers/lib/azure.lua
     -- A binding lasts for one ComponentInstance UID. Names are reusable network
     -- allocations, never authority to adopt a VM or consume an old operation.
-    function binding(instance)
-      local name, s = key(instance), instance.spec
-      local vm = get("slots", name)
-      if not vm then
-        assert(not instance.status or not instance.status.bindingUID, "lost provider binding")
-        create("slots", {metadata = {name = name}, spec = {instanceUID = instance.metadata.uid,
-          role = s.role, pool = s.pool, poolUID = s.poolUID, zone = s.zone,
-          size = s.template.size, osDisk = s.template.osDisk, owner = s.owner}})
-        return
-      end
-      assert(vm.spec.instanceUID == instance.metadata.uid and not vm.metadata.deletionTimestamp
-        and vm.spec.poolUID == s.poolUID and vm.spec.role == s.role and vm.spec.zone == s.zone
-        and (not instance.status or not instance.status.bindingUID or instance.status.bindingUID == vm.metadata.uid),
-        "foreign provider binding")
-      return vm
+    function binding(i, vm)
+      local s, status = i.spec, i.status or {}
+      if not vm then return not status.bindingUID and not status.vmID end
+      local spec, st = vm.spec, vm.status or {}
+      return not vm.metadata.deletionTimestamp and spec.instanceUID == i.metadata.uid
+        and spec.poolUID == s.poolUID and spec.pool == s.pool and spec.role == s.role and spec.zone == s.zone
+        and spec.owner == s.owner and spec.size == s.template.size and spec.osDisk == s.template.osDisk
+        and status.vmID == st.vmID and (status.bindingUID == vm.metadata.uid or not status.bindingUID and not st.phase)
     end
 
-    function issue(ctx, entry, action, target)
+    function bind(i)
+      local s = i.spec
+      create("slots", {metadata = {name = key(i)}, spec = {instanceUID = i.metadata.uid,
+        role = s.role, pool = s.pool, poolUID = s.poolUID, zone = s.zone,
+        size = s.template.size, osDisk = s.template.osDisk, owner = s.owner}})
+    end
+
+    local phases = {Enroll = "Provisioning", Drain = "Draining", Transfer = "Transferring",
+                    Retire = "Retiring", Release = "Retired"}
+
+    function issue(entry, action, sequence, installer, target)
       local i, vm = entry.instance, entry.vm
       local st, spec = vm.status or {}, vm.spec
-      local t = i.spec.template
-      ctx.sequence = ctx.sequence + 1
-      local req = {action = action, sequence = ctx.sequence, node = key(vm), uid = vm.metadata.uid,
+      local req = {action = action, sequence = sequence, node = key(vm), uid = vm.metadata.uid,
         instanceUID = i.metadata.uid, poolUID = spec.poolUID, size = spec.size, zone = spec.zone,
-        osDisk = spec.osDisk, vmID = st.vmID, machine = st.machine, expected = st.running,
-        resources = st.resources, remove = action ~= "Enroll", temporary = i.spec.temporary,
-        restore = action == "Enroll" and i.spec.restore or nil, replace = entry.replace,
-        voter = st.voter or action == "Enroll" and i.spec.voter or nil, monitoring = t.monitoring, release = t.release}
-      if target then
+        osDisk = spec.osDisk, vmID = st.vmID, machine = st.machine, temporary = i.spec.temporary}
+      if action == "Enroll" then
+        req.restore, req.voter = i.spec.restore, i.spec.voter
+        req.monitoring, req.release = i.spec.template.monitoring, i.spec.template.release
+        -- An incumbent can install the first new executor, which installs the other roles.
+        if not req.temporary and spec.role ~= "mortise" then req.installer = installer end
+      elseif target then
+        req.voter = st.voter
         req.target = {name = key(target.vm), uid = target.vm.metadata.uid, vmID = target.vm.status.vmID}
+      else
+        req.remove, req.resources, req.replace = true, st.resources, entry.replace
+        -- Even a manual scale-in can race admissions or discover an immovable snapshot.
+        if action == "Drain" and spec.role == "blip" and not req.replace then req.withdrawUntil = now() + 300 end
       end
-      -- An incumbent can install the first new executor, which in turn installs
-      -- the other roles. Don't let an old installer win a race for a new template.
-      if action == "Enroll" and not req.temporary and spec.role ~= "mortise" then req.installer = ctx.installer end
-      -- Any permanent withdrawal can race admissions or discover an immovable
-      -- snapshot. Allow the scheduler to try another host on a manual resize too.
-      if action == "Drain" and spec.role == "blip" and not entry.replace then req.withdrawUntil = now() + 300 end
       create("actions", {metadata = {name = key(i)}, spec = {request = req}})
-      local phase = ({Enroll = "Provisioning", Drain = "Draining", Transfer = "Transferring",
-                      Retire = "Retiring", Release = "Retired"})[action]
-      patch("instances", key(i), {status = {bindingUID = vm.metadata.uid, phase = phase,
-        sequence = ctx.sequence, started = now(), availableSince = null}})
-      patch("slots", key(vm), {status = {phase = phase}})
+      patch("instances", key(i), {status = {bindingUID = vm.metadata.uid, sequence = sequence,
+        started = now(), availableSince = null, validUntil = null, observed = null, phase = null}})
+      patch("slots", key(vm), {status = {phase = phases[action]}})
     end
 
-    function finish(entry, operation)
+    function finish(entry, operation, pool)
       local req, result = operation.spec.request, operation.status.result
       local i, vm = entry.instance, entry.vm
       local st, name = vm.status or {}, key(i)
-      assert(req.uid == vm.metadata.uid and req.instanceUID == i.metadata.uid and req.vmID == st.vmID
-        and req.sequence == i.status.sequence and req.node == name, "stale operation")
+      assert(not operation.metadata.deletionTimestamp and req.uid == vm.metadata.uid and req.instanceUID == i.metadata.uid
+        and req.vmID == st.vmID and req.machine == st.machine and req.poolUID == pool.metadata.uid
+        and req.sequence == i.status.sequence and req.node == name and phases[req.action] == st.phase, "stale operation")
       local phase, change
       if req.action == "Enroll" then
         assert(result.vmID and result.running and result.machine and result.privateIP)
         phase, change = "Joining", result
-        change.voter, change.joined = req.voter, now()
+        change.voter, change.joined = req.voter, math.floor(now())
       elseif req.action == "Transfer" then
         local target = get("slots", req.target.name)
-        assert(target.metadata.uid == req.target.uid and target.status.vmID == req.target.vmID
-          and result.voter == st.voter and not target.status.voter)
+        assert(not target.metadata.deletionTimestamp and target.metadata.uid == req.target.uid
+          and target.status.vmID == req.target.vmID and target.spec.poolUID == req.poolUID
+          and result.voter == req.voter and req.voter == st.voter and not target.status.voter)
         patch("slots", key(target), {status = {voter = result.voter, running = {coordinator = target.status.running.node}}})
         phase, change = "Withdrawing", {voter = null, running = {coordinator = null}}
       elseif req.action == "Drain" then
         if result.declined == st.vmID then
-          phase, change = "Joining", {retryAfter = now() + 60}
-          local pool = get("pools", vm.spec.pool)
-          local decision = ((pool.status or {}).autoscaling or {}).lastDecision or {}
-          if decision.result == "Pending" and decision.candidateUID == vm.metadata.uid then
+          phase, change = "Joining", {retryAfter = math.ceil(now()) + 60}
+          if nomination(pool) == vm.metadata.uid then
             patch("pools", vm.spec.pool, {status = {declinedUID = vm.metadata.uid}})
           end
         else
@@ -105,48 +105,144 @@ spec:
       end
       change.phase = phase
       patch("slots", name, {status = change})
-      patch("instances", name, {status = {phase = phase, vmID = change.vmID, started = now()}})
+      patch("instances", name, {status = {phase = null, vmID = change.vmID, started = now()}})
       delete("actions", name)
     end
 
-    function healthy(entry)
-      local i, vm = entry.instance, entry.vm
+    -- Return the end of the intersection of the health leases. A controller
+    -- restart or an old probe must never renew availability on its own.
+    function healthy_until(i, vm, lease)
       local st, role = vm.status or {}, i.spec.role
-      if not st.vmID or st.vmID ~= (i.status or {}).vmID or not st.running then return false end
+      if not st.vmID or st.vmID ~= (i.status or {}).vmID or not st.running then return end
       local expected = i.spec.template.release
-      if st.running[role == "tenon" and "node" or role] ~= expected[role] then return false end
+      if st.running[role == "tenon" and "node" or role] ~= expected[role] then return end
       local after = st.joined or 0
       local function fresh(at, ttl)
         return at and at >= after and at <= now() + 2 and now() - at < ttl
       end
       if role == "tenon" then
         local b = st.tenon or {}
-        return b.vmID == st.vmID and b.ready and fresh(b.at, 30)
-          and (not st.voter or st.running.coordinator == expected.tenon and b.coordinator)
+        if b.vmID == st.vmID and b.ready and fresh(b.at, 30)
+            and (not st.voter or st.running.coordinator == expected.tenon and b.coordinator) then return b.at + 30 end
       elseif role == "mortise" then
         local b = st.executor or {}
-        local lease = get("members", "mortise." .. key(vm))
         local l = lease and lease.spec or {}
-        return b.vmID == st.vmID and b.sha == expected.azurevm and st.running.azurevm == expected.azurevm
-          and fresh(b.at, 35) and l.holder == key(vm) and not lease.metadata.deletionTimestamp
-          and l.state and not l.state.startup and fresh(time(l.renewTime), l.durationSeconds or 0)
+        local at, ttl = time(l.renewTime), l.durationSeconds or 0
+        if b.vmID == st.vmID and b.sha == expected.azurevm and st.running.azurevm == expected.azurevm
+            and fresh(b.at, 35) and l.holder == key(vm) and not lease.metadata.deletionTimestamp
+            and l.state and not l.state.startup and fresh(at, ttl) then return math.min(b.at + 35, at + ttl) end
       else
         local b = st.blip or {}
-        return b.vmID == st.vmID and b.tenantUID and b.hostUID and b.poolUID and b.since
-          and b.expires > now() and fresh(b.at, 30)
+        if b.vmID == st.vmID and b.tenantUID and b.hostUID and b.poolUID and b.since
+            and (b.expires or 0) > now() and fresh(b.at, 30) and b.since <= b.at then
+          return math.min(b.at + 30, b.expires)
+        end
       end
     end
     end
-    -- A single Mortise transaction reserves every surge and withdrawal. The
-    -- executor can disappear at any time, including while replacing itself.
+    -- The plane reserves work; each instance owns its binding, operation and
+    -- renewable health window. Either reconcile can restart after any commit.
     local PLANE = "default"
     local roles = {"mortise", "tenon", "blip"}
     local zones = {"1", "2", "3"}
     local nextAction = {Withdrawing = "Drain", Drained = "Retire", Releasing = "Release"}
     local retiring = {Transferring = true, Draining = true, Retiring = true, Retired = true}
+    local MAX_WORKERS, MAX_SURGE = 64, 16
 
-    function changed(watch)
-      queue(PLANE, (watch == "slots" or watch == "members") and 1 or 0)
+    function changed(watch, meta)
+      if watch == "members" then
+        local name = meta.name:match("^mortise%.(mortise%-%d+)$")
+        if name then queue(name) end
+      elseif watch == "instances" or watch == "slots" or watch == "actions" then
+        queue(key(meta))
+      else
+        queue(PLANE)
+      end
+    end
+
+    local function valid_release(plane, release)
+      local spec, s = plane.spec, plane.status or {}
+      return release and not release.metadata.deletionTimestamp
+        and (not s.targetUID or release.metadata.uid == s.targetUID)
+        and (not s.currentRelease or (s.currentRelease == spec.release and s.currentUID == release.metadata.uid)
+             or (s.currentRelease ~= spec.release and release.spec.from == s.currentRelease))
+    end
+
+    function nomination(pool)
+      local policy, status = pool.spec.autoscaling, pool.status or {}
+      local d = (status.autoscaling or {}).lastDecision or {}
+      if policy and not policy.observeOnly and d.result == "Pending" and d.desiredReplicas == pool.spec.replicas
+          and d.previousReplicas == d.desiredReplicas + 1 then return d.candidateUID end
+    end
+
+    local function delay(i, pool, strategy)
+      return (pool.spec.minReadySeconds or strategy.minReadySeconds or 15) * (i.spec.canary and 2 or 1)
+    end
+
+    local function since(i, vm, deadline)
+      if not deadline then return end
+      local s = i.status
+      -- Accept a still-fresh observation from the previous controller on upgrade.
+      local untilAt = s.validUntil or (s.observed or 0) + 30
+      if untilAt <= now() or not s.availableSince
+          or i.spec.role == "blip" and vm.status.blip.since > s.availableSince then return now() end
+      return s.availableSince
+    end
+
+    local function observe(i, vm, pool, strategy)
+      local s, st = i.status, vm.status
+      local lease = i.spec.role == "mortise" and get("members", "mortise." .. key(i))
+      local deadline = healthy_until(i, vm, lease)
+      local start = since(i, vm, deadline)
+      local due = start and start + delay(i, pool, strategy)
+      -- VM consumers need instantaneous readiness. The rollout separately
+      -- requires an uninterrupted interval through the join / canary delay.
+      local phase = start and "Ready" or "Joining"
+      local transition = phase ~= st.phase or s.availableSince ~= start
+        or deadline and s.validUntil and deadline < s.validUntil
+      if transition or s.phase or deadline ~= s.validUntil then
+        patch("instances", key(i), {status = {phase = null, observed = null, availableSince = start or null,
+          validUntil = deadline or null, started = transition and now() or s.started}})
+        if phase ~= st.phase then patch("slots", key(vm), {status = {phase = phase}}) end
+      end
+      -- Wake on expiry even if the heartbeat producer disappears. A healthy
+      -- renewal only extends this instance's grant, never the global read set.
+      if deadline then queue(key(i), deadline - now()) end
+      if transition and due then queue(PLANE, due - now()) end
+      return transition
+    end
+
+    local function instance(name)
+      local i, vm, op, plane = get("instances", name, "slots", name, "actions", name, "planes", PLANE)
+      if not i or i.metadata.deletionTimestamp or not plane or plane.metadata.deletionTimestamp
+          or not (plane.status or {}).currentRelease or plane.spec.release == "bootstrap" then return end
+      local pool, release = get("pools", i.spec.pool, "releases", plane.spec.release)
+      if not pool or pool.metadata.deletionTimestamp or pool.metadata.uid ~= i.spec.poolUID
+          or pool.spec.role ~= i.spec.role or not valid_release(plane, release) then return end
+      assert(binding(i, vm), "lost or foreign provider binding")
+      local s = i.status or {}
+      if not s.sequence then return queue(PLANE) end -- e.g. a seed awaiting its reservation
+      if not vm then assert(not op); return bind(i) end
+      local phase, entry = (vm.status or {}).phase, {instance = i, vm = vm}
+      if op then
+        if not (op.status or {}).result then return end
+        finish(entry, op, pool)
+      elseif not phase then
+        issue(entry, "Enroll", s.sequence, release.spec.azurevm)
+      elseif nextAction[phase] then
+        -- Complete a reserved withdrawal even if the operator paused scheduling.
+        local sequence = plane.status.sequence + 1
+        issue(entry, nextAction[phase], sequence)
+        patch("planes", PLANE, {status = {sequence = sequence}})
+      else
+        assert(phase == "Joining" or phase == "Ready", "lost operation")
+        if not observe(i, vm, pool, plane.spec.strategy or {}) then return end
+      end
+      -- An index fences membership only. Advance a pool version atomically with
+      -- every lifecycle / availability change. The plane pins that version BEFORE
+      -- scanning inventory. An annotation also works on existing pool schemas.
+      patch("pools", key(pool), {metadata = {annotations = {
+        ["deploy.tenon.io/rollout-change"] = i.metadata.uid .. "/" .. i.metadata.resourceVersion}}})
     end
 
     local function same(a, b)
@@ -166,46 +262,9 @@ spec:
               monitoring = plane.monitoring, cycle = plane.cycle}
     end
 
-    local function observe(ctx, pool, entry)
-      local i, vm = entry.instance, entry.vm
-      local status, st = i.status or {}, vm.status or {}
-      local phase = status.phase or "Pending"
-      entry.current = not i.spec.temporary and same(i.spec.template, pool.template) and pool.zones[i.spec.zone]
-      local operation = get("actions", key(i))
-      entry.retiring = retiring[phase] or nextAction[phase]
-      if operation then
-        local report = operation.status or {}
-        if report.result then
-          finish(entry, operation)
-          ctx.refresh = true
-        elseif now() - status.started > ctx.deadline then
-          ctx.blocked = key(i) .. ": " .. (report.message or phase)
-        end
-        return
-      end
-      if nextAction[phase] or phase == "Pending" then
-        issue(ctx, entry, nextAction[phase] or "Enroll")
-        ctx.refresh = true
-        return
-      end
-      assert(phase == "Available" or phase == "Joining" or phase == "Ready", "lost operation")
-      local ok = healthy(entry)
-      local since = ok and (status.availableSince or now())
-      if ok and status.observed and now() - status.observed > 30 then since = now() end
-      local delay = pool.seconds * (i.spec.canary and 2 or 1)
-      local wanted = not ok and "Joining" or now() - since >= delay and "Available" or "Ready"
-      if phase ~= wanted or ok and now() - (status.observed or 0) >= 10 then
-        patch("instances", key(i), {status = {phase = wanted, availableSince = since or null, observed = now(),
-          started = phase ~= wanted and now() or status.started}})
-        if phase ~= wanted then
-          patch("slots", key(vm), {status = {phase = wanted == "Available" and "Ready" or wanted}})
-          ctx.refresh = true
-        end
-      end
-      entry.available = wanted == "Available"
-      entry.unhealthy = not ok and phase == "Joining" and now() - status.started > ctx.deadline
-      entry.current = entry.current and (st.expires or 0) > now() + 14 * 86400 and not entry.unhealthy
-      if entry.unhealthy then ctx.blocked = key(i) .. ": waiting for health" end
+    local function reserve(ctx)
+      ctx.busy, ctx.sequence = ctx.busy + 1, ctx.sequence + 1
+      return ctx.sequence
     end
 
     local function allocate(ctx, p, surplus)
@@ -219,7 +278,7 @@ spec:
       if role == "tenon" then
         for _, e in ipairs(p.entries) do
           local z = e.instance.spec.zone
-          if not e.current and (e.vm.status or {}).voter and not p.successors[z] then
+          if not e.current and e.vm and (e.vm.status or {}).voter and not p.successors[z] then
             zone, count, p.successors[z] = z, p.distribution[z] or 0, true
             break
           end
@@ -243,7 +302,7 @@ spec:
       for n = 0, limit - 1 do
         local name = role .. "-" .. n
         if not ctx.used[name] and (not restore or name == restore.name) and (role == "mortise" or tostring(1+n%3) == zone) then
-          create("instances", {metadata = {name = name}, spec = {role = role, pool = key(p.obj),
+          create("instances", {metadata = {name = name}, status = {sequence = reserve(ctx)}, spec = {role = role, pool = key(p.obj),
             poolUID = p.obj.metadata.uid, template = p.template, zone = zone, revision = ctx.revision,
             restore = restore, surge = role == "blip" and surplus and not restore or nil,
             canary = p.old > 0 and p.updated == 0}})
@@ -256,17 +315,24 @@ spec:
       ctx.blocked = role .. ": no free allocation in zone " .. zone
     end
 
+    local function pin(entry)
+      local name = key(entry.instance)
+      expect("instances", name, entry.instance.metadata.resourceVersion)
+      expect("slots", name, entry.vm.metadata.resourceVersion)
+      expect("actions", name, 0)
+    end
+
     local function withdraw(ctx, p)
       local role = p.spec.role
-      local decision = ((p.obj.status or {}).autoscaling or {}).lastDecision or {}
-      local candidate = decision.result == "Pending" and decision.desiredReplicas == p.spec.replicas and decision.candidateUID
+      local candidate = nomination(p.obj)
       if candidate and candidate == p.obj.status.declinedUID then return end
-      local chosen, target
+      local chosen, target, nominated
       for _, e in ipairs(p.entries) do
-        local st = e.vm.status or {}
+        local st = e.vm and e.vm.status or {}
+        if candidate and e.vm and candidate == e.vm.metadata.uid then nominated = e end
         -- If all candidates in the surplus ring have declined, wait for a retry.
         -- Taking the last host in another ring would strand striped images.
-        local lastInRing = role == "blip" and p.old == 0 and p.distribution[e.vm.spec.zone] == 1
+        local lastInRing = role == "blip" and p.old == 0 and p.distribution[e.instance.spec.zone] == 1
         if not e.retiring and (e.available or e.unhealthy) and now() >= (st.retryAfter or 0)
             and not lastInRing
             and (not candidate or candidate == e.vm.metadata.uid) and (not e.current or p.old == 0) then
@@ -286,7 +352,7 @@ spec:
             end
           elseif not chosen then
             for _, t in ipairs(p.entries) do
-              if t.current and t.available and not t.vm.status.voter and t.vm.spec.zone == e.vm.spec.zone then
+              if t.current and t.available and not t.retiring and not t.vm.status.voter and t.vm.spec.zone == e.vm.spec.zone then
                 chosen, target = e, t
                 break
               end
@@ -294,10 +360,19 @@ spec:
           end
         end
       end
+      -- A live scale-in is authorized for exactly one binding. If it disappeared
+      -- or is no longer eligible, let capacity roll back rather than drain a peer.
+      if candidate and not chosen and (not nominated or not nominated.retiring) then
+        patch("pools", key(p.obj), {status = {declinedUID = candidate}})
+      end
       if not chosen or p.available - (chosen.available and 1 or 0) < p.spec.replicas then return end
-      chosen.automatic = candidate ~= nil and candidate ~= false
-      chosen.replace = role == "blip" and not chosen.current and not chosen.automatic or nil
-      issue(ctx, chosen, target and "Transfer" or "Drain", target)
+      pin(chosen)
+      if target then pin(target) end
+      -- Also pin the newest serving replacement directly, even before a new
+      -- probe has reached its keyed reconciler. Other grants are fenced by pool.
+      if p.newest then pin(p.newest) end
+      chosen.replace = role == "blip" and not chosen.current and not candidate or nil
+      issue(chosen, target and "Transfer" or "Drain", reserve(ctx), nil, target)
       chosen.retiring = true
       local z = chosen.instance.spec.zone
       if chosen.current then p.distribution[z] = p.distribution[z] - 1 end
@@ -321,7 +396,6 @@ spec:
       if ctx.plane.paused or ctx.busy >= ctx.limit or role ~= "mortise" and p.retiring > 0 then return end
       if status.restore then
         allocate(ctx, p, false)
-        ctx.busy = ctx.busy + 1
         return
       end
       -- Replace a canary first. During an initial install fill deficits in parallel.
@@ -329,19 +403,55 @@ spec:
       if p.old > 0 and p.updated == 0 then ceiling = math.min(ceiling, p.old + 1) end
       while n < ceiling and ctx.busy < ctx.limit do
         if not allocate(ctx, p, n >= desired) then break end
-        n, ctx.busy = n + 1, ctx.busy + 1
+        n = n + 1
       end
       -- Finish membership changes one at a time. No new enrollment while checking
       -- exact Tenon membership. The temporary workers are serving until Mortise is up.
       if role == "tenon" and (p.busy > 0 or n ~= #p.entries or not ctx.workers) then return end
       if role == "blip" and (not ctx.workers or p.busy > 0) then return end
       while ctx.busy < ctx.limit and n - p.retiring > desired and withdraw(ctx, p) do
-        ctx.busy, p.retiring = ctx.busy + 1, p.retiring + 1
+        p.retiring = p.retiring + 1
         if role ~= "mortise" then break end
       end
     end
 
-    function reconcile()
+    local function count(ctx, p, i, vm, lease)
+      local s, st = i.status or {}, vm and vm.status or {}
+      local phase = st.phase
+      local e = {instance = i, vm = vm, retiring = retiring[phase] or nextAction[phase]}
+      p.entries[#p.entries+1] = e
+      if phase == "Ready" or phase == "Joining" then
+        local start = since(i, vm, healthy_until(i, vm, lease))
+        e.available = phase == "Ready" and start and now() >= start + delay(i, p.obj, ctx.strategy)
+        e.unhealthy = not start and not s.availableSince and phase == "Joining" and now() - s.started > ctx.deadline
+        if e.unhealthy then ctx.blocked = key(i) .. ": waiting for health" end
+        if s.phase or s.availableSince ~= start or (phase == "Ready") ~= (start ~= nil) then queue(key(i)) end
+      elseif s.sequence and (not phase or nextAction[phase]) then
+        -- A cold scan also recovers a lost binding/continuation wakeup.
+        queue(key(i))
+      end
+      local z = i.spec.zone
+      e.current = not i.spec.temporary and same(i.spec.template, p.template) and p.zones[z]
+        and (not st.vmID or (st.expires or 0) > now() + 14 * 86400) and not e.unhealthy
+      if e.retiring then p.retiring = p.retiring + 1 end
+      if e.available then p.available = p.available + 1 end
+      if e.current then
+        if not e.retiring then p.distribution[z] = (p.distribution[z] or 0) + 1 end
+        if not st.voter then p.successors[z] = true end
+        if e.available then
+          p.updated = p.updated + 1
+          if not p.newest or (st.joined or 0) > (p.newest.vm.status.joined or 0) then p.newest = e end
+        end
+      else p.old = p.old + 1 end
+      if not s.sequence then
+        ctx.pending[#ctx.pending+1] = i
+      elseif not e.available and not e.unhealthy then
+        p.busy, ctx.busy = p.busy + 1, ctx.busy + 1
+      end
+    end
+
+    function reconcile(name)
+      if name ~= PLANE then return instance(name) end
       local plane = get("planes", PLANE)
       if not plane or plane.metadata.deletionTimestamp then return end
       local spec, s = plane.spec, plane.status or {}
@@ -355,60 +465,74 @@ spec:
         end
       end
       queue(PLANE, 5)
-      if not release or release.metadata.deletionTimestamp or s.targetUID and release.metadata.uid ~= s.targetUID
-          or s.currentRelease == spec.release and s.currentUID ~= release.metadata.uid
-          or s.currentRelease and s.currentRelease ~= spec.release and release.spec.from ~= s.currentRelease then
+      if not valid_release(plane, release) then
         return state("Blocked", "Invalid or replaced release")
       end
       if not s.currentRelease then
         return state("Ready", "", {currentRelease = spec.release, currentUID = release.metadata.uid})
       end
       if spec.release == "bootstrap" then return end
-      local ctx = {plane = spec, revision = release.metadata.uid, installer = release.spec.azurevm,
-        used = {}, busy = 0, sequence = s.sequence or 0,
-        limit = strategy.maxParallel or 8, deadline = strategy.progressDeadlineSeconds or 1200}
+      local ctx = {plane = spec, revision = release.metadata.uid, strategy = strategy,
+        used = {}, pending = {}, busy = 0, sequence = s.sequence or 0,
+        limit = math.min(strategy.maxParallel or 8, 16), deadline = strategy.progressDeadlineSeconds or 1200}
       local pools = {}
       for _, obj in ipairs(list("pools", "pools")) do
+        expect("pools", key(obj), obj.metadata.resourceVersion)
         local ps, allowed = obj.spec, {}
         for _, z in ipairs(ps.zones or zones) do allowed[z] = true end
-        if obj.metadata.deletionTimestamp or ps.replicas < 3
+        if obj.metadata.deletionTimestamp or ps.replicas < 3 or (ps.maxSurge or 1) > MAX_SURGE
             or ps.role ~= "mortise" and (not allowed["1"] or not allowed["2"] or not allowed["3"])
+            or ps.role == "mortise" and ps.replicas > MAX_WORKERS
             or ps.role == "tenon" and ps.replicas > 996
             or ps.role == "blip" and ps.replicas + (ps.maxSurge or 1) > (spec.blipCapacity or 0) then
           return state("Blocked", "Invalid pool bounds or placement: " .. key(obj))
         end
         pools[ps.role] = {spec = ps, obj = obj, entries = {}, distribution = {}, successors = {}, zones = allowed,
-          seconds = ps.minReadySeconds or strategy.minReadySeconds or 15, template = template(ps, release.spec, spec),
+          template = template(ps, release.spec, spec),
           available = 0, updated = 0, busy = 0, old = 0, retiring = 0}
       end
       if not pools.tenon or not pools.mortise then return state("Blocked", "Missing control pools") end
-      for _, vm in ipairs(list("slots", "slots")) do ctx.used[key(vm)] = true end
-      for _, i in ipairs(list("instances", "instances")) do
+      local items, slots = reads({"list", "instances", "instances"}, {"list", "slots", "slots"})
+      local byName, workers, checks = {}, {}, {}
+      for _, vm in ipairs(slots) do byName[key(vm)], ctx.used[key(vm)] = vm, true end
+      for _, i in ipairs(items) do
         local p = pools[i.spec.role]
-        if not p or p.obj.metadata.uid ~= i.spec.poolUID or i.metadata.deletionTimestamp then
+        local vm, status = byName[key(i)], i.status or {}
+        if not p or p.obj.metadata.uid ~= i.spec.poolUID or key(p.obj) ~= i.spec.pool or i.metadata.deletionTimestamp
+            or not binding(i, vm) then
           return state("Blocked", "Invalid ownership: " .. key(i))
         end
         ctx.used[key(i)] = true
-        local e = {instance = i, vm = binding(i)}
-        if not e.vm then ctx.refresh = true else
-          p.entries[#p.entries+1] = e
-          observe(ctx, p, e)
-          if e.retiring then p.retiring = p.retiring + 1 end
-          if e.available then p.available = p.available + 1 end
-          if e.current then
-            local z = i.spec.zone
-            if not e.retiring then p.distribution[z] = (p.distribution[z] or 0) + 1 end
-            if not (e.vm.status or {}).voter then p.successors[z] = true end
-            if e.available then p.updated = p.updated + 1 end
-          else p.old = p.old + 1 end
-          if not e.available and not e.unhealthy then p.busy, ctx.busy = p.busy + 1, ctx.busy + 1 end
+        local phase = vm and (vm.status or {}).phase
+        if i.spec.role == "mortise" and (phase == "Joining" or phase == "Ready") then
+          if #checks >= MAX_WORKERS + MAX_SURGE then return state("Blocked", "Too many Mortise workers") end
+          checks[#checks+1] = {"get", "members", "mortise." .. key(i)}
+          workers[key(i)] = #checks
+        elseif not ctx.blocked and (retiring[phase] or phase == "Provisioning")
+            and now() - status.started > ctx.deadline then
+          local op = get("actions", key(i))
+          ctx.blocked = key(i) .. ": " .. (op and (op.status or {}).message or phase)
+          queue(key(i))
         end
       end
-      local done = not ctx.refresh
+      -- Lease changes are independent of the instance lifecycle. Revalidate all
+      -- serving workers (64 + at most 16 surge) after the paged inventory. No
+      -- more yielding reads between checking the health deadlines and reserving.
+      local leases = {reads(table.unpack(checks))}
+      for _, i in ipairs(items) do count(ctx, pools[i.spec.role], i, byName[key(i)], leases[workers[key(i)]]) end
+      local done = #ctx.pending == 0
       if done then
         ctx.workers = pools.mortise.available >= pools.mortise.spec.replicas
         for _, role in ipairs(roles) do
           if pools[role] and not reconcile_pool(ctx, pools[role]) then done = false end
+        end
+      elseif not spec.paused then
+        -- Bootstrap seeds and pre-upgrade allocations have no reservation yet.
+        -- Admit even a large recovery backlog through the same cluster window.
+        for _, i in ipairs(ctx.pending) do
+          if ctx.busy >= ctx.limit then break end
+          expect("instances", key(i), i.metadata.resourceVersion)
+          patch("instances", key(i), {status = {sequence = reserve(ctx)}})
         end
       end
       if done then

@@ -4,27 +4,63 @@ local clock = 1000
 null = "<delete>"
 function now() return clock end
 function time(t) return t end
-function key(obj) return obj.metadata.name end
-function queue() end
-function expect(w, k, version) assert(db[w][k].metadata.resourceVersion == version) end
-local uid = 0
-function create(w, obj)
-  assert(not db[w][key(obj)])
+function key(obj) return (obj.metadata or obj).name end
+local tx, uid, indexes, wakes = nil, 0, {}, {}
+function queue(k, delay) wakes[k] = delay or 0 end
+local function touch(obj)
   uid = uid + 1
   obj.metadata.resourceVersion = tostring(uid)
+end
+local function version(w, k)
+  if not k then return indexes[w] or 0 end
+  return db[w][k] and db[w][k].metadata.resourceVersion or "0"
+end
+function expect(w, k, rv)
+  local id = w .. "/" .. (k or "")
+  local condition = tx.conditions[id]
+  if not condition then
+    tx.items = tx.items + 1
+    tx.conditions[id] = {w=w, k=k, rv=tostring(rv)}
+  else assert(condition.rv == tostring(rv)) end
+end
+local function buffer(w, k, write)
+  tx.items = tx.items + 1
+  tx.writes[#tx.writes+1] = write
+  tx.changed[w .. "/" .. k] = true
+end
+function create(w, obj)
+  if tx then return buffer(w, key(obj), function() create(w, obj) end) end
+  assert(not db[w][key(obj)])
+  touch(obj)
+  indexes[w] = uid
   obj.metadata.uid = obj.metadata.uid or key(obj) .. "-uid-" .. uid
   db[w][key(obj)] = obj
 end
 function list(w, index)
   assert(index == w)
+  if tx then expect(w, nil, version(w)) end -- membership only
   local out = {}
   for _, obj in pairs(db[w]) do out[#out+1] = obj end
   table.sort(out, function(a,b) return key(a) < key(b) end)
   return out
 end
-function delete(w, k) db[w][k] = nil end
+function delete(w, k)
+  if tx then return buffer(w, k, function() delete(w, k) end) end
+  uid = uid + 1
+  indexes[w], db[w][k] = uid, nil
+end
 function get(w, k, ...)
-  if w then return db[w][k], get(...) end
+  if not w then return end
+  if tx then expect(w, k, version(w, k)) end
+  return db[w][k], get(...)
+end
+function reads(...)
+  local result = {}
+  for n, req in ipairs({...}) do
+    local method, w, k = table.unpack(req)
+    result[n] = (method == "list" and list or get)(w, k)
+  end
+  return table.unpack(result, 1, select("#", ...))
 end
 local function merge(t, v)
   for k, f in pairs(v) do
@@ -34,7 +70,29 @@ local function merge(t, v)
   end
   return t
 end
-function patch(w, k, v) merge(assert(get(w, k)), v) end
+function patch(w, k, v)
+  if tx then return buffer(w, k, function() patch(w, k, v) end) end
+  touch(merge(assert(get(w, k)), v))
+end
+-- Stop between the final read and the conditional commit to interleave a
+-- competing reconcile, an executor response, or a lease change.
+local function prepare(k)
+  tx = {conditions={}, writes={}, changed={}, items=0}
+  local ok, err = pcall(reconcile, k)
+  local t = tx
+  tx = nil
+  assert(ok, err)
+  assert(t.items <= (k == "default" and 256 or 16), k .. " used " .. t.items .. " transaction items")
+  function t.commit()
+    for _, c in pairs(t.conditions) do
+      if tostring(version(c.w, c.k)) ~= c.rv then return false end
+    end
+    for _, write in ipairs(t.writes) do write() end
+    return true
+  end
+  return t
+end
+local function run(k) assert(prepare(k).commit()) end
 local function add(w, name, spec)
   local obj = {metadata = {name = name, uid = name .. "-uid"}, spec = spec}
   create(w, obj)
@@ -46,7 +104,8 @@ local function step()
   clock = clock + 5
   dofile("controllers/lib/azure.lua")
   dofile("controllers/rollout.lua")
-  reconcile()
+  for _, i in ipairs(list("instances", "instances")) do run(key(i)) end
+  run("default")
 end
 step()
 assert(cp.status.phase == "Ready" and not next(db.instances))
@@ -78,7 +137,7 @@ local function complete(op)
        running={node=t.tenon, coordinator=req.voter and t.tenon, mortise=t.mortise, azurevm=t.azurevm, blip=t.blip}}
   elseif req.action == "Transfer" then
     assert(req.voter == vm.status.voter and not db.slots[req.target.name].status.voter)
-    assert(db.instances[req.target.name].status.phase == "Available")
+    assert(db.slots[req.target.name].status.phase == "Ready")
     assert(db.pools.mortise.status.readyReplicas >= 3)
     transfers, result.voter = transfers + 1, req.voter
   elseif req.action == "Drain" then
@@ -99,8 +158,11 @@ local function round(stale)
       s.tenon = {vmID=s.vmID, at=clock, ready=true, coordinator=s.voter ~= nil}
       s.executor = {vmID=s.vmID, at=clock, sha=s.running.azurevm}
       s.blip = {vmID=stale == name and "prior" or s.vmID, at=clock, tenantUID=name, hostUID=name,
-        poolUID=name, since=clock-30, expires=clock+30}
-      db.members["mortise."..name] = {metadata={},spec={holder=name, renewTime=clock, durationSeconds=40, state={}}}
+        poolUID=name, since=s.joined, expires=clock+30}
+      local lease = {metadata={name="mortise."..name},spec={holder=name, renewTime=clock, durationSeconds=40, state={}}}
+      touch(lease)
+      touch(vm)
+      db.members[key(lease)] = lease
     end
   end
   local ops = list("actions", "actions")
@@ -174,7 +236,7 @@ for name, i in pairs(db.instances) do
 end
 assert(stale)
 for _ = 1, 20 do round(stale) end
-assert(db.instances[stale].status.phase == "Joining" and cp.status.phase ~= "Ready")
+assert(db.slots[stale].status.phase == "Joining" and cp.status.phase ~= "Ready")
 for name, id in pairs(old) do if name:match("^blip") then assert(db.slots[name].metadata.uid == id) end end
 settle()
 for name, id in pairs(inventory()) do assert((old[name] == id) == (name:match("^tenon") ~= nil)) end

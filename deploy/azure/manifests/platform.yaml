@@ -44,17 +44,16 @@ spec:
             required: [role, replicas, size]
             properties:
               role: {type: string, enum: [tenon, mortise, blip]}
-              replicas: {type: integer, minimum: 0, maximum: 1000, description: "Desired total serving instances, excluding surge."}
-              maxSurge: {type: integer, minimum: 1, maximum: 16}
-              maxUnavailable: {type: integer, enum: [0]}
+              replicas: {type: integer, minimum: 3, maximum: 999, description: 'Desired serving instances. At most 64 Mortise workers, 996 Tenon nodes or Blip capacity less surge.'}
+              maxSurge: {type: integer, minimum: 1, maximum: 16, description: 'Extra slots during replacement. Defaults to one. Withdrawals must preserve the desired serving count.'}
               minReadySeconds: {type: integer, minimum: 2, maximum: 600}
               autoscaling:
                 type: object
                 description: Opt into Mortise capacity management. Remove to retain the current desired count under manual control.
                 required: [minReplicas, maxReplicas]
                 properties:
-                  minReplicas: {type: integer, minimum: 0, maximum: 1000}
-                  maxReplicas: {type: integer, minimum: 1, maximum: 1000}
+                  minReplicas: {type: integer, minimum: 3, maximum: 999}
+                  maxReplicas: {type: integer, minimum: 3, maximum: 999}
                   targetUtilization: {type: number, minimum: 0.1, maximum: 0.95, description: Fraction of usable capacity. Defaults to 0.70.}
                   observeOnly: {type: boolean, description: Publish recommendations without resizing. Defaults to false.}
               osDisk: {type: string, enum: [LocalNVMe], description: Clean ephemeral OS and service storage on local NVMe.}
@@ -119,7 +118,10 @@ spec:
               temporary: {type: boolean}
               owner: {type: string}
               voter: {type: integer, minimum: 1, maximum: 3}
-          status: {type: object, x-kubernetes-preserve-unknown-fields: true}
+          status:
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+            description: 'Binding and machine identity, reserved operation sequence and renewable health window. The provider binding owns the lifecycle phase.'
 ---
 apiVersion: tenon.io/v1
 kind: TenonResourceDefinition
