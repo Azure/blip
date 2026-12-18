@@ -605,8 +605,7 @@ impl Core {
                             let (l, t) = (lsm.borrow(), topo.borrow());
                             let led = |g: &u32| host.group(*g).is_some_and(|x| x.is_leader());
                             let gs = (0..t.1.len() as u32).filter(led);
-                            let v = gs.flat_map(|g| machine::stuck(&l, &t, g, old)).collect();
-                            let _ = tx.send(Ok(v));
+                            let _ = tx.send(Ok(machine::stuck(&l, &t, gs, old)));
                         }
                         CoreIn::State(..) => {
                             unreachable!("CoreIn::State normalized before dispatch")
@@ -1403,7 +1402,7 @@ pub mod machine {
     use serde::{Deserialize, Serialize};
     use serde_bytes::ByteBuf;
     use std::cell::RefCell;
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::rc::Rc;
     use std::sync::Arc;
 
@@ -2341,55 +2340,86 @@ pub mod machine {
         }
     }
 
-    /// Transactions to resolve in group g: those holding a lock here prepared before `old` (ms),
-    /// with their keys here, and those with a commit record here written before it, with its rev
-    /// and parts.
-    pub fn stuck(l: &Lsm, t: &core::TopoV, g: u32, old: u64) -> Vec<Stuck> {
-        let h = core::home(t, g);
-        let mine = |k: &[u8]| t.0.last().is_none_or(|e| core::owner(&e.ranges, k) == g);
-        let rows = |c: u8| {
-            let (a, b) = (in_group(&[0, 0, 0, 0, c], h), in_group(&[0, 0, 0, 0, c + 1], h));
-            let rows = l.scan(&a, &b, usize::MAX).unwrap_or_else(|e| {
-                eprintln!("tenon: transaction recovery scan failed in group {g}: {e}");
-                vec![]
-            });
-            rows.into_iter().filter(|(k, _)| mine(k))
-        };
-        // Leave unreadable rows untouched. One bad row must not suppress
-        // recovery of unrelated transactions on the same group.
-        let mut invalid = 0;
-        let mut by: BTreeMap<u64, Stuck> = BTreeMap::new();
-        for (k, v) in rows(b'x') {
-            let Some(hs) = holders(&v).ok().filter(|_| k.len() > 5) else {
-                invalid += 1;
-                continue;
-            };
-            for (tx, p, ..) in hs.into_iter().filter(|x| x.3 < old) {
-                let s = by.entry(tx).or_insert_with(|| (tx, p.into_vec(), vec![], None));
-                s.2.push([&[0, 0, 0, 0][..], &k[5..]].concat());
+    /// Recovery is per logical group. Even if siblings hold locks for the same
+    /// transaction, only a decision supplies the complete list of participants.
+    #[derive(Default)]
+    struct Recovery {
+        locks: BTreeMap<u64, Stuck>,
+        commits: Vec<Stuck>,
+    }
+
+    impl Recovery {
+        /// Keep only work older than `old` (ms), dropping each prepared plan and
+        /// raw row before the next scan step. None denotes a malformed row.
+        fn visit(&mut self, k: &[u8], v: &[u8], old: u64) -> Option<()> {
+            let key = |tail: &[u8]| [&[0; 4][..], tail].concat();
+            if k[4] == b'x' {
+                for (tx, p, _, at, _) in holders(v).ok()? {
+                    if at < old {
+                        let s = self
+                            .locks
+                            .entry(tx)
+                            .or_insert_with(|| (tx, p.into_vec(), vec![], None));
+                        s.2.push(key(&k[5..]));
+                    }
+                }
+            } else {
+                let (primary, tx) =
+                    k[5..].split_last_chunk::<8>().filter(|(p, _)| !p.is_empty())?;
+                let (commit, rev, at, parts) = decision(v).ok()?;
+                if commit && at < old {
+                    let parts = parts.into_iter().map(ByteBuf::into_vec).collect();
+                    self.commits.push((u64::from_be_bytes(*tx), key(primary), parts, Some(rev)));
+                }
+            }
+            Some(())
+        }
+    }
+
+    /// Scan each physical lock and decision prefix once, routing rows by the
+    /// newest topology before decoding values. Only local leaders resolve them.
+    pub fn stuck(
+        l: &Lsm,
+        t: &core::TopoV,
+        groups: impl IntoIterator<Item = u32>,
+        old: u64,
+    ) -> Vec<Stuck> {
+        let mut led = BTreeMap::<u32, Recovery>::new();
+        let mut homes = BTreeSet::new();
+        for g in groups {
+            led.entry(g).or_default();
+            homes.insert(core::home(t, g));
+        }
+        for h in homes {
+            let mut invalid = 0;
+            let prefix = |tag| repl::host::data_key(h, &[tag]);
+            for tag in [b'x', b't'] {
+                let scan = l.scan_while(&prefix(tag), &prefix(tag + 1), |k, v| {
+                    // A lock or decision must name an object or an index value.
+                    // Never try to route a malformed nested lock/decision key.
+                    if !matches!(k.get(5), Some(b'd' | b'g')) {
+                        invalid += 1;
+                        return Ok(true);
+                    }
+                    let g = t.0.last().map_or(h, |e| core::owner(&e.ranges, &k));
+                    if core::home(t, g) == h
+                        && let Some(r) = led.get_mut(&g)
+                        && r.visit(&k, &v, old).is_none()
+                    {
+                        invalid += 1;
+                    }
+                    Ok(true) // one bad row must not suppress unrelated work
+                });
+                if let Err(e) = scan {
+                    eprintln!("tenon: transaction recovery scan failed in home {h}: {e}");
+                }
+            }
+            if invalid > 0 {
+                eprintln!("tenon: skipped {invalid} malformed transaction rows in home {h}");
             }
         }
-        let mut out: Vec<Stuck> = by.into_values().collect();
-        for (k, v) in rows(b't') {
-            let Some((primary, tx)) = k[5..].split_last_chunk::<8>().filter(|(p, _)| !p.is_empty())
-            else {
-                invalid += 1;
-                continue;
-            };
-            let Ok((commit, d, at, parts)) = decision(&v) else {
-                invalid += 1;
-                continue;
-            };
-            if commit && at < old {
-                let p = [&[0, 0, 0, 0][..], primary].concat();
-                let parts = parts.into_iter().map(ByteBuf::into_vec).collect();
-                out.push((u64::from_be_bytes(*tx), p, parts, Some(d)));
-            }
-        }
-        if invalid > 0 {
-            eprintln!("tenon: skipped {invalid} malformed transaction rows in group {g}");
-        }
-        out
+        // Preserve group order, then locks by tx and commits by key as before.
+        led.into_values().flat_map(|r| r.locks.into_values().chain(r.commits)).collect()
     }
 
     /// Highest applied rev over all groups of this LSM.

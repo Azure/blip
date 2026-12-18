@@ -431,7 +431,7 @@ fn stuck(h: &mut Harness<ObjMachine>, v: &ClusterState, old: u64) -> Vec<machine
         if let Some(P::Host(x, (t, ..))) = h.sim.node(gr.leader)
             && x.group(g as u32).is_some_and(|y| y.is_leader())
         {
-            out.extend(machine::stuck(&x.lsm.borrow(), &t.borrow(), g as u32, old));
+            out.extend(machine::stuck(&x.lsm.borrow(), &t.borrow(), [g as u32], old));
         }
     }
     out

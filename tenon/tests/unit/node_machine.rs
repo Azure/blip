@@ -115,8 +115,75 @@ fn damaged_transaction_does_not_prevent_unrelated_recovery() {
     .unwrap();
     assert_eq!(readable(&l, &secondary).unwrap_err().code, 500);
     assert_eq!(
-        stuck(&l, &m.topo.borrow(), 0, u64::MAX),
+        stuck(&l, &m.topo.borrow(), [0], u64::MAX),
         vec![(2, primary, vec![secondary], Some(3))]
+    );
+}
+
+#[test]
+fn recovery_scans_a_shared_home_once_and_routes_only_to_led_siblings() {
+    use crate::repl::coord::Epoch;
+    use crate::store::Mutation::Put;
+    use std::cell::Cell;
+    thread_local! { static VISITS: Cell<[usize; 2]> = const { Cell::new([0, 0]) }; }
+    let opts = Options::new(obj::merge, |k, _, _| {
+        let mut counts = VISITS.get();
+        counts[match k[4] {
+            b'x' => 0,
+            b't' => 1,
+            _ => panic!("scanned unrelated prefix"),
+        }] += 1;
+        VISITS.set(counts);
+        true
+    });
+    let mut l = Lsm::open(Box::new(SimDisk::new(1)), opts).unwrap();
+    let before = Epoch { e: 1, ranges: vec![(0, 0), (1 << 62, 1)] };
+    let ranges = vec![(0, 0), (1 << 62, 1), (2 << 62, 2), (3 << 62, 3)];
+    let after = Epoch { e: 2, ranges: ranges.clone() };
+    let t = core::TopoV::new(vec![before, after], [0, 1, 1, 1]);
+    let data = |g| {
+        (0..).map(|i| key(&format!("k{i}")).data()).find(|k| core::owner(&ranges, k) == g).unwrap()
+    };
+    let (other, sibling, primary, part) = (data(0), data(1), data(2), data(3));
+    let index = (0..)
+        .map(|i| obj::value_key("test.io", "by_name", &[format!("v{i}")]).unwrap())
+        .find(|k| core::owner(&ranges, k) == 3)
+        .unwrap();
+    let commit = record(b'C', 11, &[part.clone().into(), index.clone().into()]);
+    let old = decision(&commit).unwrap().2 + 1;
+    let lock = |k: &[u8], home| {
+        let hs = [
+            (7, primary.clone().into(), 4, old - 1, None),
+            (8, primary.clone().into(), 5, old, None),
+        ];
+        let (_, k, v) = lock_row(k, &hs);
+        Put(in_group(&k, home), v.into_vec())
+    };
+    l.write(vec![
+        lock(&sibling, 1), // unled root shares the scanned home
+        lock(&primary, 1),
+        lock(&part, 1),
+        lock(&index, 1),
+        lock(&other, 0), // no leaders in this home
+        Put(in_group(&record_key(&sibling, 4), 1), commit.clone()),
+        Put(in_group(&record_key(&primary, 5), 1), vec![b'C']),
+        Put(in_group(&record_key(&primary, 6), 1), record(b'A', 10, &[])),
+        Put(in_group(&record_key(&primary, 7), 1), commit),
+        Put(vec![0, 0, 0, 1, b'x'], vec![]),
+        Put(vec![0, 0, 0, 1, b't', b'd'], vec![]),
+        Put(vec![0, 0, 0, 1, b'd'], vec![]), // unrelated prefix
+    ])
+    .unwrap();
+    VISITS.set([0, 0]);
+    let found = stuck(&l, &t, [3, 2], old);
+    assert_eq!(VISITS.get(), [5, 5], "each visible row once, including skipped rows");
+    assert_eq!(
+        found,
+        [
+            (7, primary.clone(), vec![primary.clone()], None),
+            (7, primary.clone(), vec![part.clone(), index.clone()], Some(11)),
+            (7, primary, vec![part, index], None),
+        ]
     );
 }
 
