@@ -983,7 +983,6 @@ async fn tenant_requests_recheck_the_connection_credential() {
         ..Default::default()
     })
     .await;
-    std::fs::remove_dir_all(dir).unwrap();
     let update = async |method, path: &str, obj| {
         let (s, t) = call_json(&api, method, path, obj).await;
         assert!(matches!(s, 200 | 201), "{t}");

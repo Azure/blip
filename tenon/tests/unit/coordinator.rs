@@ -108,7 +108,6 @@ mod tests {
         })
         .await
         .expect("expired route still has running tasks");
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// Coordinator 1 of 3 runs through `execute` + `Disk`; every batch it releases must find the
@@ -394,7 +393,6 @@ mod cells {
         assert!(register_dirs(&d, 1).is_err());
         assert!(!d.join("cells").exists());
         assert_eq!(load(&d).unwrap(), Some(a));
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
@@ -415,7 +413,6 @@ mod cells {
         for d in register_dirs(&root, 2).unwrap() {
             assert_eq!(load(&d).unwrap(), Some(Acceptor::default()));
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -434,13 +431,12 @@ mod cells {
         std::fs::create_dir(&dirs[1]).unwrap();
         assert!(register_dirs(&root, 2).is_err());
         assert!(std::fs::read_dir(&dirs[1]).unwrap().next().is_none());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn torn_overwrite_recovers_but_lost_slot_or_id_fails_closed() {
         let root = dir("lost-slot");
-        assert_eq!(register_dirs(&root, 1).unwrap(), std::slice::from_ref(&root));
+        assert_eq!(register_dirs(&root, 1).unwrap(), [root.as_ref()]);
         pin_id(&root, "coordinator-id", 1).unwrap();
         let a = Acceptor { promise: (7, 1, 3), ..Acceptor::voter() };
         write_slot(&root, &a, &mut None).unwrap();
@@ -461,7 +457,6 @@ mod cells {
         // A running writer must not recreate its next slot either.
         std::fs::remove_file(root.join("register.1")).unwrap();
         assert!(write_slot(&root, &b, &mut seq).is_err());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -511,7 +506,6 @@ mod cells {
         returning.sync(10_001, &s, &b, 1);
         assert!(a.tasks(10).is_none());
         assert!(a.tasks(11).is_some());
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// Ask all live voters until the desired primary has a reservation. Versions from
@@ -632,6 +626,5 @@ mod cells {
         })
         .await
         .unwrap();
-        std::fs::remove_dir_all(d).unwrap();
     }
 }

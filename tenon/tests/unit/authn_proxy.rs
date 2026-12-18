@@ -129,7 +129,6 @@ fn tenant_writes_check_reserved_trust_and_index_only_live_ca_keys() {
         tls::ca(&dir, name);
         std::fs::read_to_string(dir.join(format!("{name}.crt"))).unwrap()
     });
-    std::fs::remove_dir_all(dir).unwrap();
     let ids = |pem: &str| anchor_ids(&certificates(pem).unwrap()).unwrap();
     let member = |pem: &str, join| -> obj::Chg {
         let mut k =
@@ -240,7 +239,6 @@ fn oidc_verifier_reuse_tracks_the_ca_set() {
         tls::ca(&dir, name);
         std::fs::read_to_string(dir.join(format!("{name}.crt"))).unwrap()
     });
-    std::fs::remove_dir_all(dir).unwrap();
     let build = |pem: &str, old: &Registry| {
         let obj = json!({"metadata":{"uid":"t"}, "spec":{"oidc":[{
             "issuerURL":"https://id.example", "clientID":"app", "caBundle":pem
@@ -419,7 +417,6 @@ fn shared_subject_policy_edit_with_rotation_and_removal() {
     assert!(r.current(&ps[2]) && ps[2].allows("proxy"));
     assert_eq!(r.keys.len(), 3);
     assert!(r.keys.values().all(|ps| ps.len() == 1 && r.current(&ps[0])));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -488,7 +485,6 @@ fn independent_tenant_credentials_and_revocation() {
     assert_eq!((r.membership(0), r.membership(1)), (5, 0));
     assert!(r.resolve(&leaf("proxy"), &[], now).unwrap().is_none());
     assert!(r.subjects.is_empty() && r.keys.is_empty());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -531,5 +527,4 @@ fn reissued_ca_keys_and_ambiguous_chains_are_rejected() {
     assert!(cv.classify(&leaf, &cross, UnixTime::now()).is_err());
     cv.peer = cv.direct.take();
     assert!(cv.classify(&leaf, &cross, UnixTime::now()).is_err());
-    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -409,5 +409,4 @@ async fn peers_rebuild_after_collector_loss() {
     })
     .await
     .unwrap();
-    std::fs::remove_dir_all(d).unwrap();
 }
