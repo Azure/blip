@@ -1530,7 +1530,6 @@ impl Snapshots {
         let token = format!("{uid}-seed");
         let name = state(&token);
         let id = export_id(uid, node, "seed");
-        let tmp = format!("{name}.new");
         let reuse = thin.dir.join("export").join(format!("{id}-reuse"));
         let pending = |msg| Ok(pending_status(node, msg));
         if job.is_some() {
@@ -1547,8 +1546,7 @@ impl Snapshots {
                 let Some((from, d)) = seed_origin(thin, volume_uid, &id)? else {
                     return pending("waiting for volume to materialize");
                 };
-                thin.create(&tmp, &d, Some(&from))?;
-                thin.rename(&tmp, &name)?;
+                snapshot::capture_local(thin, &name, &from, &d)?;
             } else {
                 if let Err(wait) = self.start_pull(s, &token) {
                     return pending(wait);
