@@ -129,8 +129,6 @@ pub struct Thin {
     // Only the exclusive directory owner can remember IDs between reservations.
     next_id: Mutex<Option<HashMap<String, Cursor>>>,
     pub(crate) capacity: Mutex<crate::pool::Capacity>,
-    // Lookup hints only. A recorded pool UID must match the live DiskPool at that key.
-    pub(crate) pool_keys: Mutex<HashMap<String, tenon_client::Key>>,
 }
 
 const LIMIT: u32 = 1 << 24;
@@ -265,7 +263,6 @@ impl Thin {
             directory,
             next_id: Mutex::default(),
             capacity: Mutex::default(),
-            pool_keys: Mutex::default(),
         })
     }
 

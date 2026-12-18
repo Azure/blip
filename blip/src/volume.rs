@@ -3,17 +3,17 @@
 //! a Snapshot in the same format, it is an instant copy-on-write thin snapshot; into another
 //! format, it is rewritten with a key of its own, and usable while that happens.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tenon_client::{Informer, Meta, Resource};
+use tenon_client::{Meta, Resource};
 
 use crate::cache;
 use crate::controller::Reconciler;
 use crate::crypt::{self, Format};
+use crate::dependencies::{PoolCache, SnapshotCache};
 use crate::pool::{self, DiskPool};
 use crate::snapshot::{self, Snapshot};
 use crate::stripe::Parent;
@@ -74,8 +74,8 @@ pub struct Volumes {
     pub node: String,
     pub complete_only: bool,
     pub thin: Arc<Thin>,
-    pub pools: Arc<Informer<DiskPool>>,
-    pub snapshots: Arc<Informer<Snapshot>>,
+    pub pools: Arc<PoolCache>,
+    pub snapshots: Arc<SnapshotCache>,
 }
 
 impl Reconciler for Volumes {
@@ -146,8 +146,8 @@ fn pending(message: impl AsRef<str>) -> Value {
 /// capacity lock is held during device operations.
 struct Disk<'a> {
     thin: &'a Thin,
-    pools: &'a Informer<DiskPool>,
-    snapshots: &'a Informer<Snapshot>,
+    pools: &'a PoolCache,
+    snapshots: &'a SnapshotCache,
     node: &'a str,
     complete_only: bool,
     name: String,
@@ -207,34 +207,20 @@ impl Disk<'_> {
     }
 
     fn ready_pools(&self) -> Vec<String> {
-        let mut keys = HashMap::new();
-        let mut pools = Vec::new();
-        for key in self.pools.keys() {
-            if let Some(p) = self.pools.get(&key) {
-                keys.insert(p.metadata.uid.clone(), key);
-                if ready_here(&p, self.node) {
-                    pools.push(p.metadata.uid.clone());
-                }
-            }
-        }
-        std::mem::swap(&mut *self.thin.pool_keys.lock().unwrap(), &mut keys);
-        pools
+        self.pools
+            .values()
+            .into_iter()
+            .filter(|p| ready_here(p, self.node))
+            .map(|p| p.metadata.uid.clone())
+            .collect()
     }
 
-    // The hint saves an inventory scan for an existing disk, never a UID,
-    // assignment, readiness or probe check. Names can be reused.
     fn ready_pool(&self, uid: &str) -> bool {
-        if !self.thin.verified(uid) {
-            return false;
-        }
-        let key = self.thin.pool_keys.lock().unwrap().get(uid).cloned();
-        match key {
-            Some(key) => self
+        self.thin.verified(uid)
+            && self
                 .pools
-                .get(&key)
-                .is_some_and(|p| p.metadata.uid == uid && ready_here(&p, self.node)),
-            None => self.ready_pools().iter().any(|p| p == uid),
-        }
+                .lookup(|uids, get| uids.0.get(uid).and_then(get))
+                .is_some_and(|p| p.metadata.uid == uid && ready_here(&p, self.node))
     }
 
     fn up(&self, uid: &str) -> Result<bool, String> {
@@ -398,13 +384,10 @@ impl Disk<'_> {
         let demand = || {
             s.on_demand()
                 && !deleting
-                && !self
-                    .snapshots
-                    .keys()
-                    .into_iter()
-                    .filter(|k| k.0 == v.metadata.namespace)
-                    .filter_map(|k| self.snapshots.get(&k))
-                    .any(|child| crate::capture(&child) == v.metadata.name)
+                && self.snapshots.lookup(|i, _| {
+                    let key = (v.metadata.namespace.clone(), v.metadata.name.clone());
+                    i.captures.get(&key).next().is_none()
+                })
         };
         let lazy = if copying.is_some() {
             demand()

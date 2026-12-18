@@ -81,9 +81,18 @@ fn import_requires_the_same_live_unpublished_claim() {
 // Empty cell lists make local informers without starting API connections.
 fn controller(dir: &Path) -> Snapshots {
     use tenon_client::{Client, Config};
-    fn empty<T: Resource>(client: &Client) -> Arc<Informer<T>> {
+    fn empty<T: tenon_client::Resource, I: tenon_client::Index<T> + Default>(
+        client: &Client,
+    ) -> Arc<Informer<T, I>> {
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
-        Informer::start_cells(Api::new(client, "v1", "unused"), [], "", "", tx)
+        Informer::indexed_cells(
+            Api::new(client, "v1", "unused"),
+            [],
+            "",
+            "",
+            tx,
+            I::default(),
+        )
     }
     let client = Client::new(&Config {
         servers: vec!["localhost:1".into()],

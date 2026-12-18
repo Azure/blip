@@ -4,10 +4,19 @@ use std::fs;
 // Empty cell lists never open a connection. An absent source is deliberate:
 // only fresh disks and live clones should still depend on it.
 fn controller(dir: &Path) -> Volumes {
-    use tenon_client::{Api, Client, Config};
-    fn empty<T: Resource>(client: &Client) -> Arc<Informer<T>> {
+    use tenon_client::{Api, Client, Config, Informer, Resource};
+    fn empty<T: Resource, I: tenon_client::Index<T> + Default>(
+        client: &Client,
+    ) -> Arc<Informer<T, I>> {
         let (tx, _) = tokio::sync::mpsc::unbounded_channel();
-        Informer::start_cells(Api::new(client, "v1", "unused"), [], "", "", tx)
+        Informer::indexed_cells(
+            Api::new(client, "v1", "unused"),
+            [],
+            "",
+            "",
+            tx,
+            I::default(),
+        )
     }
     let client = Client::new(&Config {
         servers: vec!["localhost:1".into()],
@@ -67,17 +76,12 @@ async fn durable_volume_state_precedes_origin_and_placement() {
             .contains("inconsistent volume state")
     );
     fs::write(path, state::local_record("volume-v", &d)).unwrap();
-    // Even a positive probe and a remembered key require a live watch entry.
+    // Even a positive probe requires a live watch entry.
     host.thin
         .capacity
         .lock()
         .unwrap()
         .insert("old".into(), Some(2));
-    host.thin
-        .pool_keys
-        .lock()
-        .unwrap()
-        .insert("old".into(), (String::new(), "pool".into()));
     assert_eq!(
         host.reconcile(&v).await.unwrap(),
         json!({"phase":"Pending", "message":"waiting for the disk pool"})

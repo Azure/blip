@@ -295,9 +295,9 @@ pub struct Snapshots {
     pub api: Api<Snapshot>,
     /// Revisit completed jobs and waiting imports when a slot is released.
     pub kick: Arc<Completions>,
-    pub pools: Arc<Informer<DiskPool>>,
-    pub volumes: Arc<Informer<Volume>>,
-    pub snapshots: Arc<Informer<Snapshot>>,
+    pub pools: Arc<crate::dependencies::PoolCache>,
+    pub volumes: Arc<crate::dependencies::VolumeCache>,
+    pub snapshots: Arc<crate::dependencies::SnapshotCache>,
     pub hosts: Arc<Informer<Host>>,
     pub(crate) jobs: Mutex<BTreeMap<String, Arc<Job>>>,
 }

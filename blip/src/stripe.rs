@@ -1641,14 +1641,14 @@ impl Snapshots {
         Ok(None)
     }
 
+    fn readers(&self, s: &Snapshot) -> Vec<Arc<crate::volume::Volume>> {
+        let key = (s.metadata.namespace.clone(), s.metadata.name.clone());
+        self.volumes
+            .lookup(|i, get| i.get(&key).filter_map(get).collect())
+    }
+
     fn consumers(&self, s: &Snapshot) -> Result<bool, String> {
-        for v in self
-            .volumes
-            .keys()
-            .into_iter()
-            .filter(|k| k.0 == s.metadata.namespace)
-            .filter_map(|k| self.volumes.get(&k))
-        {
+        for v in self.readers(s) {
             if s.consumed_by(&self.thin, &v)? {
                 return Ok(true);
             }
@@ -1783,13 +1783,7 @@ impl Snapshots {
             && !read
             && durable
             && thin.checked(&name)?.is_some()
-            && self
-                .volumes
-                .keys()
-                .into_iter()
-                .filter(|k| k.0 == s.metadata.namespace)
-                .filter_map(|k| self.volumes.get(&k))
-                .any(|v| s.keep_parent(&v));
+            && self.readers(s).iter().any(|v| s.keep_parent(v));
         if index.is_none() && !read && !warm && !retain {
             if let Some(j) = job {
                 j.cancel();

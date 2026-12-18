@@ -140,13 +140,13 @@ pub struct Vms {
     pub stop: Duration,
     /// The host's CPUs and memory in bytes: how far a running guest can grow.
     pub host: (u64, u64),
-    pub volumes: Arc<Informer<Volume>>,
+    pub volumes: Arc<crate::dependencies::VolumeCache>,
     pub ifaces: Arc<iface::Links>,
     pub fabric: Option<crate::fabric::Grants>,
     /// Proxies each VM's token requests.
     pub identity: Proxy,
     pub wake: Arc<dyn Fn(&Key) + Send + Sync>,
-    pub vms: Arc<Informer<Vm>>,
+    pub vms: Arc<Informer<Vm, crate::dependencies::Guests>>,
 }
 
 impl Reconciler for Vms {
@@ -363,14 +363,15 @@ impl Vm {
         Ok(Some(self.status("Stopped", vec![])))
     }
 
-    pub fn volumes(&self) -> impl Iterator<Item = &str> {
+    pub fn volumes(&self) -> impl Iterator<Item = &str> + Clone {
         self.spec.disks.iter().map(|d| d.volume.as_str())
     }
 
-    pub fn interfaces(&self) -> impl Iterator<Item = &str> {
+    pub fn interfaces(&self) -> impl Iterator<Item = &str> + Clone {
         self.spec.networks.iter().map(|n| n.interface.as_str())
     }
 
+    #[cfg(test)]
     pub fn uses_volume(&self, key: &Key) -> bool {
         self.metadata.namespace == key.0 && self.volumes().any(|name| name == key.1)
     }
@@ -380,6 +381,7 @@ impl Vm {
         (self.status["phase"] == "Running").then_some((r.cpus.into(), r.memory_mib << 20))
     }
 
+    #[cfg(test)]
     pub fn uses_interface(&self, key: &Key) -> bool {
         self.metadata.namespace == key.0 && self.interfaces().any(|name| name == key.1)
     }

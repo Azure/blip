@@ -59,20 +59,20 @@ pub trait Reconciler: Send + Sync + 'static {
     fn finalize(&self, obj: &Self::Obj) -> impl Future<Output = Result<(), String>> + Send;
 }
 
-pub struct Controller<T: Resource> {
+pub struct Controller<T: Resource, I = ()> {
     api: Api<T>,
     node: String,
     /// Snapshot replicas use the same per-host key for assignment and finalization.
     replica: Option<String>,
-    pub cache: Cached<T>,
+    pub cache: Cached<T, I>,
 }
 
-impl<T: Resource> Controller<T> {
+impl<T: Resource, I: tenon_client::Index<T> + Default> Controller<T, I> {
     /// Starts watching the objects that match `selector` in all namespaces. Only those labeled
     /// for `node` are reconciled; the others are there to read.
     pub fn new(api: Api<T>, selector: &str, node: &str) -> Self {
         Self {
-            cache: tenon_client::Controller::cached(&api, selector),
+            cache: tenon_client::Controller::indexed(&api, selector, I::default()),
             api,
             node: node.into(),
             replica: None,

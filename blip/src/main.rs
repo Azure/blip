@@ -236,7 +236,7 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let inventory = hosts.clone();
     if let Some(bin) = bin {
         let selector = format!("{PROVIDER}=cloud-hypervisor,{on_node}");
-        let mut vms = Controller::new(
+        let vms = Controller::new(
             Api::new(&client, API_VERSION, "virtualmachines"),
             &selector,
             &node,
@@ -320,7 +320,7 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             taps: Default::default(),
         };
         let after = vec![network];
-        wake_vm = Some(dependencies::compute(&mut vms.cache, &mut ifaces.cache));
+        wake_vm = Some(dependencies::compute(&vms.cache, &mut ifaces.cache));
         loops.spawn(
             "networkinterfaces",
             ifaces.run(iface_loop, workers, resync, after),
@@ -530,7 +530,7 @@ fn capture(s: &snapshot::Snapshot) -> &str {
     }
 }
 
-fn bases(s: &snapshot::Snapshot) -> impl Iterator<Item = &str> {
+fn bases(s: &snapshot::Snapshot) -> impl Iterator<Item = &str> + Clone {
     s.status["ancestors"]
         .as_array()
         .into_iter()
