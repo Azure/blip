@@ -68,7 +68,11 @@ mod recovery_tests {
     use crate::repl::Rng;
     use crate::store::{Options, SimDisk};
 
-    struct M;
+    #[derive(Default)]
+    struct M {
+        gated: Option<u64>,
+        attempts: RefCell<Vec<u64>>,
+    }
     impl Machine for M {
         type Op = ();
         type Reply = ();
@@ -77,6 +81,13 @@ mod recovery_tests {
         }
         fn apply(&mut self, _: u64, _: &[u8]) {}
         fn reset(&mut self) {}
+    }
+
+    impl Apply for M {
+        fn try_apply(&self, _: u32, e: &Entry, _: &mut Vec<Mutation>) -> bool {
+            self.attempts.borrow_mut().push(e.rev);
+            self.gated != Some(e.rev)
+        }
     }
 
     fn fixture(seed: u64) -> Host<M> {
@@ -112,13 +123,35 @@ mod recovery_tests {
             |_, _, _| true,
         );
         let lsm = Rc::new(RefCell::new(Lsm::open(Box::new(disk.clone()), o)?));
-        let mut h = Host::new(5, vec![0], lsm, |_, _, _| {}, |_| M)?;
+        let mut h = Host::new(5, vec![0], lsm, |_| M::default())?;
         h.nonce = 0;
         Ok(h)
     }
 
     fn deliver(h: &mut Host<M>, st: ClusterState) {
         h.handle(0, 0, Frame::Coord(coord::Msg::State(st))).unwrap();
+    }
+
+    #[test]
+    fn gated_entry_is_tried_once_per_step_and_pins_its_suffix() -> io::Result<()> {
+        let mut h = fixture(7);
+        deliver(&mut h, state(1, &[vec![5, 6, 7]], vec![]));
+        h.groups.get_mut(&0).unwrap().g.machine.gated = Some(11);
+        let ents = (10..13).map(|rev| Entry { rev, data: None }).collect();
+        let msg = group::Msg::Accept { bal: 1, from: 0, ents, commit: 3, gc: 0 };
+        h.handle(1, 6, Frame::Group(0, msg))?;
+        let s = &h.groups[&0];
+        assert_eq!(s.g.machine.attempts.take(), [10, 11]);
+        assert_eq!((s.applied, s.arev, s.g.pin), (1, 10, 1));
+        assert_eq!(stored_applied(&h.lsm.borrow(), 0)?, Some((1, 10)));
+
+        h.groups.get_mut(&0).unwrap().g.machine.gated = None;
+        h.tick(2)?;
+        let s = &h.groups[&0];
+        assert_eq!(s.g.machine.attempts.take(), [11, 12]);
+        assert_eq!((s.applied, s.arev, s.g.pin), (3, 12, usize::MAX));
+        assert_eq!(stored_applied(&h.lsm.borrow(), 0)?, Some((3, 12)));
+        Ok(())
     }
 
     fn heartbeat_version(acts: &[Act<()>]) -> Option<u64> {
@@ -494,6 +527,12 @@ mod next_batching_tests {
         fn reset(&mut self) {}
     }
 
+    impl Apply for Rec {
+        fn try_apply(&self, _: u32, _: &Entry, _: &mut Vec<Mutation>) -> bool {
+            true
+        }
+    }
+
     fn state() -> ClusterState {
         ClusterState {
             version: 1,
@@ -535,8 +574,7 @@ mod next_batching_tests {
     }
 
     fn leader_on(lsm: Rc<RefCell<Lsm>>, hist: Rc<RefCell<Vec<(u64, u64)>>>) -> Host<Rec> {
-        let apply = |_: u32, _: &Entry, _: &mut Vec<Mutation>| {};
-        let mut h = Host::new(5, vec![0], lsm, apply, move |_| Rec(hist.clone())).unwrap();
+        let mut h = Host::new(5, vec![0], lsm, move |_| Rec(hist.clone())).unwrap();
         h.nonce = 0;
         h.handle(0, 0, Frame::Coord(coord::Msg::State(state()))).unwrap();
         h.flush().unwrap();
@@ -734,7 +772,7 @@ mod next_batching_tests {
         let l = open()?;
         for (c, revs) in [(1, vec![40]), (0, vec![10, 11])] {
             l.borrow_mut().select(c);
-            let h = Host::new(5, vec![0], l.clone(), |_, _, _| {}, |_| Rec(Default::default()))?;
+            let h = Host::new(5, vec![0], l.clone(), |_| Rec(Default::default()))?;
             assert_eq!(h.nonce, nonces[c as usize]);
             let (acc, applied, _, _) = &h.stored[&0];
             assert_eq!(*applied, revs.len());

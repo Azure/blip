@@ -524,6 +524,8 @@ mod check {
     use crate::repl::NodeId;
     use crate::repl::coord::{ClusterState, Group, NodeInfo, Seq};
     use crate::repl::group::{Entry, Error, Machine};
+    use crate::repl::host::Apply;
+    use crate::store::Mutation;
     use std::collections::BTreeMap;
 
     /// The DST workload: one small KV machine shared by group_dst and cluster_dst.
@@ -543,9 +545,28 @@ mod check {
     /// (rev, value): Put -> 0, Cas -> 1 on success else 0, Get -> value.
     pub(super) type Reply = (u64, u64);
 
+    /// Each host simulation uses different persisted rows (none, KV with an
+    /// apply counter, or an append-only revision history for crash checking).
+    type Rows = fn(u32, &Entry, &mut Vec<Mutation>);
+
     /// Committed state and speculative (rev, key, value) writes on top.
     #[derive(Debug, Default)]
-    pub(super) struct Kv(pub(super) BTreeMap<u8, u64>, Vec<(u64, u8, u64)>);
+    pub(super) struct Kv(pub(super) BTreeMap<u8, u64>, Vec<(u64, u8, u64)>, Option<Rows>);
+
+    impl Kv {
+        pub(super) fn with_rows(rows: Rows) -> Self {
+            Self(Default::default(), vec![], Some(rows))
+        }
+    }
+
+    impl Apply for Kv {
+        fn try_apply(&self, home: u32, e: &Entry, batch: &mut Vec<Mutation>) -> bool {
+            if let Some(rows) = self.2 {
+                rows(home, e, batch);
+            }
+            true
+        }
+    }
 
     /// Revisions of `op`: every fourth op takes three (a multi-revision entry, `Machine::width`).
     pub(super) fn width(op: &Op) -> u64 {

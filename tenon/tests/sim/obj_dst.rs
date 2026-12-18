@@ -1,5 +1,5 @@
 //! cluster_dst's harness (real coordinators, Hosts, sim net/disk/clock, crash / power-failure /
-//! partition / membership nemesis) running the production `ObjMachine` + `apply_fn` with real
+//! partition / membership nemesis) running the production `ObjMachine` with real
 //! object ops (create, update with resourceVersion, merge/JSON patch, delete, finalizers) on two
 //! types x two namespaces, routed by `node::route`, transactions of one group, and cross-group
 //! ones driven step by step with the resolver's runs (`Txd`). Checks: per-key sequential history
@@ -14,9 +14,7 @@ use super::for_seeds;
 use crate::api::Identity;
 use crate::error::ApiError;
 use crate::node::core::{self, Moves, Topo};
-use crate::node::machine::{
-    self, Batch, Hold, Item, MOp, ObjMachine, Step, Submit, apply_fn, slim,
-};
+use crate::node::machine::{self, Batch, Hold, Item, MOp, ObjMachine, Step, Submit, slim};
 use crate::obj::{self, Ctx, Key, Op, Outcome, Record};
 use crate::repl::coord::ClusterState;
 use crate::repl::group::{Entry, Error};
@@ -870,7 +868,7 @@ impl Wl for ObjMachine {
         let (l2, topo) = (lsm.clone(), Topo::default());
         let t2 = topo.clone();
         let mk = move |g| ObjMachine::new(l2.clone(), g, t2.clone());
-        let mut h = Host::new(id, super::cluster_dst::coords(), lsm, apply_fn, mk).unwrap();
+        let mut h = Host::new(id, super::cluster_dst::coords(), lsm, mk).unwrap();
         h.hmeta = Some(obj::meta_mutation);
         (h, (topo, Moves::default(), OWN, 0, Watch::new(id), Hz(hz, VecDeque::new(), None)))
     }
@@ -1067,7 +1065,7 @@ impl Wl for ObjMachine {
         }
     }
 
-    /// Independent replay of the effects' mutations (not via `apply_fn`).
+    /// Independent replay of the effects' mutations (not via `try_apply`).
     fn rows(log: &[&Entry]) -> Rows {
         let mut m: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
         for e in log.iter().filter_map(|e| e.data.as_deref()) {
@@ -1529,7 +1527,7 @@ fn obj_repart_turnover_139188() {
     // catches it. `memloss_dst::prev_only_beside_installed_sibling_snapshots` still covers it.
 }
 
-/// Injected bugs: 20 snapshot rows keep their group prefix, 21 `apply_fn` skips index rows on
+/// Injected bugs: 20 snapshot rows keep their group prefix, 21 `try_apply` skips index rows on
 /// update, 22 followers apply merge operands twice, 23 leader skips the resourceVersion check.
 /// `cargo test --release obj_bugs -- --ignored --nocapture`.
 #[test]

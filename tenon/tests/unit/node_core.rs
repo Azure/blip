@@ -645,7 +645,7 @@ fn snapshot_skips_sibling_rows() {
         lsm.borrow_mut().write(puts.collect()).unwrap();
         let (l2, t2) = (lsm.clone(), super::Topo::default());
         let mk = move |g| super::ObjMachine::new(l2.clone(), g, t2.clone());
-        let mut host = Host::new(1, vec![9], lsm, super::apply_fn, mk).unwrap();
+        let mut host = Host::new(1, vec![9], lsm, mk).unwrap();
         host.nonce = 0;
         let gr = Group {
             members: vec![1, 2],
@@ -702,7 +702,7 @@ fn host2(
     *topo.borrow_mut() = super::TopoV::new(t.clone(), [0, 0]);
     let l2 = lsm.clone();
     let mk = move |g| super::ObjMachine::new(l2.clone(), g, topo.clone());
-    let mut host = Host::new(1, vec![9], lsm.clone(), super::apply_fn, mk).unwrap();
+    let mut host = Host::new(1, vec![9], lsm.clone(), mk).unwrap();
     // These states predate any nonce record (0): as the core's own (`Core::nonce` 0).
     host.nonce = 0;
     let gr = Group {
@@ -890,7 +890,7 @@ fn open(d: &SimDisk) -> Lsm {
 }
 
 /// g0 splits off new group 1 (epoch 1). A follower whose host has not yet
-/// accepted the State with epoch 1 emits g0's Seal at rev 10 but `Machine::ready` holds its
+/// accepted the State with epoch 1 emits g0's Seal at rev 10 but `try_apply` holds its
 /// apply (`e <= le`), so the LSM has no `e 0` row. The Seal batch's frame is capped at 10, but
 /// the next batch (or a tick) falls back to `sealed(lsm)` = (0, 0) -> not `held`: a merger of
 /// 1 group (its node lags on State too) passes the Seal and publishes W >= group 1's first

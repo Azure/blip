@@ -1018,9 +1018,10 @@ fn wm_round_bugs() {
 
 mod obj_m {
     use super::*;
-    use crate::node::machine::{Batch, Item, MOp, ObjMachine, Step, Submit, apply_fn};
+    use crate::node::machine::{Batch, Item, MOp, ObjMachine, Step, Submit};
     use crate::obj::{self, Ctx, Key};
-    use crate::repl::{decode, encode, host::key};
+    use crate::repl::host::{Apply, key};
+    use crate::repl::{decode, encode};
     use crate::store::{Lsm, Mutation, SimDisk};
     use serde_json::json;
     use std::sync::Arc;
@@ -1093,7 +1094,7 @@ mod obj_m {
         fn width_of(d: &[u8]) -> u64 {
             decode::<Batch>(d).map_or(1, |b| b.fx.len().max(1) as u64)
         }
-        /// As `Host`: apply_fn into the LSM with the applied marker, then `committed`. The
+        /// As `Host`: try_apply into the LSM with the applied marker, then `committed`. The
         /// applied index never goes back: slots re-emitted after a step-down lowered `emitted`
         /// are in the LSM already (`Host::run_with`/`Slot::apply`).
         fn applied(x: &mut Group<Self>, g: usize, acts: &[Act<Self::Reply>]) {
@@ -1104,7 +1105,7 @@ mod obj_m {
                     && *from <= ap
                 {
                     for (i, e) in ents.iter().enumerate().skip(ap - from) {
-                        apply_fn(g as u32, e, &mut b);
+                        assert!(x.machine.try_apply(g as u32, e, &mut b));
                         (ap, rev) = (from + i + 1, Some(e.rev));
                     }
                 }
@@ -1118,7 +1119,7 @@ mod obj_m {
         }
         /// Each committed effect was evaluated on the committed state (its `old` is the key's
         /// latest committed record), acked writes are durable, and every live replica's
-        /// LSM equals an apply_fn replay of the chosen log prefix it applied (>= emitted).
+        /// LSM equals a replay of the chosen log prefix it applied (>= emitted).
         fn check(h: &mut Harness<Self>) {
             let mut new = BTreeMap::new();
             for g in 0..G {
@@ -1158,7 +1159,9 @@ mod obj_m {
                     let n = applied_idx(&gs[g].machine.lsm.borrow(), g);
                     let e = gs[g].emitted();
                     assert!(n >= e, "n{i} g{g}: applied {n} < emitted {e}");
-                    log[..n].iter().for_each(|e| apply_fn(g as u32, e, &mut b));
+                    for e in &log[..n] {
+                        assert!(gs[g].machine.try_apply(g as u32, e, &mut b));
+                    }
                     l.borrow_mut().write(b).unwrap();
                     let got = rows(&gs[g].machine.lsm.borrow(), g);
                     assert!(got == rows(&l.borrow(), g), "n{i} g{g}: LSM != replay");
@@ -1253,9 +1256,8 @@ mod memloss_dst {
         );
         o.memtable_bytes = mem.unwrap_or(o.memtable_bytes);
         let lsm = Rc::new(RefCell::new(Lsm::open(d, o).unwrap()));
-        let apply = |_: u32, _: &Entry, _: &mut Vec<Mutation>| {};
         // The fixtures' states record nonce 0 (bug 114 rule: only a recorded nonce makes a new replica).
-        let mut h = Host::new(id, vec![0], lsm, apply, |_| Kv::default())?;
+        let mut h = Host::new(id, vec![0], lsm, |_| Kv::default())?;
         h.nonce = 0;
         Ok(h)
     }
@@ -2178,7 +2180,7 @@ mod memloss_dst {
         let apply = |h, e: &Entry, b: &mut Vec<Mutation>| {
             b.push(Mutation::Merge(data_key(h, b"x"), e.rev.to_be_bytes().to_vec()))
         };
-        let mut h = Host::new(5, vec![0], lsm, apply, |_| Kv::default())?;
+        let mut h = Host::new(5, vec![0], lsm, move |_| Kv::with_rows(apply))?;
         h.nonce = 0;
         let mut st = state(bal, vec![5, 6, 7], bal);
         (st.groups[0].members, st.groups[0].leader) = (vec![5], 5);

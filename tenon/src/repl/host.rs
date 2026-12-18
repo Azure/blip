@@ -7,9 +7,9 @@
 //! `m g` -> `Meta`
 //! `l g slot(BE)` -> `Entry` WAL-only (`Lsm::write_split`): never in the memtable; replayed
 //! from retained WALs on open (later write of a slot wins; only gc..len)
-//! `a g` -> (applied, arev): memtable-only, like the `ApplyFn` rows it describes
+//! `a g` -> (applied, arev): memtable-only, like the `Apply` rows it describes
 //! `h...` -> machine data of every group with home h (split siblings share it),
-//! written by `ApplyFn` for committed entries only (no tag: h < 2^24, so
+//! written by `Apply` for committed entries only (no tag: h < 2^24, so
 //! byte 0 is 0, below the tags; node objects live here); memtable-only
 //! `e g` -> the machine's per-group record (node: last applied `Seal`)
 //! `s g` -> snapshot being received: (src, idx, horizon, resume key)
@@ -219,8 +219,12 @@ pub(crate) enum Flush<R> {
 
 pub(crate) struct WalCut(u64);
 
-/// Adds the LSM mutations (under `data_key(home,..)`) that apply committed entry `e`.
-pub type ApplyFn = fn(home: u32, e: &Entry, batch: &mut Vec<Mutation>);
+/// The host's committed write path, distinct from speculative `Machine::apply`.
+pub trait Apply: Machine {
+    /// Append all mutations for `e` under `data_key(home, ..)`. If gated, return
+    /// false with `batch` untouched; the host pins this entry and retries later.
+    fn try_apply(&self, home: u32, e: &Entry, batch: &mut Vec<Mutation>) -> bool;
+}
 
 /// Host SeqReq id = group << REQ_SHIFT | (bal & MASK).
 pub const REQ_SHIFT: u32 = 40;
@@ -291,7 +295,7 @@ struct Slot<M: Machine> {
     warned: u64,
 }
 
-impl<M: Machine> Slot<M> {
+impl<M: Apply> Slot<M> {
     /// Apply paused: a snapshot source fence, a snapshot being received, or leaving.
     fn paused(&self) -> bool {
         (self.fence.is_some() && !bug(5)) || self.snap.is_some() || self.dead
@@ -301,15 +305,15 @@ impl<M: Machine> Slot<M> {
     }
 
     /// Applies `ents` (from index `from`) past `applied` into `mem`; true if the apply gate
-    /// (`Machine::ready`) holds one back (like a pause, reads included).
-    fn apply(&mut self, f: ApplyFn, from: usize, ents: &[Entry], mem: &mut Vec<Mutation>) -> bool {
+    /// holds one back (like a pause, reads included).
+    fn apply(&mut self, from: usize, ents: &[Entry], mem: &mut Vec<Mutation>) -> bool {
         let a = self.applied;
         for (i, e) in slots(from, ents).filter(|x| x.0 >= a) {
-            if !self.g.machine.ready(e) {
+            let n = mem.len();
+            if !self.g.machine.try_apply(self.home, e, mem) {
+                debug_assert_eq!(mem.len(), n);
                 return true;
             }
-            let n = mem.len();
-            f(self.home, e, mem);
             // Injected bug (sim/obj_dst.rs): a follower applies merges twice.
             if bug(22) && !self.g.is_leader() {
                 let m = mem[n..].iter().filter(|m| matches!(m, Mutation::Merge(..)));
@@ -329,7 +333,6 @@ pub struct Host<M: Machine> {
     pub id: NodeId,
     coords: Vec<NodeId>,
     pub lsm: Rc<RefCell<Lsm>>,
-    apply: ApplyFn,
     mk: Box<dyn Fn(u32) -> M>,
     groups: BTreeMap<u32, Slot<M>>,
     /// Latest pushed sequencer position (ep, rev), applied at the next tick.
@@ -494,13 +497,12 @@ fn changes_floor(prev: &ClusterState, next: &ClusterState) -> bool {
         || prev.seq.owner != next.seq.owner
 }
 
-impl<M: Machine> Host<M> {
+impl<M: Apply> Host<M> {
     /// Recovers every group's acceptor from `lsm`; `mk(g)` builds group g's machine.
     pub fn new(
         id: NodeId,
         coords: Vec<NodeId>,
         lsm: Rc<RefCell<Lsm>>,
-        apply: ApplyFn,
         mk: impl Fn(u32) -> M + 'static,
     ) -> io::Result<Self> {
         let mut stored = BTreeMap::new();
@@ -584,7 +586,6 @@ impl<M: Machine> Host<M> {
             id,
             coords,
             lsm,
-            apply,
             mk: Box::new(mk),
             groups: BTreeMap::new(),
             pushed: None,
@@ -1601,6 +1602,8 @@ impl<M: Machine> Host<M> {
         let (mut log, mut mem) = (vec![], vec![]);
         let wal = self.lsm.borrow().cur_wal();
         let a0 = self.groups.get(&g).map(|s| (s.applied, s.arev));
+        // Neither the topology nor another replica's Seal changes within this call.
+        let mut gated = false;
         let mut dirty = !batch.is_empty();
         // A commit index alone (and the apply it allows) waits for a later sync: after a crash
         // the group learns it again, and the applied rows (memtable) are durable only after a
@@ -1661,8 +1664,8 @@ impl<M: Machine> Host<M> {
                 }
                 Out::ReadReady { ids, ok } => self.ready(g, ids, ok),
                 Out::Committed { from, ents, wm } => {
-                    if !s.paused() && from <= s.applied {
-                        s.apply(self.apply, from, &ents, &mut mem);
+                    if !gated && !s.paused() && from <= s.applied {
+                        gated = s.apply(from, &ents, &mut mem);
                     }
                     let result = Event::Committed { group: g, from, ents, wm };
                     self.outs.push(Action::Done { id: 0, result });
@@ -1693,11 +1696,11 @@ impl<M: Machine> Host<M> {
         let s = self.groups.get_mut(&g).unwrap();
         let (lo, hi) = (s.applied, s.g.held());
         // Entry by entry: while the apply gate holds one back, each call copies only that one.
-        let f = self.apply;
         let paused = s.paused()
+            || (gated && lo < hi)
             || (lo..hi).any(|i| {
                 let e = s.g.acc.log.get(i).cloned();
-                e.is_some_and(|e| s.apply(f, i, std::slice::from_ref(&e), &mut mem))
+                e.is_some_and(|e| s.apply(i, std::slice::from_ref(&e), &mut mem))
             });
         // Confirmed reads belong to the host, not the group's step-down queue.
         // A departing replica may never resume apply; release its callers and tickets.

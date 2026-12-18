@@ -72,10 +72,6 @@ pub trait Machine {
     fn committed(&mut self, _upto: u64) {}
     /// Drop the speculative state: back to the committed state (all emitted entries).
     fn reset(&mut self);
-    /// Apply gate: committed `e` may be written to the LSM now (else retried later).
-    fn ready(&self, _e: &Entry) -> bool {
-        true
-    }
     /// Row `(k, v)` of the group's home prefix belongs to group g in `st`'s newest epoch
     /// (snapshot send/install and slot removal touch only those).
     fn owns(_st: &super::coord::ClusterState, _g: u32, _k: &[u8], _v: &[u8]) -> bool {

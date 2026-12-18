@@ -9,7 +9,7 @@ use super::check::{K, Kv, Op, World};
 use super::{Faults, Process, Sim, explore, for_seeds, mutant_seeds, mutants};
 use crate::repl::coord::{Admin, ClusterState, Config, Coordinator, Msg as CMsg};
 use crate::repl::group::{Entry, Machine, PERIOD};
-use crate::repl::host::{Event, Frame, Host, SNAP_IDLE, data_key, key};
+use crate::repl::host::{Apply, Event, Frame, Host, SNAP_IDLE, data_key, key};
 use crate::repl::register::Acceptor;
 use crate::repl::{Action, NodeId, Rng};
 use crate::store::{Lsm, Mutation, Options, SimDisk};
@@ -26,7 +26,7 @@ const COORDS: [NodeId; C] = [0, 1, 2];
 pub(super) type Lsmc = std::rc::Rc<std::cell::RefCell<Lsm>>;
 
 /// The replicated machine a cluster DST runs: the toy `Kv` or production `ObjMachine` (obj_dst).
-pub(super) trait Wl: Machine<Op: Clone, Reply: std::fmt::Debug> + Sized + 'static {
+pub(super) trait Wl: Apply<Op: Clone, Reply: std::fmt::Debug> + Sized + 'static {
     /// Entry/row size relative to Kv's, scaling the GC / snapshot-chunk bounds.
     const SCALE: usize = 1;
     /// Per-node state beside the host (obj_dst: the core's topology copy and Seal proposer).
@@ -90,7 +90,7 @@ impl Wl for Kv {
     fn host(id: NodeId, lsm: Lsmc) -> (Host<Self>, ()) {
         let l2 = lsm.clone();
         let mk = move |g| kv_load(&l2.borrow(), g);
-        (Host::new(id, coords(), lsm, kv_apply, mk).unwrap(), ())
+        (Host::new(id, coords(), lsm, mk).unwrap(), ())
     }
     fn op(h: &mut Harness<Kv>, id: u64, g: usize) -> Op {
         let k = (g + SHAPE.get().2 * h.sim.rng.below(2) as usize) as u8;
@@ -151,7 +151,7 @@ const CNT: u8 = 0xff;
 
 /// Committed Kv state of group g from its LSM data (what a restarted/installed replica runs on).
 fn kv_load(l: &Lsm, g: u32) -> Kv {
-    let mut kv = Kv::default();
+    let mut kv = Kv::with_rows(kv_apply);
     for (k, v) in l.scan(&data_key(g, &[]), &data_key(g, &[CNT]), usize::MAX).unwrap() {
         kv.0.insert(k[4], u64::from_be_bytes(v.try_into().unwrap()));
     }

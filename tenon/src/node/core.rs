@@ -10,7 +10,7 @@ use crate::repl::group::{self, Entry, Error};
 use crate::repl::host::{Event, Flush, Frame, Host};
 use crate::repl::{Action, NodeId, bug};
 use crate::store::Lsm;
-use machine::{MOp, ObjMachine, apply_fn};
+use machine::{MOp, ObjMachine};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -459,7 +459,7 @@ impl Core {
         let (l2, topo) = (lsm.clone(), Topo::default());
         let t2 = topo.clone();
         let mk = move |g| ObjMachine::new(l2.clone(), g, t2.clone());
-        let host = Host::new(self.id, self.coords.clone(), lsm.clone(), apply_fn, mk);
+        let host = Host::new(self.id, self.coords.clone(), lsm.clone(), mk);
         let mut host = or_die(host, "cannot recover");
         host.hmeta = Some(obj::meta_mutation);
         host.nonce = self.nonce;
@@ -1406,7 +1406,7 @@ mod tests;
 pub mod machine {
     //! `ObjMachine`: the replicated object store of one group. The leader evaluates ops against the
     //! committed LSM state plus its uncommitted entries (`overlay`, `rows`); entries carry their
-    //! `Batch` of effects, so followers (and `apply_fn`) only apply.
+    //! `Batch` of effects, so followers only apply.
 
     use crate::error::ApiError;
     use crate::node::core::{self, Topo};
@@ -1415,7 +1415,7 @@ pub mod machine {
     use crate::obj::{self, Chg, Ctx, Op, Outcome, Plan, Record};
     use crate::repl::coord::ClusterState;
     use crate::repl::group::{Entry, Machine};
-    use crate::repl::host::key;
+    use crate::repl::host::{Apply, key};
     use crate::repl::{self, bug};
     use crate::store::{Lsm, Mutation};
     use serde::{Deserialize, Serialize};
@@ -2518,41 +2518,6 @@ pub mod machine {
             self.sealed = core::sealed(&self.lsm.borrow(), self.g).0;
         }
 
-        /// Apply gate (RP-3): an entry of a newer epoch than we know waits for the topology; one
-        /// of the move in progress for a key moved here (an object's, or a lock's or decision's)
-        /// waits until this node's replica of the old owner (if any) applied its Seal, else that
-        /// replica's older write could overwrite it.
-        fn ready(&self, ent: &Entry) -> bool {
-            let Some(d) = ent.data.as_deref() else {
-                return true;
-            };
-            let t = self.topo.borrow();
-            let le = t.0.last().map_or(0, |l| l.e);
-            // A Seal waits for its epoch too: a replica past it knows the move (no snapshot of it
-            // is then served or installed until prune, RP-7).
-            if let Some((e, g)) = core::seal_of(d) {
-                if g != self.g {
-                    core::fatal("object log Seal for another group");
-                }
-                return e <= le || bug(43);
-            }
-            let (ep, fx, muts) = view(d);
-            match &t.0[..] {
-                _ if bug(104) || ep < le => true,
-                [a, last] if ep == last.e => {
-                    let l = self.lsm.borrow();
-                    let rows = muts.iter().filter_map(|m| core::row_owner(&a.ranges, m.1, m.2));
-                    let mut os = (fx.iter().map(|f| core::owner(&a.ranges, f.key))).chain(rows);
-                    os.all(|o| {
-                        // A read error fails closed: the entry waits.
-                        let local = !matches!(l.get(&key(b'm', o, &[])), Ok(None));
-                        o == self.g || !local || core::sealed(&l, o).0 >= last.e
-                    })
-                }
-                _ => ep == le,
-            }
-        }
-
         /// RP-6: by the newest epoch; rows that are not objects belong to the home's own group.
         fn owns(st: &ClusterState, g: u32, k: &[u8], v: &[u8]) -> bool {
             let Some(last) = st.topo.last() else {
@@ -2565,15 +2530,55 @@ pub mod machine {
         }
     }
 
-    /// `host::ApplyFn`: the batch's mutations under the group's home `h`.
-    pub fn apply_fn(h: u32, e: &Entry, batch: &mut Vec<Mutation>) {
-        // Only None denotes an empty revision (including a multi-revision entry's tail).
-        let Some(data) = e.data.as_deref() else { return };
-        if let Some((s, g)) = core::seal_of(data) {
-            let v = repl::encode(&(s, e.rev)).into();
-            return batch.push(Mutation::Put(core::seal_key(g), v));
+    impl Apply for ObjMachine {
+        /// Apply gate (RP-3): an entry of a newer epoch than we know waits for the topology; one
+        /// of the move in progress for a key moved here (an object's, or a lock's or decision's)
+        /// waits until this node's replica of the old owner (if any) applied its Seal, else that
+        /// replica's older write could overwrite it.
+        fn try_apply(&self, h: u32, ent: &Entry, batch: &mut Vec<Mutation>) -> bool {
+            let Some(d) = ent.data.as_deref() else {
+                return true;
+            };
+            let t = self.topo.borrow();
+            let le = t.0.last().map_or(0, |l| l.e);
+            // A Seal waits for its epoch too: a replica past it knows the move (no snapshot of it
+            // is then served or installed until prune, RP-7).
+            if let Some((e, g)) = core::seal_of(d) {
+                if g != self.g {
+                    core::fatal("object log Seal for another group");
+                }
+                if e > le && !bug(43) {
+                    return false;
+                }
+                let v = repl::encode(&(e, ent.rev)).into();
+                batch.push(Mutation::Put(core::seal_key(g), v));
+                return true;
+            }
+            let (ep, fx, muts) = view(d);
+            let ready = match &t.0[..] {
+                _ if bug(104) || ep < le => true,
+                [a, last] if ep == last.e => {
+                    let l = self.lsm.borrow();
+                    let rows = muts.iter().filter_map(|m| core::row_owner(&a.ranges, m.1, m.2));
+                    let mut os = (fx.iter().map(|f| core::owner(&a.ranges, f.key))).chain(rows);
+                    os.all(|o| {
+                        // A read error fails closed: the entry waits.
+                        o == self.g
+                            || matches!(l.get(&key(b'm', o, &[])), Ok(None))
+                            || core::sealed(&l, o).0 >= last.e
+                    })
+                }
+                _ => ep == le,
+            };
+            // Check even the last non-object row before appending the first effect.
+            if ready {
+                append(h, fx, muts, batch);
+            }
+            ready
         }
-        let (_, fx, muts) = view(data);
+    }
+
+    fn append(h: u32, fx: Vec<FxView<'_>>, muts: Muts<'_>, batch: &mut Vec<Mutation>) {
         let mut put = |t, k: &[u8], v: &[u8]| {
             let k = in_group(k, h);
             batch.push(match t {

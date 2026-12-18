@@ -167,7 +167,7 @@ fn admission_counts_the_whole_encoded_batch_but_replay_has_no_admission_limit() 
     assert_eq!(m.overlay[&key("a").data()].rev, 1);
     let e = Entry { rev: 1, data: Some(d.into()) };
     let mut rows = vec![];
-    apply_fn(0, &e, &mut rows);
+    assert!(m.try_apply(0, &e, &mut rows));
     m.lsm.borrow_mut().write(rows).unwrap();
     m.reset();
     assert!(m.lsm.borrow().get(&key("a").data()).unwrap().is_some());
@@ -186,7 +186,7 @@ fn finish_can_store_the_full_record_when_a_merge_would_exceed_the_bound() {
     assert!(size(&b).unwrap() > m.limit && b.fx[0].muts.iter().any(|x| x.0 == 2));
     let d = stage(&mut m, 4, Step::Finish { tx: 7, at: 3, keys }, vec![]);
     let mut rows = vec![];
-    apply_fn(0, &Entry { rev: 4, data: Some(d.into()) }, &mut rows);
+    assert!(m.try_apply(0, &Entry { rev: 4, data: Some(d.into()) }, &mut rows));
     let expected = obj::encode_record(&m.overlay[&k]);
     assert!(rows.iter().any(|r| matches!(r, Mutation::Put(key, v) if *key == k && *v == expected)));
     assert!(!rows.iter().any(|r| matches!(r, Mutation::Merge(..))));
@@ -276,23 +276,68 @@ async fn regrouped_finish_splits_at_the_same_decision_and_keeps_reply_order() {
 }
 
 #[test]
+fn last_row_gates_the_whole_commit_without_losing_speculation() {
+    use crate::repl::coord::Epoch;
+    use crate::repl::host;
+    let mut m = machine(MAX_EFFECT_BYTES);
+    let old = Epoch { e: 1, ranges: vec![(0, 0), (1 << 63, 1)] };
+    let new = Epoch { e: 2, ranges: vec![(0, 0)] };
+    let name = |g| {
+        (0..)
+            .map(|i| format!("k{i}"))
+            .find(|n| core::owner(&old.ranges, &key(n).data()) == g)
+            .unwrap()
+    };
+    let (local, moved) = (name(0), name(1));
+    let d = stage(&mut m, 5, Step::One, vec![create(&local, 0)]);
+    let mut b: Batch = repl::decode(&d).unwrap();
+    let lock = lock_key(&key(&moved).data());
+    b.e = new.e;
+    b.muts.push((1, lock.clone().into(), ByteBuf::new()));
+    let e = Entry { rev: 5, data: Some(repl::encode(&b)) };
+    m.reset();
+    m.apply(5, e.data.as_deref().unwrap()); // replay on a new leader
+    let mut rows = vec![Mutation::Delete(vec![42])];
+    assert!(!m.try_apply(0, &e, &mut rows)); // topology still behind
+    *m.topo.borrow_mut() = core::TopoV::new(vec![old, new], [0, 0]);
+    m.lsm.borrow_mut().write(vec![Mutation::Put(host::key(b'm', 1, &[]), vec![1])]).unwrap();
+    assert!(!m.try_apply(0, &e, &mut rows)); // last lock row still waiting for sibling
+    assert_eq!(rows.len(), 1);
+    m.committed(5);
+    assert_eq!(m.overlay[&key(&local).data()].rev, 5);
+    assert_eq!(m.rows[&lock], (5, None));
+    let seal = repl::encode(&(2u64, 4u64)).into();
+    m.lsm.borrow_mut().write(vec![Mutation::Put(core::seal_key(1), seal)]).unwrap();
+    assert!(m.try_apply(0, &e, &mut rows));
+    assert_eq!(rows.len(), 1 + b.fx[0].muts.len() + b.muts.len());
+    assert!(matches!(rows.last(), Some(Mutation::Delete(k)) if *k == lock));
+    rows.push(Mutation::Put(host::key(b'a', 0, &[]), repl::encode(&(1usize, 5u64)).into()));
+    m.lsm.borrow_mut().write(rows).unwrap();
+    m.committed(5);
+    assert!(m.overlay.is_empty() && m.rows.is_empty());
+}
+
+#[test]
 fn committed_decode_never_skips_a_bad_entry_or_publishes_its_prefix() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     let mut m = machine(MAX_EFFECT_BYTES);
     let mut rows = vec![];
     let none = Entry { rev: 1, data: None };
-    assert!(m.ready(&none));
-    apply_fn(0, &none, &mut rows);
+    assert!(m.try_apply(0, &none, &mut rows));
     let empty = repl::encode(&Batch { e: 0, fx: vec![], muts: vec![] });
     m.apply(1, &empty);
     assert!(events(&empty).is_empty());
-    apply_fn(0, &Entry { rev: 1, data: Some(empty) }, &mut rows);
+    assert!(m.try_apply(0, &Entry { rev: 1, data: Some(empty) }, &mut rows));
     assert!(rows.is_empty());
     let seal = core::seal_data(0, 2);
     assert!(events(&seal).is_empty());
     m.apply(2, &seal);
     assert_eq!(m.sealed, 2);
-    apply_fn(0, &Entry { rev: 2, data: Some(seal.clone().into()) }, &mut rows);
+    let entry = Entry { rev: 2, data: Some(seal.clone().into()) };
+    assert!(!m.try_apply(0, &entry, &mut rows));
+    assert!(rows.is_empty());
+    m.topo.borrow_mut().0.push(crate::repl::coord::Epoch { e: 2, ranges: vec![(0, 0)] });
+    assert!(m.try_apply(0, &entry, &mut rows));
     assert_eq!(rows.len(), 1);
     m.reset();
     let d = stage(&mut m, 3, Step::One, vec![create("a", 0), create("b", 0)]);
@@ -316,12 +361,11 @@ fn committed_decode_never_skips_a_bad_entry_or_publishes_its_prefix() {
     ] {
         let entry = Entry { rev: 3, data: Some(bytes.into()) };
         let data = entry.data.as_deref().unwrap();
-        assert!(catch_unwind(AssertUnwindSafe(|| m.ready(&entry))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| m.try_apply(0, &entry, &mut rows))).is_err());
         assert!(catch_unwind(AssertUnwindSafe(|| m.apply(3, data))).is_err());
         m.done = 3;
         assert!(catch_unwind(AssertUnwindSafe(|| m.apply(3, data))).is_err());
         m.done = 0;
-        assert!(catch_unwind(AssertUnwindSafe(|| apply_fn(0, &entry, &mut rows))).is_err());
         assert!(catch_unwind(|| events(data)).is_err());
         assert!(m.overlay.is_empty() && m.rows.is_empty());
         assert_eq!(rows.len(), 1);

@@ -1,9 +1,10 @@
 use super::*;
 use crate::api::Identity;
-use crate::node::machine::{self, Batch, Item, MOp, ObjMachine, Step};
+use crate::node::machine::{Batch, Item, MOp, ObjMachine, Step};
 use crate::obj::{self, Ctx, Key, Outcome};
 use crate::repl::coord::Epoch;
 use crate::repl::group::{Entry, Machine};
+use crate::repl::host::Apply;
 use crate::store::{Lsm, Options, SimDisk};
 use serde_json::{Value, json};
 
@@ -33,7 +34,7 @@ fn submit(op: Op, quota: Quota) -> Arc<Submit> {
     Arc::new(Submit { op, ctx: ctx(quota), exp: vec![] })
 }
 
-/// Apply speculatively only. The test can persist a prefix separately with `apply_fn`.
+/// Apply speculatively only. The test can persist a prefix separately with `try_apply`.
 fn stage(m: &mut ObjMachine, rev: u64, op: MOp) -> (Entry, Vec<Outcome>) {
     let (data, r) = m.eval(&op, rev);
     let outs = r.unwrap();
@@ -66,7 +67,7 @@ fn polls_only_advance_through_applied_and_rebase_on_lost_reply_or_reset() {
     assert!(!empty.full && empty.rows.is_empty());
     let apply = |m: &mut ObjMachine, e: &Entry| {
         let mut kv = vec![];
-        machine::apply_fn(0, e, &mut kv);
+        assert!(m.try_apply(0, e, &mut kv));
         let k = repl::host::key(b'a', 0, &[]);
         kv.push(crate::store::Mutation::Put(k, repl::encode(&(e.rev, e.rev)).into()));
         m.lsm.borrow_mut().write(kv).unwrap();
@@ -159,7 +160,7 @@ fn speculative_patch_reset_and_signed_split() {
 
     // Only the first create survived. A delete here would zero this group's counter.
     let mut kv = vec![];
-    machine::apply_fn(0, &first, &mut kv);
+    assert!(m.try_apply(0, &first, &mut kv));
     m.lsm.borrow_mut().write(kv).unwrap();
     m.reset();
     let del = op(Op::Delete { key: k, uid: None, rv: None });
