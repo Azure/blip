@@ -322,6 +322,18 @@ fn partition_only_filters_opted_in_cell_watches() {
 }
 
 #[test]
+fn object_names_have_one_length_limit_and_no_path_separators() {
+    assert!(valid_name("a-1.2b"));
+    assert!(valid_name(&"a".repeat(253)));
+    assert!(!valid_name(&"a".repeat(254)));
+    for name in [
+        "", ".a", "a.", "a..b", "a-.b", "a.-b", "A", "a_b", "a/b", "a:b",
+    ] {
+        assert!(!valid_name(name), "{name:?}");
+    }
+}
+
+#[test]
 fn partition_needs_a_valid_index_and_qualified_label() {
     assert!(WatchPartition::new(0, 0, None).is_err());
     assert!(WatchPartition::new(3, 3, None).is_err());

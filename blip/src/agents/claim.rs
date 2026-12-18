@@ -3,7 +3,7 @@
 use super::*;
 use ring::digest::{SHA256, digest};
 use serde::Serialize;
-use tenon_client::{Api, Object, Read};
+use tenon_client::{Api, Object, Read, valid_name};
 
 pub(super) struct Binding {
     pub path: String,
@@ -128,19 +128,6 @@ fn check_route(
     })
 }
 
-// All three guest route segments are Tenon names or UIDs. In particular a
-// private offer without a Sandbox name cannot be used for guest requests.
-fn segment(s: &str) -> bool {
-    s.len() <= 253
-        && s.split('.').all(|p| {
-            !p.is_empty()
-                && !p.starts_with('-')
-                && !p.ends_with('-')
-                && p.bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        })
-}
-
 fn validate(destination: &str, name: &str, attempt: &Value, claim: &Value) -> Result<Offer> {
     let spec = &attempt["spec"];
     let offer = Offer::deserialize(&spec["offer"])?;
@@ -153,9 +140,10 @@ fn validate(destination: &str, name: &str, attempt: &Value, claim: &Value) -> Re
         || spec["offer"] != json!(offer)
         || offer.destination != destination
         || offer.claim_name() != name
-        || !segment(&offer.origin)
-        || !segment(&offer.name)
-        || !segment(&offer.sandbox)
+        // The guest route requires all three segments, even the Sandbox name.
+        || !valid_name(&offer.origin)
+        || !valid_name(&offer.name)
+        || !valid_name(&offer.sandbox)
     {
         return Err("inactive attempt".into());
     }

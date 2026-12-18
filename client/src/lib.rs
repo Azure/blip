@@ -1497,15 +1497,7 @@ impl WatchPartition {
         let Some((prefix, name)) = key.split_once('/') else {
             return false;
         };
-        prefix.len() <= 253
-            && prefix.split('.').all(|label| {
-                !label.is_empty()
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-            })
+        valid_name(prefix)
             && name.len() <= 63
             && name.starts_with(|c: char| c.is_ascii_alphanumeric())
             && name.ends_with(|c: char| c.is_ascii_alphanumeric())
@@ -1907,6 +1899,19 @@ fn event<T: DeserializeOwned>(
 
 /// `(namespace, name)`; the namespace is "" for cluster-scoped objects.
 pub type Key = (String, String);
+
+/// A Tenon object name: lowercase, dot-separated labels, at most 253 bytes in total.
+pub fn valid_name(s: &str) -> bool {
+    s.len() <= 253
+        && s.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+}
 
 // A relist replaces only entries owned by that stream. None is the ordinary
 // platform or single-tenant stream; even cell 0 has its own cursor.

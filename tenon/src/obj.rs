@@ -24,6 +24,7 @@ use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+pub use tenon_client::valid_name;
 
 pub const MAX_OBJECT_SIZE: usize = 16 << 20;
 /// serde_json stops decoding at 127 nested containers. Objects are wrapped in list/transaction
@@ -2184,17 +2185,6 @@ fn bad(field: &str, value: &str, detail: &str) -> Value {
 
 const LABEL_KEY_MSG: &str = "must consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character";
 const LABEL_VALUE_MSG: &str = "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character";
-
-/// Lowercase RFC 1123 subdomain (k8s object names); keeps '/' out of keys.
-pub fn valid_name(s: &str) -> bool {
-    s.len() <= 253
-        && s.split('.').all(|p| {
-            !p.is_empty()
-                && !p.starts_with('-')
-                && !p.ends_with('-')
-                && p.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        })
-}
 
 fn valid_label_value(s: &str) -> bool {
     s.is_empty()

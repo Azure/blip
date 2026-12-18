@@ -55,6 +55,14 @@ async fn an_async_resume_gets_a_fresh_instruction_budget() {
 }
 
 #[test]
+fn url_keys_require_two_object_names() {
+    assert_eq!(url_key("team.1/a-b").unwrap(), ("team.1", "a-b"));
+    for key in ["a", "/a", "ns/", "ns/a/b", "../a", "tenant:ns/a", "ns/a?x"] {
+        assert!(url_key(key).is_err(), "{key}");
+    }
+}
+
+#[test]
 fn formats_and_parses_time() {
     for (t, s) in [
         (0, "1970-01-01T00:00:00Z"),

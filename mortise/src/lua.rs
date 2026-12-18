@@ -15,11 +15,11 @@ use mlua::{
     StdLib, Thread, Value as Lv, Variadic, VmState,
 };
 use serde_json::Value;
-use tenon_client::rfc3339;
 use tenon_client::{
-    Api, Client, Key, Meta,
+    Api, Client, Key, Meta, rfc3339,
     runtime::{ReadBatch, Tx, WatchSpec},
     stream::Read as RecordRead,
+    valid_name,
 };
 
 /// JSON nulls become nil, so absent and null fields read the same.
@@ -463,18 +463,8 @@ fn stream_req(
 
 // Unlike transaction keys, these components also appear in a URL path.
 pub(crate) fn url_key(k: &str) -> mlua::Result<(&str, &str)> {
-    let valid = |s: &str| {
-        s.len() <= 253
-            && s.split('.').all(|p| {
-                !p.is_empty()
-                    && !p.starts_with('-')
-                    && !p.ends_with('-')
-                    && p.bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            })
-    };
     k.split_once('/')
-        .filter(|(ns, name)| valid(ns) && valid(name))
+        .filter(|(ns, name)| valid_name(ns) && valid_name(name))
         .ok_or_else(|| mlua::Error::runtime("expected namespace/name"))
 }
 
