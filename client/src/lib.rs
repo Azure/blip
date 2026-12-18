@@ -1889,6 +1889,23 @@ struct View<T, I> {
     index: I,
 }
 
+impl<T, I: Index<T>> View<T, I> {
+    fn put(&mut self, key: Key, value: (Option<u32>, Arc<T>), tx: &mpsc::UnboundedSender<Key>) {
+        use std::collections::hash_map::Entry;
+        match self.objects.entry(key.clone()) {
+            Entry::Occupied(mut slot) => {
+                self.index.update(&key, Some(&slot.get().1), Some(&value.1));
+                slot.insert(value);
+            }
+            Entry::Vacant(slot) => {
+                self.index.update(&key, None, Some(&value.1));
+                slot.insert(value);
+            }
+        }
+        let _ = tx.send(key);
+    }
+}
+
 #[derive(Default)]
 struct Cursor {
     cell: Option<u32>,
@@ -2146,11 +2163,7 @@ impl<T: Resource, I: Index<T>> Informer<T, I> {
                 cursor.rv.clone_from(&m.resource_version);
                 let value = (cursor.cell, Arc::new(o));
                 live = self.cache.write().unwrap();
-                let View { objects, index } = &mut *live;
-                let old = objects.get(&key).map(|(_, o)| o.as_ref());
-                index.update(&key, old, Some(&value.1));
-                objects.insert(key.clone(), value);
-                let _ = tx.send(key);
+                live.put(key, value, tx);
             }
             Event::Deleted(m) => {
                 let key = (m.namespace, m.name);
@@ -2190,29 +2203,31 @@ impl<T: Resource, I: Index<T>> Informer<T, I> {
 
     // A cell can only evict its own keys. Notify once per removed or replayed key.
     fn replace(
-        View { objects, index }: &mut View<T, I>,
+        view: &mut View<T, I>,
         snapshot: Cache<T>,
         cursor: &Cursor,
         tx: &mpsc::UnboundedSender<Key>,
     ) {
         if cursor.published {
-            objects.retain(|key, (cell, old)| {
+            view.objects.retain(|key, (cell, old)| {
                 if *cell != cursor.cell || snapshot.contains_key(key) {
                     return true;
                 }
-                index.update(key, Some(old), None);
+                view.index.update(key, Some(old), None);
                 let _ = tx.send(key.clone());
                 false
             });
         }
-        for (key, (_, value)) in &snapshot {
-            index.update(key, objects.get(key).map(|(_, o)| o.as_ref()), Some(value));
-            let _ = tx.send(key.clone());
-        }
-        if objects.is_empty() {
-            *objects = snapshot;
+        if view.objects.is_empty() {
+            for (key, (_, value)) in &snapshot {
+                view.index.update(key, None, Some(value));
+                let _ = tx.send(key.clone());
+            }
+            view.objects = snapshot;
         } else {
-            objects.extend(snapshot);
+            for (key, value) in snapshot {
+                view.put(key, value, tx);
+            }
         }
     }
 }
