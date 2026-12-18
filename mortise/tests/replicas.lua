@@ -55,6 +55,9 @@ local function start(limit, quota, projection)
     monotonic = function() return clock end, now = function() return clock end, time = tonumber,
     plain_find = function(s, p) return s:find(p, 1, true) end}, {__index = _G})
   function e.log(_, _, err) e.errors[#e.errors + 1] = tostring(err) end
+  function e.request_status(err)
+    if type(err) == "table" then return err.code, err.reason end
+  end
   if projection then
     -- Journal rows are values, restored in key order into a new Lua heap.
     local function copy(v)
@@ -481,7 +484,10 @@ do
   assert(e.box("a"))
   e.read = function() error("403 Forbidden: unknown tenant") end
   e.run(10)
-  assert(not e.box("a") and #e.errors == 1)
+  assert(e.box("a") and #e.errors >= 2)
+  e.read = function() error({code = 403, reason = "TenantGone"}) end
+  e.run(60)
+  assert(not e.box("a"))
 end
 
 do

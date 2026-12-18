@@ -268,7 +268,8 @@ local function gone(tenant, b)
   local tx = begin(tenant)
   local ok, c = pcall(tx.get, tx, CTRL, b.owner)
   if ok then return not live(c) or c.metadata.uid ~= b.group.uid end
-  if plain_find(tostring(c), "403 Forbidden: unknown tenant") then return true end
+  local code, reason = request_status(c)
+  if code == 403 and reason == "TenantGone" then return true end
   error(c)
 end
 

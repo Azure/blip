@@ -35,6 +35,15 @@ pub fn install(lua: &Lua, client: Client, watches: &[WatchSpec], serving: bool) 
     };
     let open = scope.clone();
     let begin = lua.create_function(move |_, uid: String| Ok(open(uid)))?;
+    // A failed read still raises, so scripts cannot mistake it for an absent
+    // object. Only errors originating in the client carry a request status.
+    let status = lua.create_function(|_, value: Lv| {
+        let error = value
+            .as_error()
+            .and_then(|e| e.downcast_ref::<tenon_client::Error>());
+        Ok((error.map(|e| e.code), error.map(|e| e.reason.clone())))
+    })?;
+    lua.globals().set("request_status", status)?;
     crate::fleet::register(lua, || {
         begin.call::<()>("")?;
         // Appends are independent writes, never part of an object transaction.
@@ -102,8 +111,11 @@ impl Scoped {
         gets: &[(Api<Object>, Key)],
         stream: Option<(usize, tenon_client::stream::Read)>,
     ) -> Result<MultiValue> {
-        let reads = gets.iter().map(|(api, k)| Read::get(api, k));
-        let rows = self.tx.reads(reads).await.map_err(Error::runtime)?;
+        fn get((api, key): &(Api<Object>, Key)) -> Read<'_> {
+            Read::get(api, key)
+        }
+        let reads = gets.iter().map(get);
+        let rows = self.tx.reads(reads).await.map_err(Error::external)?;
         let mut values = MultiValue::with_capacity(rows.len());
         for (i, row) in rows.iter().enumerate() {
             if let Some((at, read)) = &stream
@@ -177,7 +189,7 @@ impl UserData for Scoped {
                     .tx
                     .list(&api, &index, values)
                     .await
-                    .map_err(Error::runtime)?;
+                    .map_err(Error::external)?;
                 lua.to_value_with(&items, OPTS)
             },
         );

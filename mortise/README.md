@@ -332,6 +332,10 @@ This changes the Lua API:
   `{watch, key}` pairs and at most one stream item. `tx:commit()` returns
   `true` or `false, code` and consumes the transaction. Record intent before
   crossing tenants: each commit stands on its own.
+- A failed object read raises an error. After `pcall`, `request_status(err)`
+  returns its HTTP code and reason, or `nil, nil` for a non-request error.
+  Only `403, "TenantGone"` confirms a missing tenant registration. Retry an
+  ambiguous failure rather than retiring resources based on its message.
 - `append(tenantUID, watch, key, batch)` is a separate write. Use a passive
   stream watch and `create` on `tenonstreams/records`. Pass `uid`, `records`
   with raw string payloads and [retry fields](../docs/api/tenon.io/v1/TenonStream.md#append).

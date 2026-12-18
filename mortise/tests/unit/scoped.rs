@@ -5,6 +5,48 @@ use tenon_client::Config;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test]
+async fn only_client_read_failures_have_a_status() {
+    use bytes::Bytes;
+    use http_body_util::Full;
+    use hyper::Response;
+
+    let (_, client, mut calls) = crate::peer::peer().await;
+    let (lua, _) = Script::sandbox("test", 1 << 20, Duration::from_secs(2)).unwrap();
+    let watches = serde_json::from_str::<Vec<WatchSpec>>(
+        r#"[{"name":"a","apiVersion":"test/v1","resource":"objects"}]"#,
+    )
+    .unwrap();
+    install(&lua, client, &watches, false).unwrap();
+    let script = lua.load(
+        r#"
+        local t = begin('t')
+        local ok, err = pcall(t.get, t, 'a', 'ns/key')
+        assert(not ok and request_status(tostring(err)) == nil)
+        local code, reason = request_status(err)
+        assert(code == 403 and reason == 'TenantGone')
+    "#,
+    );
+    let api = async {
+        let (_, reply) = calls.recv().await.unwrap();
+        let body = br#"{"kind":"Status","status":"Failure","code":403,"reason":"TenantGone"}"#;
+        reply
+            .send(
+                Response::builder()
+                    .status(403)
+                    .body(Full::new(Bytes::from_static(body)))
+                    .unwrap(),
+            )
+            .unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(script.exec_async(), api).0.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
 async fn stream_read_conditions_the_checkpoint_on_the_object_only() {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
