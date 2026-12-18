@@ -246,6 +246,21 @@ pub fn state(uid: &str) -> String {
     format!("snapshot-{uid}")
 }
 
+/// Freeze a materialized Volume into a replica or striped seed. The caller
+/// checks the pinned source and invalidates any seed-specific sidecars first.
+pub(crate) fn capture_local(thin: &Thin, name: &str, from: &str, d: &Dev) -> Result<(), String> {
+    let new = format!("{name}.new");
+    let start = std::time::Instant::now();
+    thin.create(&new, d, Some(from))?;
+    thin.rename(&new, name)?;
+    tenon_client::metrics::observe(
+        "blip_snapshot_capture_duration_seconds",
+        "",
+        start.elapsed(),
+    );
+    Ok(())
+}
+
 /// The Snapshots that `s` descends from, nearest first.
 pub fn ancestors(s: &Snapshot) -> Vec<String> {
     let a = s.status["ancestors"].as_array().into_iter().flatten();
@@ -604,15 +619,7 @@ impl Reconciler for Snapshots {
                             &format!("waiting for volume {what}"),
                         ));
                     };
-                    let new = format!("{st}.new");
-                    let start = std::time::Instant::now();
-                    thin.create(&new, &d, Some(&vst))?;
-                    thin.rename(&new, &st)?;
-                    tenon_client::metrics::observe(
-                        "blip_snapshot_capture_duration_seconds",
-                        "",
-                        start.elapsed(),
-                    );
+                    capture_local(thin, &st, &vst, &d)?;
                     Ok(entry(&node, "Pending", ""))
                 })
                 .await;
