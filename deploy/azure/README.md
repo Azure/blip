@@ -58,6 +58,24 @@ contains the installers, including systemd templates, Blip storage scripts and
 udev rules. The release records install digests separately from executable
 hashes so the latter still match the running processes.
 
+### Upgrading an existing fleet
+
+Start from a Ready `AzureControlPlane/default` with `ComponentRelease`,
+`ComponentPool` and `ComponentInstance` resources. These objects carry the
+identities and operation sequence needed to resume a rollout. The earlier
+`AzureRelease` / `AzureVMPool` model has no compatible in-place upgrade. Use
+a fresh target for that generation and migrate workloads before retiring it.
+
+For the first upgrade, use a platform administrator. The release refreshes
+platform scripts, including each Blip scheduler shard, while retaining the
+installed shard layout, execution tenant UID, guest image and replica limits.
+Finish or recover an outstanding operation before selecting a release. A retry
+after a partial update reuses the immutable candidate. During the upgrade,
+read the provider lifecycle from `AzureVM.status.phase`. The instance records
+the binding UID and continuous health window; the pool reports how many
+instances have passed the readiness delay. Existing pool schemas remain usable:
+the rollout controller also enforces the bounds below.
+
 ```sh
 export PATH="$PWD/deploy/azure/.local/venv/bin:$PATH"
 tool=deploy/azure/tenon-azure
@@ -124,11 +142,13 @@ Then [grant access](access.md) through Entra or Kubernetes aggregation.
 ## Manage pools
 
 Each [ComponentPool](../../docs/api/deploy.tenon.io/v1alpha1/ComponentPool.md)
-counts **all** serving instances of one component. Tenon and Mortise each need
-at least three. Each Mortise instance runs an Azure executor. Blip requires
-three hosts for striped images; omit Blip and guest settings for a control-only
+counts **all** serving instances of one component. Use 3–996 Tenon nodes and
+3–64 Mortise workers. Each Mortise instance runs an Azure executor. Blip requires
+3–999 hosts for striped images; omit Blip and guest settings for a control-only
 cluster. `BLIP_CAPACITY` reserves logical fabric allocations for later growth;
-setup adds one more for replacement. Allocations and tenant network slices can
+setup adds one more for replacement. Keep the desired count and autoscaling
+maximum plus `maxSurge` within `AzureControlPlane.spec.blipCapacity`.
+Allocations and tenant network slices can
 outlive many physical machines.
 
 ```sh
@@ -142,7 +162,8 @@ with a renewable lease. The result is consumed only for that instance, VM and
 operation sequence. An instance becomes available after continuous fresh health
 for `minReadySeconds` (15 by default, doubled for the first replacement).
 New work starts as soon as space opens in the cluster-wide `strategy.maxParallel`
-window (default 8). Each pool defaults to `maxSurge: 1`, `maxUnavailable: 0`.
+window (default 8). Each pool defaults to `maxSurge: 1`. Omit the obsolete
+`maxUnavailable` field: withdrawals must preserve the desired serving count.
 Surge requires spare quota. A full pool keeps serving while a new machine joins.
 
 * Tenon serializes disruptive membership changes. Voter identities 1–3 are

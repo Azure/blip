@@ -1,4 +1,4 @@
-.PHONY: help build build-control check test venv guest-assets status bootstrap release
+.PHONY: help build build-control check test venv guest-assets status bootstrap release workload-controllers
 .DEFAULT_GOAL := help
 controller_deploy := manifests
 libs_rollout := controllers/lib/azure.lua
@@ -21,8 +21,12 @@ bootstrap: venv controllers
 	$(cli) bootstrap --config "$(CONFIG)"
 
 release: WAIT = 45m
-release: venv controllers
+release: venv controllers workload-controllers
 	$(cli) release --config "$(CONFIG)" --timeout "$(WAIT)" $(if $(DRY_RUN),--dry-run)
+
+workload-controllers:
+	$(MAKE) -C ../../blip controllers
+	$(MAKE) -C ../../mortise controllers
 
 dependencies := asn1crypto==1.5.1 cryptography==46.0.5 PyYAML==6.0.3
 venv:
