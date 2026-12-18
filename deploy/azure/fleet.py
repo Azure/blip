@@ -144,16 +144,19 @@ def grant_drain(k, hosts):
         grants.append(fabric.resource('TenonRole', key, rules=rules))
         grants.append(fabric.resource('TenonRoleBinding', key, roleRef={'name': key}, subjects=subjects))
 
+    # kubectl throttles named reads beyond its burst of ten per resource.
+    # Each host needs one role and one binding. Keep four batches in flight,
+    # as in host registration, to cover the round trips within a batch.
+    batch = 2 * 10
+
     def grant(start):
         controller = fabric.get(k, 'tenonrolebindings', 'azurevm-controller')
         fabric.require(controller and controller['roleRef']['name'] == 'azurevm-controller'
                        and controller['subjects'] == subjects, 'unexpected Azure controller binding')
-        fabric.ensure(k, grants[start:start + 100])
+        fabric.ensure(k, grants[start:start + batch])
 
-    # kubectl still makes individual API requests within a batch. Keep the
-    # same concurrency as host registration for high-latency deployments.
     with ThreadPoolExecutor(max_workers=4) as workers:
-        list(workers.map(grant, range(0, len(grants), 100)))
+        list(workers.map(grant, range(0, len(grants), batch)))
 
 
 def install(k, delegated, config):
