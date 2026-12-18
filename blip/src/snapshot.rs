@@ -8,11 +8,11 @@
 //! Each host keeps its own entry in `status.hosts`; the host that made the Snapshot also writes
 //! what all copies share, such as its size, format and ancestors.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -519,12 +519,12 @@ impl Snapshots {
             .collect()
     }
 
-    /// A Snapshot in namespace `ns` that this host has, as (uid, state).
-    fn have(&self, ns: &str, name: &str) -> Option<(Arc<Snapshot>, String)> {
+    /// A Snapshot in namespace `ns` that this host has.
+    fn have(&self, ns: &str, name: &str) -> Option<Arc<Snapshot>> {
         let s = self.snapshots.get(&(ns.to_string(), name.to_string()))?;
         let st = state(&s.metadata.uid);
         let d = self.thin.checked(&st).ok()??;
-        self.thin.verified(&d.pool).then_some((s, st))
+        self.thin.verified(&d.pool).then_some(s)
     }
 }
 
@@ -737,30 +737,49 @@ impl Snapshots {
     /// `made` it also writes what all copies share.
     async fn share(&self, s: &Snapshot, made: bool) -> Result<Value, String> {
         let (m, node) = (&s.metadata, &self.node);
-        let hosts = s.status["hosts"].as_object().cloned().unwrap_or_default();
-        // Readers announce the ancestor they have; a map of what differs from it is exported.
+        let hosts = &s.status["hosts"];
+        // Resolve each requested name once. The UID, never this name or the
+        // reader's identity, selects the disk to validate under the pool lock.
+        let mut bases = BTreeMap::new();
         let mut readers = vec![];
-        for (h, e) in &hosts {
-            let public = self
-                .host(h)
-                .map(|h| h.status["storage"]["publicKey"].clone());
-            let public = public.and_then(|p| p.as_str().map(String::from));
+        for (h, e) in hosts.as_object().into_iter().flatten() {
             if h == node || !requesting_export(e, node) {
                 continue;
             }
-            let Some(public) = public.filter(|p| !p.is_empty()) else {
+            let Some(host) = self.host(h) else { continue };
+            let Some(public) = host.status["storage"]["publicKey"]
+                .as_str()
+                .filter(|p| !p.is_empty())
+            else {
                 continue;
             };
-            let name = e["base"].as_str().unwrap_or_default().to_string();
-            let base = self.have(&m.namespace, &name);
-            let base = base.map(|(b, st)| (b.metadata.uid.clone(), st));
-            readers.push((h.clone(), public, base, name));
+            let name = e["base"].as_str().unwrap_or_default();
+            let base = bases.entry(name).or_insert_with(|| {
+                if name.is_empty() {
+                    return None;
+                }
+                self.snapshots
+                    .get(&(m.namespace.clone(), name.to_owned()))
+                    .map(|b| b.metadata.uid.clone())
+            });
+            readers.push(ReplicaReader {
+                host: h.clone(),
+                public: public.into(),
+                name: name.into(),
+                base: base.clone(),
+            });
         }
         let uid = m.uid.clone();
-        let own = hosts.get(node).cloned().unwrap_or_default();
+        let own = &hosts[node];
         let mine = own["keys"].clone();
-        let (spec, keyed) = (s.spec.clone(), readers.iter());
-        let keyed: Vec<_> = keyed.map(|(h, p, ..)| (h.clone(), p.clone())).collect();
+        let mut status = entry(node, "Ready", "");
+        let e = &mut status["hosts"][node];
+        e["copied"] = 100.into();
+        // A copy keeps saying where it came from.
+        if !made {
+            (e["from"], e["base"]) = (own["from"].clone(), own["base"].clone());
+        }
+        let image = !s.spec.image.is_empty();
         let node = node.clone();
         let pools = self.pools();
         blocking(&self.thin, move |thin| {
@@ -769,42 +788,34 @@ impl Snapshots {
             if !pools.contains(&d.pool) || !Path::new(&pool::device(&d.pool)).exists() {
                 return Ok(entry(&node, "Pending", "waiting for the disk pool"));
             }
-            // An export to this node belongs to another agent sharing this kernel.
-            let (mut keep, mut files, mut exports) = (vec![node.clone()], vec![], vec![]);
+            let dm = format!("blip-{uid}");
             if !readers.is_empty() {
-                thin.activate(&format!("blip-{uid}"), &st)?;
+                thin.activate_checked(&dm, &st, &d)?;
             }
-            for (h, public, base, name) in &readers {
-                let file = map(thin, &uid, &d, h, base.as_ref())?;
-                let dev = thin::path(&format!("blip-{uid}"));
-                nvme::export(thin, &uid, h, public, &dev, &file)?;
-                files.push(file);
-                keep.push(h.clone());
-                exports.push(json!({"host": h, "base": name}));
-            }
-            nvme::unexport(&uid, &keep)?;
-            maps(thin, &uid, &files);
-            if readers.is_empty() {
-                thin::deactivate(&format!("blip-{uid}"))?;
-            }
-            let mut status = entry(&node, "Ready", "");
+            let dev = thin::path(&dm);
             let e = &mut status["hosts"][&node];
-            e["copied"] = 100.into();
-            // A copy keeps saying where it came from.
-            if !made {
-                (e["from"], e["base"]) = (own["from"].clone(), own["base"].clone());
+            e["exports"] = export_replicas(
+                thin,
+                &uid,
+                &d,
+                &node,
+                &readers,
+                |r, file| nvme::export(thin, &uid, &r.host, &r.public, &dev, file),
+                |keep| nvme::unexport(&uid, keep),
+            )?;
+            if readers.is_empty() {
+                thin::deactivate(&dm)?;
             }
-            e["exports"] = (!exports.is_empty()).then_some(exports).into();
+            let keyed: Vec<_> = readers.into_iter().map(|r| (r.host, r.public)).collect();
             e["keys"] = crypt::keys(&d.key, &keyed, &mine);
             if made {
                 let f = &d.format;
-                let image = !spec.image.is_empty();
                 status["origin"] = node.clone().into();
                 status["sizeGiB"] = d.gib.into();
                 status["encrypted"] = f.encrypted.into();
                 status["integrity"] = f.integrity.clone().into();
                 status["digest"] = image.then(|| d.info.clone()).into();
-                let (parent, ancestors) = if !spec.volume.is_empty() {
+                let (parent, ancestors) = if !image {
                     lineage(&d.info)
                 } else {
                     (None, vec![])
@@ -844,8 +855,8 @@ impl Snapshots {
                 continue;
             };
             let base = ancestors.iter().position(|a| {
-                let b = self.have(&m.namespace, a);
-                b.is_some_and(|(b, _)| b.status["hosts"][h]["phase"] == "Ready")
+                self.have(&m.namespace, a)
+                    .is_some_and(|b| b.status["hosts"][h]["phase"] == "Ready")
             });
             let rank = (
                 priority,
@@ -887,7 +898,7 @@ impl Snapshots {
         };
         let base = self
             .have(&m.namespace, &base)
-            .map(|(b, _)| b.metadata.uid.clone());
+            .map(|b| b.metadata.uid.clone());
         let mut fresh = Dev {
             gib,
             format,
@@ -927,29 +938,130 @@ fn compatible_base(base: &Dev, target: &Dev) -> bool {
 }
 
 const MAP_HEADER: &str = "blip-map 1\nblock 128\nbase ";
+const MAX_REPLICA_MAP: u64 = 1 << 30;
 pub(crate) const BLOCK: u64 = 128 * 512;
 
-/// Writes the map of the blocks of Snapshot `uid`, stored as `d`, that `reader` must copy:
-/// those that differ from its `base`, given as (uid, state), else all. Returns its path.
+struct ReplicaReader {
+    host: String,
+    public: String,
+    name: String,         // Requested ancestor name, echoed even on a full fallback.
+    base: Option<String>, // Local incarnation of that name, if any.
+}
+
+fn export_replicas(
+    thin: &Thin,
+    uid: &str,
+    d: &Dev,
+    node: &str,
+    readers: &[ReplicaReader],
+    mut export: impl FnMut(&ReplicaReader, &Path) -> Result<(), String>,
+    unexport: impl FnOnce(&[String]) -> Result<(), String>,
+) -> Result<Value, String> {
+    use std::collections::btree_map::Entry;
+
+    // An export to this node belongs to another agent sharing this kernel.
+    let mut keep = vec![node.to_owned()];
+    let mut exports = vec![];
+    // Only paths live across readers, and only for this pass. A later pass
+    // must revalidate both devices even when the requested name is unchanged.
+    let mut files = BTreeMap::new();
+    for r in readers {
+        let base = r.base.as_deref();
+        let file = match files.entry(base) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(transfer_map(thin, uid, d, base, MapScope::Replica)?),
+        };
+        export(r, file)?;
+        keep.push(r.host.clone());
+        exports.push(json!({"host": r.host, "base": r.name}));
+    }
+    // Retire namespaces before unlinking files. A failed pass may still have
+    // live readers of the previous descriptions; retry cleanup on success.
+    unexport(&keep)?;
+    maps(thin, uid, files.values());
+    Ok((!exports.is_empty()).then_some(exports).into())
+}
+
+enum MapScope<'a> {
+    Replica,
+    // Striped seeds and shards have an explicit invalidation fence.
+    Named(&'a str),
+}
+
 pub(crate) fn map(
     thin: &Thin,
     uid: &str,
     d: &Dev,
-    reader: &str,
+    scope: &str,
     base: Option<&(String, String)>,
+) -> Result<PathBuf, String> {
+    let base = base
+        .filter(|(u, st)| state(u) == *st)
+        .map(|(u, _)| u.as_str());
+    transfer_map(thin, uid, d, base, MapScope::Named(scope))
+}
+
+// A thin id can be recycled, even with an identical device record. Bind
+// the cache to the published state files as well as the exact raw geometry,
+// format and key. Neither key material nor reader names enter the path.
+fn replica_file(
+    thin: &Thin,
+    uid: &str,
+    d: &Dev,
+    base: Option<(&str, &Dev)>,
+) -> Result<String, String> {
+    use ring::digest::{Context, SHA256};
+
+    let mut hash = Context::new(&SHA256);
+    hash.update(MAP_HEADER.as_bytes());
+    for (id, dev) in std::iter::once((uid, d)).chain(base) {
+        let file = thin.dir.join(state(id));
+        let meta = fs::symlink_metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        hash.update(id.as_bytes());
+        hash.update(&[0]);
+        hash.update(dev.record().as_bytes());
+        hash.update(&[0]);
+        hash.update(&meta.ino().to_le_bytes());
+        hash.update(&meta.ctime().to_le_bytes());
+        hash.update(&meta.ctime_nsec().to_le_bytes());
+    }
+    Ok(format!(
+        "{uid}-{}.v3.map",
+        crate::hex(hash.finish().as_ref())
+    ))
+}
+
+fn transfer_map(
+    thin: &Thin,
+    uid: &str,
+    d: &Dev,
+    base: Option<&str>,
+    scope: MapScope<'_>,
 ) -> Result<PathBuf, String> {
     // Keep deletion from recycling the base's thin id between lookup and
     // thin_delta. Only a base in this pool can share blocks with the child.
     let lock = thin::dm_lock(&d.pool);
     let guard = lock.lock().unwrap();
     let base = base
-        .and_then(|(u, st)| Some((u, thin.checked(st).ok()??)))
-        .filter(|(_, b)| b.pool == d.pool && compatible_base(b, d));
+        .filter(|&u| {
+            u != uid
+                && !matches!(u, "" | "full")
+                && u.len() < 64
+                && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        .and_then(|u| Some((u, thin.checked(&state(u)).ok()??)))
+        .filter(|(_, b)| b.pool == d.pool && b.id != d.id && compatible_base(b, d));
     let dir = thin.dir.join("export");
-    let name = base.as_ref().map_or("full", |(u, _)| u.as_str());
-    // Earlier caches could contain silently shortened dumps with a valid terminator.
-    let file = dir.join(format!("{uid}-{reader}-{name}.v2.map"));
-    if file.exists() {
+    let name = base.as_ref().map_or("full", |(u, _)| *u);
+    let file = dir.join(match scope {
+        MapScope::Named(scope) => format!("{uid}-{scope}-{name}.v2.map"),
+        MapScope::Replica => replica_file(thin, uid, d, base.as_ref().map(|(u, b)| (*u, b)))?,
+    });
+    if fs::symlink_metadata(&file).is_ok_and(|m| {
+        m.is_file()
+            && (matches!(scope, MapScope::Named(_))
+                || (4096..=MAX_REPLICA_MAP).contains(&m.len()) && m.len().is_multiple_of(4096))
+    }) {
         return Ok(file);
     }
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -975,8 +1087,12 @@ pub(crate) fn map(
     let tmp = out.into_inner().map_err(|e| error(e.into_error()))?;
     // A file namespace is read in whole 4 KiB blocks.
     let out = tmp.as_file();
-    let len = out.metadata().map_err(error)?.len();
-    out.set_len(len.next_multiple_of(4096)).map_err(error)?;
+    let len = out.metadata().map_err(error)?.len().next_multiple_of(4096);
+    // Do not retain or advertise a description a replica can never accept.
+    if matches!(scope, MapScope::Replica) && len > MAX_REPLICA_MAP {
+        return Err("snapshot map too large".into());
+    }
+    out.set_len(len).map_err(error)?;
     out.sync_data().map_err(error)?;
     tmp.persist(&file).map_err(|e| error(e.error))?;
     Ok(file)
@@ -1129,17 +1245,15 @@ pub(crate) fn all_ranges(
 }
 
 /// Removes the maps of Snapshot `uid` but those in `keep`.
-pub(crate) fn maps(thin: &Thin, uid: &str, keep: &[PathBuf]) {
+pub(crate) fn maps<'a>(thin: &Thin, uid: &str, keep: impl IntoIterator<Item = &'a PathBuf>) {
+    let prefix = format!("{uid}-");
+    let keep: HashSet<_> = keep.into_iter().collect();
     let files = fs::read_dir(thin.dir.join("export"))
         .into_iter()
         .flatten()
         .flatten();
     for f in files {
-        if f.file_name()
-            .to_string_lossy()
-            .starts_with(&format!("{uid}-"))
-            && !keep.contains(&f.path())
-        {
+        if f.file_name().to_string_lossy().starts_with(&prefix) && !keep.contains(&f.path()) {
             let _ = fs::remove_file(f.path());
         }
     }
@@ -1230,7 +1344,7 @@ fn copy_map(
     let blocks = sectors.checked_mul(512).ok_or(io::ErrorKind::InvalidData)? / BLOCK;
     let mut runs: Vec<Run> = Vec::new();
     // Preserve the replica map size bound without treating the limit as EOF.
-    let mut input = input.take((1 << 30) + 1);
+    let mut input = input.take(MAX_REPLICA_MAP + 1);
     let base = read_map(&mut input, blocks, expected, |op, at, len| {
         let (at, len) = (at * BLOCK, len * BLOCK);
         if let Some((prev, start, n)) = runs.last_mut()
@@ -1648,3 +1762,7 @@ fn extract(input: Stdio, dir: &Path, job: &Job) -> Result<(), String> {
 #[cfg(test)]
 #[path = "../tests/unit/snapshot.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/snapshot_transfer.rs"]
+mod transfer;
