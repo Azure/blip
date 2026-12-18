@@ -49,7 +49,7 @@ fn cancelling_a_continuation_keeps_completed_reads_as_write_guards() {
 #[tokio::test(start_paused = true)]
 async fn a_kick_before_the_delete_watch_retries_only_unreleased_versions() {
     use crate::Object;
-    let inf = Arc::new(Informer::new(false));
+    let inf = Arc::new(Informer::new(false, ()));
     inf.pending.send_replace(0);
     let (events, rx) = mpsc::unbounded_channel();
     let cache = Cached::new(inf.clone(), rx);
@@ -64,6 +64,7 @@ async fn a_kick_before_the_delete_watch_retries_only_unreleased_versions() {
         inf.cache
             .write()
             .unwrap()
+            .objects
             .insert(key.clone(), (None, Arc::new(obj)));
         key
     };
@@ -107,7 +108,7 @@ async fn a_kick_before_the_delete_watch_retries_only_unreleased_versions() {
 #[tokio::test(start_paused = true)]
 async fn dependency_change_during_reconcile_requeues_only_its_consumer() {
     use crate::Object;
-    let inf = Arc::new(Informer::new(false));
+    let inf = Arc::new(Informer::new(false, ()));
     inf.pending.send_replace(0);
     let (events, rx) = mpsc::unbounded_channel();
     let mut cache = Cached::new(inf.clone(), rx);
@@ -129,6 +130,7 @@ async fn dependency_change_during_reconcile_requeues_only_its_consumer() {
         inf.cache
             .write()
             .unwrap()
+            .objects
             .insert((String::new(), name.into()), (None, Arc::new(obj)));
     }
     events.send(key.clone()).unwrap();

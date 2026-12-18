@@ -4,7 +4,8 @@ use crate::queue::{Done, WorkQueue};
 use crate::runtime::{Effects, Failure, Msg, Program, Runtime, Start, Step};
 use crate::transaction::{WatchSpec, key_of, split};
 use crate::{
-    Api, Client, Election, Error, Informer, Key, MERGE_PATCH, Meta, Resource, Result, Transaction,
+    Api, Client, Election, Error, Index, Informer, Key, MERGE_PATCH, Meta, Resource, Result,
+    Transaction,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -349,11 +350,11 @@ where
     }
 }
 
-type OnChange = Box<dyn Fn(&Key) + Send + Sync>;
+type OnChange = Box<dyn FnMut(&Key) + Send + Sync>;
 
 /// A full-object watch for reconciling external state. The cache starts filling immediately.
-pub struct Cached<T: Resource> {
-    pub inf: Arc<Informer<T>>,
+pub struct Cached<T: Resource, I = ()> {
+    pub inf: Arc<Informer<T, I>>,
     pub kick: Arc<Notify>,
     rx: mpsc::UnboundedReceiver<Key>,
     on_change: Option<OnChange>,
@@ -363,14 +364,23 @@ pub struct Cached<T: Resource> {
 impl Controller<'_> {
     /// Watch matching objects across all namespaces, before starting any workers.
     pub fn cached<T: Resource>(api: &Api<T>, selector: &str) -> Cached<T> {
+        Self::indexed(api, selector, ())
+    }
+
+    /// Start a cached controller with an initially empty secondary index.
+    pub fn indexed<T: Resource, I: Index<T>>(
+        api: &Api<T>,
+        selector: &str,
+        index: I,
+    ) -> Cached<T, I> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let inf = Informer::start(api.clone(), "", selector, tx);
+        let inf = Informer::indexed(api.clone(), "", selector, tx, index);
         Cached::new(inf, rx)
     }
 }
 
-impl<T: Resource> Cached<T> {
-    fn new(inf: Arc<Informer<T>>, rx: mpsc::UnboundedReceiver<Key>) -> Self {
+impl<T: Resource, I: Index<T>> Cached<T, I> {
+    fn new(inf: Arc<Informer<T, I>>, rx: mpsc::UnboundedReceiver<Key>) -> Self {
         Self {
             inf,
             kick: Arc::default(),
@@ -381,13 +391,13 @@ impl<T: Resource> Cached<T> {
     }
 
     /// Forward each watch event (including removal) to a keyed dependent.
-    pub fn on_change(&mut self, f: impl Fn(&Key) + Send + Sync + 'static) {
+    pub fn on_change(&mut self, f: impl FnMut(&Key) + Send + Sync + 'static) {
         self.on_change = Some(Box::new(f));
     }
 
     /// Queue a known key without scanning the cache. Workers look up the
     /// current object when they take the key, just as for a watch event.
-    pub fn kick_key(&self) -> impl Fn(&Key) + use<T> {
+    pub fn kick_key(&self) -> impl Fn(&Key) + use<T, I> {
         let tx = self.targeted.0.clone();
         move |key| {
             let _ = tx.send(key.clone());
@@ -397,11 +407,11 @@ impl<T: Resource> Cached<T> {
     /// Queue only objects referencing a changed dependency. Match against the current
     /// cache: if a new reference arrives after this scan, its own watch event queues it.
     /// The predicate runs under the cache read lock and must not access the cache.
-    pub fn kick_matching(&self, matches: fn(&T, &Key) -> bool) -> impl Fn(&Key) + use<T> {
+    pub fn kick_matching(&self, matches: fn(&T, &Key) -> bool) -> impl Fn(&Key) + use<T, I> {
         let inf = self.inf.clone();
         let kick = self.kick_key();
         move |dependency| {
-            for (key, (_, obj)) in inf.cache.read().unwrap().iter() {
+            for (key, (_, obj)) in &inf.cache.read().unwrap().objects {
                 if matches(obj, dependency) {
                     kick(key);
                 }
@@ -486,7 +496,7 @@ impl<T: Resource> Cached<T> {
             let keys = tokio::select! {
                 k = self.rx.recv() => {
                     let Some(k) = k else { return };
-                    if let Some(f) = &self.on_change { f(&k); }
+                    if let Some(f) = &mut self.on_change { f(&k); }
                     for d in &dependents { d.notify_one(); }
                     vec![k]
                 }

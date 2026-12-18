@@ -57,6 +57,38 @@ fn transient_retries_back_off_without_shortening_server_delays() {
     }
 }
 
+#[derive(Default)]
+struct ByVersion(HashMap<String, Key>);
+
+impl Index<Object> for ByVersion {
+    fn update(&mut self, key: &Key, old: Option<&Object>, new: Option<&Object>) {
+        if let Some(o) = old {
+            assert_eq!(
+                self.0.remove(&o.metadata.resource_version).as_ref(),
+                Some(key)
+            );
+        }
+        if let Some(o) = new {
+            assert!(
+                self.0
+                    .insert(o.metadata.resource_version.clone(), key.clone())
+                    .is_none()
+            );
+        }
+    }
+}
+
+fn check_index(inf: &Informer<Object, ByVersion>) {
+    let objects = inf.values();
+    inf.lookup(|by_version, get| {
+        assert_eq!(by_version.0.len(), objects.len());
+        for o in objects {
+            let key = &by_version.0[&o.metadata.resource_version];
+            assert!(Arc::ptr_eq(&o, &get(key).unwrap()));
+        }
+    });
+}
+
 #[test]
 fn informer_reconnects_at_every_combination_of_event_boundaries() {
     let meta = |name: &str, rv: &str| Meta {
@@ -89,7 +121,7 @@ fn informer_reconnects_at_every_combination_of_event_boundaries() {
         ]
     };
     for cuts in 0..1 << (trace().len() - 1) {
-        let inf = Informer::new(false);
+        let inf = Informer::new(false, ByVersion::default());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut cursor = Cursor::default();
         let mut fresh = Some(HashMap::new());
@@ -104,6 +136,7 @@ fn informer_reconnects_at_every_combination_of_event_boundaries() {
                 assert!(rx.is_empty(), "cuts={cuts:b} before {i}");
             }
             inf.apply(event, &mut fresh, &mut cursor, &tx).unwrap();
+            check_index(&inf);
             assert_eq!(cursor.rv, rv, "cuts={cuts:b} event={i}");
             assert_eq!(inf.revision(), rv.parse().unwrap_or(0));
             assert_eq!(*inf.pending.borrow(), usize::from(rv.is_empty()));
@@ -131,7 +164,7 @@ fn informer_reconnects_at_every_combination_of_event_boundaries() {
 
 #[test]
 fn reset_publishes_only_the_completed_replay() {
-    let inf = Informer::<Object>::new(false);
+    let inf = Informer::new(false, ByVersion::default());
     let (tx, mut rx) = mpsc::unbounded_channel();
     let key = (String::new(), "guest".to_string());
     let meta = |rv: &str| Meta {
@@ -156,9 +189,11 @@ fn reset_publishes_only_the_completed_replay() {
     let mut cursor = Cursor::default();
     let consume = |cursor: &mut Cursor, events: Vec<_>| {
         let mut fresh = cursor.rv.is_empty().then(HashMap::new);
-        events
+        let result = events
             .into_iter()
-            .try_for_each(|ev| inf.apply(ev, &mut fresh, cursor, &tx))
+            .try_for_each(|ev| inf.apply(ev, &mut fresh, cursor, &tx));
+        check_index(&inf);
+        result
     };
     consume(&mut cursor, vec![guest("8", true), end("10")]).unwrap();
     assert_eq!(rx.try_recv().unwrap(), key);

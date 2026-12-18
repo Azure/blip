@@ -1874,6 +1874,21 @@ pub type Key = (String, String);
 // platform or single-tenant stream; even cell 0 has its own cursor.
 type Cache<T> = HashMap<Key, (Option<u32>, Arc<T>)>;
 
+/// Optional secondary keys maintained with the informer's published objects.
+/// Updates run under the cache write lock; use only the supplied values.
+pub trait Index<T>: Send + Sync + 'static {
+    fn update(&mut self, key: &Key, old: Option<&T>, new: Option<&T>);
+}
+
+impl<T> Index<T> for () {
+    fn update(&mut self, _: &Key, _: Option<&T>, _: Option<&T>) {}
+}
+
+struct View<T, I> {
+    objects: Cache<T>,
+    index: I,
+}
+
 #[derive(Default)]
 struct Cursor {
     cell: Option<u32>,
@@ -1884,32 +1899,60 @@ struct Cursor {
 }
 
 /// A cache of the objects matching a label selector, kept current by watches.
-pub struct Informer<T> {
-    cache: RwLock<Cache<T>>,
+pub struct Informer<T, I = ()> {
+    cache: RwLock<View<T, I>>,
     pending: watch::Sender<usize>,
     revision: Option<AtomicU64>,
 }
 
 impl<T: Resource> Informer<T> {
-    fn new(fleet: bool) -> Self {
+    /// Starts watching; sends the key of every added, changed or removed object on `tx`.
+    /// Full replays publish at the closing bookmark, coalescing changes by key.
+    /// Stops when `tx`'s receiver is dropped.
+    pub fn start(
+        api: Api<T>,
+        ns: &str,
+        selector: &str,
+        tx: mpsc::UnboundedSender<Key>,
+    ) -> Arc<Self> {
+        Self::indexed(api, ns, selector, tx, ())
+    }
+
+    /// Like [`Self::start`], but watches only the distinct cells supplied, without
+    /// discovery or a platform stream. Keys use `UID:namespace` even for one cell.
+    pub fn start_cells(
+        api: Api<T>,
+        cells: impl IntoIterator<Item = u32>,
+        ns: &str,
+        selector: &str,
+        tx: mpsc::UnboundedSender<Key>,
+    ) -> Arc<Self> {
+        Self::indexed_cells(api, cells, ns, selector, tx, ())
+    }
+}
+
+impl<T: Resource, I: Index<T>> Informer<T, I> {
+    fn new(fleet: bool, index: I) -> Self {
         Self {
-            cache: RwLock::default(),
+            cache: RwLock::new(View {
+                objects: HashMap::new(),
+                index,
+            }),
             pending: watch::channel(1).0,
             revision: (!fleet).then(AtomicU64::default),
         }
     }
 
-    /// Starts watching; sends the key of every added, changed or removed object on `tx`.
-    /// Full replays publish at the closing bookmark, coalescing changes by key.
-    /// Stops when `tx`'s receiver is dropped.
-    pub fn start(
+    /// Like [`Informer::start`], with an initially empty index.
+    pub fn indexed(
         mut api: Api<T>,
         ns: &str,
         selector: &str,
         tx: mpsc::UnboundedSender<Key>,
+        index: I,
     ) -> Arc<Self> {
         let fleet = api.client.1 == Scope::Fleet;
-        let inf = Arc::new(Self::new(fleet));
+        let inf = Arc::new(Self::new(fleet, index));
         let (out, ns, selector) = (inf.clone(), ns.to_owned(), selector.to_owned());
         tokio::spawn(async move {
             if fleet {
@@ -1932,17 +1975,17 @@ impl<T: Resource> Informer<T> {
         inf
     }
 
-    /// Like [`Self::start`], but watches only the distinct cells supplied, without
-    /// discovery or a platform stream. Keys use `UID:namespace` even for one cell.
-    pub fn start_cells(
+    /// Like [`Informer::start_cells`], with an initially empty index.
+    pub fn indexed_cells(
         api: Api<T>,
         cells: impl IntoIterator<Item = u32>,
         ns: &str,
         selector: &str,
         tx: mpsc::UnboundedSender<Key>,
+        index: I,
     ) -> Arc<Self> {
         let cells: BTreeSet<_> = cells.into_iter().collect();
-        let inf = Arc::new(Self::new(true));
+        let inf = Arc::new(Self::new(true, index));
         inf.pending.send_replace(cells.len());
         inf.spawn_cells(&api, cells, ns, selector, &tx);
         inf
@@ -1966,11 +2009,25 @@ impl<T: Resource> Informer<T> {
     }
 
     pub fn get(&self, key: &Key) -> Option<Arc<T>> {
-        self.cache.read().unwrap().get(key).map(|(_, o)| o.clone())
+        self.cache
+            .read()
+            .unwrap()
+            .objects
+            .get(key)
+            .map(|(_, o)| o.clone())
     }
 
     pub fn keys(&self) -> Vec<Key> {
-        self.cache.read().unwrap().keys().cloned().collect()
+        self.cache.read().unwrap().objects.keys().cloned().collect()
+    }
+
+    /// Read the index and its matching objects together. Copy out the keys or
+    /// shared objects needed before doing I/O or accessing another cache.
+    pub fn lookup<R>(&self, f: impl FnOnce(&I, &dyn Fn(&Key) -> Option<Arc<T>>) -> R) -> R {
+        let view = self.cache.read().unwrap();
+        f(&view.index, &|key| {
+            view.objects.get(key).map(|(_, o)| o.clone())
+        })
     }
 
     /// Take a point-in-time snapshot for a full scan. The caller owns only
@@ -1979,6 +2036,7 @@ impl<T: Resource> Informer<T> {
         self.cache
             .read()
             .unwrap()
+            .objects
             .values()
             .map(|(_, o)| o.clone())
             .collect()
@@ -2088,7 +2146,10 @@ impl<T: Resource> Informer<T> {
                 cursor.rv.clone_from(&m.resource_version);
                 let value = (cursor.cell, Arc::new(o));
                 live = self.cache.write().unwrap();
-                live.insert(key.clone(), value);
+                let View { objects, index } = &mut *live;
+                let old = objects.get(&key).map(|(_, o)| o.as_ref());
+                index.update(&key, old, Some(&value.1));
+                objects.insert(key.clone(), value);
                 let _ = tx.send(key);
             }
             Event::Deleted(m) => {
@@ -2099,7 +2160,8 @@ impl<T: Resource> Informer<T> {
                 }
                 cursor.rv = m.resource_version;
                 live = self.cache.write().unwrap();
-                if live.remove(&key).is_some() {
+                if let Some((_, old)) = live.objects.remove(&key) {
+                    live.index.update(&key, Some(&old), None);
                     let _ = tx.send(key);
                 }
             }
@@ -2128,27 +2190,29 @@ impl<T: Resource> Informer<T> {
 
     // A cell can only evict its own keys. Notify once per removed or replayed key.
     fn replace(
-        cache: &mut Cache<T>,
+        View { objects, index }: &mut View<T, I>,
         snapshot: Cache<T>,
         cursor: &Cursor,
         tx: &mpsc::UnboundedSender<Key>,
     ) {
         if cursor.published {
-            cache.retain(|key, (cell, _)| {
+            objects.retain(|key, (cell, old)| {
                 if *cell != cursor.cell || snapshot.contains_key(key) {
                     return true;
                 }
+                index.update(key, Some(old), None);
                 let _ = tx.send(key.clone());
                 false
             });
         }
-        for key in snapshot.keys() {
+        for (key, (_, value)) in &snapshot {
+            index.update(key, objects.get(key).map(|(_, o)| o.as_ref()), Some(value));
             let _ = tx.send(key.clone());
         }
-        if cache.is_empty() {
-            *cache = snapshot;
+        if objects.is_empty() {
+            *objects = snapshot;
         } else {
-            cache.extend(snapshot);
+            objects.extend(snapshot);
         }
     }
 }
