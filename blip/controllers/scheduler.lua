@@ -298,13 +298,17 @@ function reconcile(k)
       -- A suspended scoped RPC cannot be cancelled by another Lua callback.
       -- Keep the ticket serialized until it returns, then reread the origin.
       step = "wait"
+    elseif not ok and request_status and request_status(step) == 409 then
+      -- Reads raise a typed request error; commits return a queue action.
+      step = "conflict"
     elseif not ok then
-      local message = tostring(step)
-      if message:sub(1, 512):match("%f[%d]409%f[%D]") then
-        -- place consumes the optimistic input once. Repair a stale hint with
-        -- a read immediately; repeated contention still backs off.
-        step = initial and "now" or "conflict"
-      else log(t.work.uid .. ": " .. message); step = "wait" end
+      log(t.work.uid .. ": " .. tostring(step))
+      step = "wait"
+    end
+    if step == "conflict" and initial then
+      -- place consumed the optimistic input. Repair it with a read now;
+      -- repeated contention takes the normal conflict backoff.
+      step = "now"
     end
     if scheduler_event then scheduler_event("attempt", elapsed, step) end
     finish(k, t, step)

@@ -233,10 +233,82 @@ do
   local box = object("restore", "r")
   box.metadata.resourceVersion, box.spec = "38", {snapshot = "tools", class = "small"}
   e.changed(BOX, 1, "a", box, false)
-  e.step = function(w) w.initial = nil; error("origin commit failed: 409") end
+  e.step = function(w) w.initial = nil; return "conflict" end
   assert(e.run() == "r,r")
   e.step = nil
   assert(e.run(0.024) == "" and e.run(0.002) == "r" and not next(e.errors))
+end
+
+do
+  -- Use the real handoff for the two warm commits. Only an origin CAS
+  -- conflict refunds the last park before the authoritative reread.
+  local function warm(fail, code)
+    local e = start({workers = 1}, true)
+    assert(loadfile(dir .. "lib/naming.lua", "t", e))()
+    assert(loadfile(dir .. "lib/handoff.lua", "t", e))()
+    local steps, commits, conditions, creates = {}, {}, {}, {}
+    local probe = {origin = "a", uid = "probe", cell = 1}
+    local reread
+    function e.sha256() return ("1"):rep(64) end
+    function e.scheduler_event(event, _, step)
+      if event == "attempt" then steps[#steps + 1] = step end
+    end
+    function e.begin(tenant)
+      local tx = {}
+      function tx:expect(r, k, rv)
+        assert(not conditions[r])
+        conditions[r] = rv
+      end
+      function tx:reads(box, placement)
+        assert(tenant == "a" and box[1] == BOX and placement[1] == PLACEMENT and not reread)
+        reread = true
+        local free = e.cap:place(probe, e.fabric.tenants.a)
+        assert((free == "west") == (fail == "a" and code == 409))
+        if free then e.cap:release(probe, false) end
+        return nil, nil -- both names gone on repair
+      end
+      function tx:create(r, obj) creates[r] = obj end
+      function tx:patch(r, k, patch) assert(r == BOX and patch.status.phase == "Offered") end
+      function tx:commit()
+        if reread then return true end
+        commits[#commits + 1] = tenant
+        if tenant == "a" then
+          assert(conditions[POOL] == "25" and conditions[BOX] == "38" and conditions[PLACEMENT] == "0")
+          assert(creates[PLACEMENT].spec.offer.destination == "west" and not creates[CLAIM])
+        else
+          assert(conditions.sandboxattempts == "0" and conditions[CLAIM] == "0")
+          assert(creates.sandboxattempts.metadata.name == creates[CLAIM].metadata.name)
+        end
+        if tenant == fail then return false, code end
+        return true
+      end
+      return tx
+    end
+    local p, box = pool(1), object("box", "id")
+    p.metadata.resourceVersion = "25"
+    box.metadata.resourceVersion, box.spec = "38", {image = "linux", class = "small"}
+    e.changed(POOL, 1, "west", p, false)
+    e.changed(BOX, 1, "a", box, false)
+    e.run()
+    assert(table.concat(commits, ",") == (fail == "a" and "a" or "a,west"))
+    if not fail then
+      assert(table.concat(steps) == "watch" and not reread and not next(e.errors))
+    elseif code == 409 then
+      assert(table.concat(steps, ",") == "now,done" and reread and not next(e.errors))
+    else
+      assert(table.concat(steps) == "wait" and not reread and #e.errors == 1)
+      e.run(0.199)
+      assert(not reread)
+      e.run(0.002)
+      assert(reread and steps[2] == "done" and #e.errors == 1)
+    end
+  end
+  warm()
+  warm("a", 409)
+  warm("west", 409)
+  warm("a", "409") -- even the same rendered error is not proof of a conflict
+  warm("a", 504)
+  warm("west", 504)
 end
 
 do
@@ -419,14 +491,21 @@ do
   e.step = function() return "pending" end
   e.box("old")
   for _ = 1, 6 do assert(e.run() == "old"); e.wake("a", 1) end
-  e.step = function() error("destination commit failed: 409") end
+  e.step = function() return "conflict" end
   assert(e.run() == "old")
   for _, ms in ipairs({25, 50, 100, 200, 400, 800, 1600, 3200, 6400, 6400}) do
     assert(e.run((ms - 1)/1000) == "")
     assert(e.run(0.0011) == "old")
   end
   assert(not next(e.errors))
-  e.step = function() error("lost reply") end
+  local read_error = {}
+  function e.request_status(err) if err == read_error then return 409 end end
+  e.step = function() error(read_error) end
+  e.box("read", "b")
+  assert(e.run() == "read" and e.run(0.024) == "" and not next(e.errors))
+  e.step = nil
+  assert(e.run(0.002) == "read")
+  e.step = function() error("lost reply for request 409") end
   e.box("next", "b")
   assert(e.run() == "next" and #e.errors == 1)
   e.step = nil

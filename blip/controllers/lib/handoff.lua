@@ -37,14 +37,13 @@ do
     return string.format("%016x", fnv1a(offer.origin .. "\0" .. offer.sandbox))
   end
 
-  local function commit(tx, capacity, work)
+  -- Only a numeric CAS conflict proves the write did not land. A lost
+  -- reply must take the error path, retaining any credit until a reread.
+  local function commit(tx, scope)
     local ok, code = tx:commit()
-    if not ok then
-      -- Only a definite conflict rules out our choice. A lost reply may
-      -- have committed the offer, so keep its credit until the next read.
-      if code == 409 and capacity then capacity:release(work, false) end
-      error("origin commit failed: " .. tostring(code))
-    end
+    if ok then return true end
+    if code == 409 then return false end
+    error(scope .. " commit failed: " .. tostring(code))
   end
 
   -- Only these explanations cross the tenant boundary. Claim messages can
@@ -234,14 +233,31 @@ do
     return true
   end
 
+  local function policy(spec, tenant)
+    if spec.class ~= tenant.class then return "ClassUnavailable" end
+    if spec.image and spec.image ~= tenant.image then return "ImageUnavailable" end
+  end
+
+  -- Reserve all outputs and pin the input UIDs together before offering.
+  local function reserve(o, disks, sources)
+    local tx, work = o.tx, o.work
+    for _, d in ipairs(disks) do
+      tx:create("snapshots", {apiVersion = VERSION, kind = "Snapshot",
+        metadata = {namespace = work.namespace, name = d.save}, spec = {volume = work.uid},
+        status = {phase = "Pending", disk = d.name}})
+    end
+    local patch = project(o.sandbox, "Pending", nil, true, "ReservingSave")
+    patch.status.sources = sources
+    tx:patch(BOX, work.key, patch)
+    return commit(tx, "origin") and "now" or "conflict"
+  end
+
   -- The public names stay at the origin. After Closed even an unserved
   -- attempt may have captured disks: never issue those backing names again.
-  local function prepare(tx, work, tenant, sandbox, state, placement, gone, initial)
-    local spec, status = sandbox and sandbox.spec or {}, sandbox and sandbox.status or {}
-    local req = {}
-    if spec.class ~= tenant.class then req.failure = "ClassUnavailable"
-    elseif spec.image and spec.image ~= tenant.image then req.failure = "ImageUnavailable" end
-    if state ~= "Closed" then return req end
+  local function prepare(o)
+    local tx, work, placement, gone = o.tx, o.work, o.placement, o.gone
+    local spec = o.sandbox and o.sandbox.spec or {}
+    local req = {failure = policy(spec, o.tenant)}
     local previous = placement and placement.spec.offer
     if gone and previous then
       -- A forced removal can leave only the private placement to finish GC.
@@ -258,10 +274,10 @@ do
     if gone then
       found = snapshots(tx, work.namespace, req.disks, true)
     else
-      found, req.failure = resolve(tx, req, work, status.sources, initial)
+      found, req.failure = resolve(tx, req, work, o.status.sources, o.initial)
       if spec.image then req.disks[1].snapshot = spec.image end
     end
-    local captures, reserve = nil, {}
+    local captures, missing = nil, {}
     for i, d in ipairs(req.disks) do
       if d.save then
         local name = d.save
@@ -270,7 +286,7 @@ do
         local st = s and s.status or {}
         local id = s and naming.backing(work.origin, s.metadata.uid)
         if not s and not previous then
-          reserve[#reserve + 1] = d
+          missing[#missing + 1] = d
         elseif live(s) and (s.spec or {}).volume == work.uid and st.phase == "Pending"
             and st.disk == d.name and not st.origin and (not previous or old and old.name == d.name and old.save == id) then
           if previous and not captures then
@@ -300,17 +316,8 @@ do
     if gone or req.failure then return req end
     if previous and json_encode(previous.disks) ~= json_encode(req.disks) then
       req.failure = "SnapshotReplaced"
-    elseif #reserve > 0 then
-      for _, d in ipairs(reserve) do
-        tx:create("snapshots", {apiVersion = VERSION, kind = "Snapshot",
-          metadata = {namespace = work.namespace, name = d.save}, spec = {volume = work.uid},
-          status = {phase = "Pending", disk = d.name}})
-      end
-      local patch = project(sandbox, "Pending", nil, true, "ReservingSave")
-      patch.status.sources = req.sources
-      tx:patch(BOX, work.key, patch)
-      commit(tx)
-      return nil, "now"
+    elseif #missing > 0 then
+      return nil, reserve(o, missing, req.sources)
     end
     return req
   end
@@ -370,12 +377,50 @@ do
     return "Observe"
   end
 
-  local function deliver(work, tenant, host, offer, mode, open, pinned)
+  local function open_attempt(tx, o, offer, name, cidr, warm)
+    local k = "default/" .. name
+    if not warm and not matches(tx:get(POOL, "default/" .. offer.pool), offer, cidr) then
+      -- An earlier Open may have landed just before pool withdrawal.
+      local a, c = begin(offer.destination):reads({ATTEMPT, k}, {CLAIM, k})
+      if a or c then return nil, "now" end
+      return "Closing", "now"
+    end
+    -- Absence can recur after retirement. The exact offer must be witnessed
+    -- *after* taking the pool RV. Our successful create is such a witness;
+    -- recovery, a late pool read or a merge patch still needs a fresh GET.
+    if not warm or o.placement then
+      local p = begin(offer.origin):get(PLACEMENT, o.work.key)
+      if not p or not held(p) or deleting(p) or (p.spec or {}).phase ~= "Offered" or p.spec.readyClaimUID
+          or not p.spec.offer or json_encode(p.spec.offer) ~= json_encode(offer) then return nil, "now" end
+    end
+    tx:create(ATTEMPT, record("SandboxAttempt", "default", name, {offer = offer, phase = "Offered"}))
+    tx:create(CLAIM, {apiVersion = VERSION, kind = "VirtualMachineClaim", spec = claim_spec(offer),
+      metadata = {namespace = "default", name = name, annotations = {[OWNER] = name},
+        labels = {[PLACEMENT_HASH] = placement_hash(offer)}}})
+    -- A stale watched pool needs an immediate authoritative read.
+    if not commit(tx, "destination") then return nil, warm and "now" or "conflict" end
+    return "Offered", "watch"
+  end
+
+  local function retire_attempt(tx, pk, pool, k, attempt)
+    -- Force a version change even on retry with both rows absent. Every
+    -- suspended Open carries an older pool version and must now conflict.
+    if pool then
+      local bit = (pool.metadata.annotations or {})[FENCE] == "1" and "0" or "1"
+      tx:patch(POOL, pk, {metadata = {annotations = {[FENCE] = bit}}})
+    end
+    if attempt then tx:patch(ATTEMPT, k, {metadata = {finalizers = finalizers(attempt, false)}}) end
+    if not commit(tx, "destination") then return nil, "now" end
+    return "Closed", "now"
+  end
+
+  -- A nil phase means reread without publishing anything at the origin.
+  local function deliver(o, host, offer, mode, warm)
     local name = naming.claim(offer.origin, offer.sandbox, offer.attempt)
     local k, pk = "default/" .. name, "default/" .. offer.pool
     -- Register before the first read so an event racing a commit reply wakes us.
-    if track_claim then track_claim(work, offer.destination, name, host.cell, mode == "Open") end
-    local tx = open and open.tx or begin(offer.destination)
+    if track_claim then track_claim(o.work, offer.destination, name, host.cell, mode == "Open") end
+    local tx = warm or begin(offer.destination)
     local pool, attempt, claim
     -- Durable Closing precedes this read. Even when the pool disappeared an
     -- Open may have won just beforehand, so read both rows *after* the pool.
@@ -386,7 +431,7 @@ do
     else
       attempt, claim = tx:reads({ATTEMPT, k}, {CLAIM, k})
     end
-    local action, err = decide(offer, name, mode == "Close", attempt, claim, pinned)
+    local action, err = decide(offer, name, mode == "Close", attempt, claim, o.pinned)
     -- Once Ready, even an empty destination is a loss, never permission to
     -- open again. Only the pinned claim can still be observed.
     -- Revoke still needs the conditional absence check below: the claim's
@@ -395,28 +440,11 @@ do
       return "Closing", "now"
     end
     assert(action, err)
-    local phase, next_step, address = "Closing", "now"
-    local cidr = tenant.networks[host.name]
+    local cidr = o.tenant.networks[host.name]
     if action == "Open" then
-      if not open and not matches(tx:get(POOL, pk), offer, cidr) then
-        -- An earlier Open may have landed just before pool withdrawal.
-        local a, c = begin(offer.destination):reads({ATTEMPT, k}, {CLAIM, k})
-        if a or c then return "Stale" end
-        return "Closing", "now"
-      end
-      -- Absence can recur after retirement. The exact offer must be witnessed
-      -- *after* taking the pool RV. Our successful create is such a witness;
-      -- recovery, a late pool read or a merge patch still needs a fresh GET.
-      if not open or not open.created then
-        local p = begin(offer.origin):get(PLACEMENT, work.key)
-        if not p or not held(p) or deleting(p) or (p.spec or {}).phase ~= "Offered" or p.spec.readyClaimUID
-            or not p.spec.offer or json_encode(p.spec.offer) ~= json_encode(offer) then return "Stale" end
-      end
-      tx:create(ATTEMPT, record("SandboxAttempt", "default", name, {offer = offer, phase = "Offered"}))
-      tx:create(CLAIM, {apiVersion = VERSION, kind = "VirtualMachineClaim", spec = claim_spec(offer),
-        metadata = {namespace = "default", name = name, annotations = {[OWNER] = name},
-          labels = {[PLACEMENT_HASH] = placement_hash(offer)}}})
-      phase, next_step = "Offered", "watch"
+      return open_attempt(tx, o, offer, name, cidr, warm)
+    elseif action == "Retire" then
+      return retire_attempt(tx, pk, pool, k, attempt)
     elseif action == "Revoke" then
       -- Seeing only the attempt can be a partial read of a successful Open.
       -- A conditional write must validate claim absence before revocation.
@@ -425,49 +453,32 @@ do
       end
     elseif action == "Delete" then
       tx:delete(ATTEMPT, k)
-    elseif action == "Retire" then
-      -- Force a version change even on retry with both rows absent. Every
-      -- suspended Open carries an older pool version and must now conflict.
-      if pool then
-        local bit = (pool.metadata.annotations or {})[FENCE] == "1" and "0" or "1"
-        tx:patch(POOL, pk, {metadata = {annotations = {[FENCE] = bit}}})
-      end
-      if attempt then tx:patch(ATTEMPT, k, {metadata = {finalizers = finalizers(attempt, false)}}) end
-      phase = "Closed"
     else
-      local status = claim.status or {}
-      local ready = status.phase == "Ready"
-      local valid = (not text(status.node) or status.node == host.name) and in_slice(status.address, cidr)
       -- A stale Recover may have read the origin before a concurrent Ready
       -- publication. Only a *committed* origin Closing authorizes deletion.
       tx:patch(ATTEMPT, k, {spec = {claimUID = claim.metadata.uid,
         phase = mode == "Close" and "Closing" or nil}})
-      if mode == "Close" then
-        tx:delete(CLAIM, k)
-        next_step = "watch"
-      elseif action == "Observe" and ready and valid then
-        phase, address = "Ready", status.address
-      elseif action == "Observe" and not ready then
-        phase, next_step = "Offered", "watch"
+      if mode == "Close" then tx:delete(CLAIM, k) end
+    end
+    if not commit(tx, "destination") then return nil, "conflict" end
+    if action == "Observe" then
+      local status = claim.status or {}
+      if status.phase ~= "Ready" then return "Offered", "watch" end
+      if (not text(status.node) or status.node == host.name) and in_slice(status.address, cidr) then
+        return "Ready", "now", claim
       end
     end
-    local ok, code = tx:commit()
-    if not ok then
-      -- A stale inventory or competing retirement needs an immediate reread.
-      if (open or action == "Retire") and code == 409 then return "Stale" end
-      error("destination commit failed: " .. tostring(code))
-    end
-    return phase, next_step, address, claim
+    return "Closing", mode == "Close" and claim and "watch" or "now"
   end
 
-  -- A busy or unknown destination may still allow an origin-only transition.
-  local function with_host(work, fabric, capacity, uid, fn)
-    local host = fabric.hosts[uid]
-    if not capacity:acquire(uid, work) then return fn(nil) end
-    local ok, phase, step, address, claim = pcall(fn, host)
+  local function destination(o, offer, mode, warm)
+    local uid, capacity = offer.destination, o.capacity
+    local host = o.fabric.hosts[uid]
+    if not host or not capacity:acquire(uid, o.work) then return nil, "wait" end
+    local ok, phase, step, claim = pcall(deliver, o, host, offer, mode, warm)
     capacity:finish(uid)
     if not ok then error(phase, 0) end
-    return phase, step, address, claim
+    return phase, step, claim
   end
 
   -- A queued child alone does not establish a runner.
@@ -477,23 +488,9 @@ do
     if failure or (text(control.runner) and control.runner ~= "") then return "RunnerLost" end
   end
 
-  local function publish(tx, k, sandbox, state, patch)
-    local phase = patch.status.phase
-    if type((sandbox.status or {}).control) == "table" and (state == "Offered" or state == "Closed")
-        and (phase == "Closing" or phase == "Failed") then
-      -- Report interrupted child work and seal transcripts in the same
-      -- transaction that revokes the offer. Never replay it on a new root.
-      retire_agent(tx, sandbox)
-      patch.status.control = {ready = false, active = null, pending = null, pendingReceipt = null, requests = array({}),
-        answers = array({}), reports = array({}), cancel = null}
-    end
-    tx:patch(BOX, k, patch)
-  end
-
-  -- work identifies the origin tenant, namespace/name key and Sandbox UID.
-  -- fabric indexes immutable tenants/hosts by UID; capacity owns local credits
-  -- and destination permits. Return a queue action, or raise for caller retry.
-  function place(work, fabric, capacity)
+  -- One origin transaction per step. Never carry the observed state across
+  -- retries, even when the ticket remains queued on the same worker.
+  local function read_origin(work, fabric, capacity)
     local tenant = assert(fabric.tenants[work.origin], "unknown origin")
     local tx, k = begin(work.origin), work.key
     local sandbox, placement = work.initial
@@ -515,152 +512,182 @@ do
       if previous.sandbox ~= work.uid then
         -- The old UID has its own ticket, possibly on another shard.
         capacity:release(work, false)
-        return sandbox and "wait" or "done"
+        return nil, sandbox and "wait" or "done"
       end
       state = assert(text(placement.spec.phase), "missing placement phase")
     end
     local gone = not sandbox or deleting(sandbox)
     local status = sandbox and sandbox.status or {}
-    local control = status.control or {}
     local pinned = placement and placement.spec.readyClaimUID
-    local agent = runner_loss(control)
-    local retain = pinned and not gone and not agent
-    local function lost()
-      -- Keep both finalizers and the offer. Only Sandbox deletion may move
-      -- this placement into Closing, even if the policy later changes back.
-      if placement and state ~= "Failed" then tx:patch(PLACEMENT, k, {spec = {phase = "Failed"}}) end
-      publish(tx, k, sandbox, state, project(sandbox, "Failed", nil, true, "PlacementLost"))
-      commit(tx)
-      capacity:release(work, placement ~= nil)
-      return "done"
-    end
-    if not gone then
-      if state == "Failed" or (retain and state ~= "Offered") then return lost() end
-      -- Ready and its private pin commit together. A lost pin or placement
-      -- must never turn a live Sandbox back into an unserved request.
-      if not pinned and (placement or held(sandbox))
-          and (status.phase == "Ready" or status.reason == "WaitingForRecovery") then return lost() end
-      if not placement and held(sandbox) and (status.phase == "Offered" or status.reason == "PlacementLost") then
-        return lost()
-      end
-    end
-    -- Bound the wait for a live runner, including when its writer is offline.
-    if gone and state == "Offered" and control.ready == true then
-      local t = math.floor(now())
-      if not uint(control.drainUntil) then
-        tx:patch(BOX, k, {status = {control = {drainUntil = t + 20}}})
-        commit(tx)
-        return "wait"
-      end
-      if t < control.drainUntil then return "wait" end
-    end
-    local req, step = prepare(tx, work, tenant, sandbox, state, placement, gone, initial)
-    if not req then return step end
-    local draining = placement and deleting(placement)
+    local agent = runner_loss(status.control or {})
     -- Even a queued child already occupies a slot on the parent.
     local hold = placement ~= nil or type(status.parent) == "table" or sandbox and held(sandbox)
-    local phase, address, fresh, open, reason, claim
-    if state == "Closed" then
-      capacity:release(work, false)
-      if gone or draining then
-        -- Preserve the attempt counter until the Sandbox is going away too.
-        if placement and not draining then
-          tx:delete(PLACEMENT, k)
-        elseif placement and gone then
-          tx:patch(PLACEMENT, k, {metadata = {finalizers = finalizers(placement, false)}})
-        end
-        hold = placement ~= nil and not draining
-        phase, step = gone and "Closing" or "Pending", hold and "now" or "done"
-      elseif agent or req.failure then
-        phase, step, reason = "Failed", "done", agent or req.failure
-      else
-        local uid, pool_rv = capacity:place(work, tenant, previous and previous.destination, req.locality)
-        if uid then
-          local attempt = previous and previous.attempt or 0
-          assert(attempt < math.maxinteger, "attempt overflow")
-          fresh = {origin = work.origin, sandbox = work.uid, name = work.name, attempt = attempt + 1,
-            destination = uid, pool = tenant.pool, image = tenant.image, class = tenant.class, init = sandbox.spec.init,
-            disks = req.disks}
-          local spec = {offer = fresh, saves = req.saves, phase = "Offered"}
-          -- Freeze the watched pool fence before committing the origin. No
-          -- destination RPC until that commit succeeds. Retirement must now
-          -- invalidate this version even if both destination names are free.
-          if pool_rv and pool_rv ~= "0" then
-            open = {tx = begin(uid), created = not placement}
-            open.tx:expect(POOL, "default/" .. fresh.pool, pool_rv)
-          end
-          if placement then
-            tx:patch(PLACEMENT, k, {spec = spec})
-          else
-            local ticket = record("SandboxPlacement", work.namespace, work.name, spec)
-            ticket.metadata.labels = {[PLACEMENT_HASH] = placement_hash(fresh)}
-            tx:create(PLACEMENT, ticket)
-          end
-          hold, phase, step = true, "Offered", "now"
-        else
-          phase, step, reason = "Pending", "pending", "WaitingForCapacity"
-        end
-      end
-    elseif state == "Offered" or state == "Closing" or state == "Failed" then
-      phase, step, address, claim = with_host(work, fabric, capacity, previous.destination, function(host)
-        local dest = fabric.hosts[previous.destination]
-        local eligible = not req.failure and not text(control.failure) and previous.pool == tenant.pool
-          and previous.image == tenant.image and previous.class == tenant.class
-          and dest and tenant.networks[dest.name] ~= nil
-        -- Publish deletion even during a rejection drain or an outage. The
-        -- destination close must wait for durable revocation at the origin.
-        if state == "Failed" or (gone and sandbox and status.phase ~= "Closing")
-            or (state == "Offered" and (gone or draining or not eligible)) then
-          return "Closing", "now"
-        end
-        if state == "Offered" and not pinned and not held(sandbox) then return "Offered", "now" end
-        if not host then return end
-        local mode = state == "Closing" and "Close" or pinned and "Observe" or "Recover"
-        return deliver(work, tenant, host, previous, mode, nil, pinned)
-      end)
-      if not phase then return "wait" end
-      if phase == "Stale" then return "now" end
-      if phase == "Ready" or (phase == "Offered" and pinned) then
-        -- A competing pre-Ready rejection must lose the same origin CAS.
-        if not pinned then tx:patch(PLACEMENT, k, {spec = {readyClaimUID = claim.metadata.uid}}) end
-        local released = capacity:release(work, true)
-        if phase == "Ready" then step = released and "ready" or "idle"
-        else reason = "WaitingForRecovery" end
-      elseif phase == "Closing" or phase == "Closed" then
-        if retain then return lost() end
-        if phase == "Closed" then step = capacity:retire(work, gone) and "recycled" or "now" end
-        if phase ~= state then tx:patch(PLACEMENT, k, {spec = {phase = phase}}) end
-        if gone then phase = "Closing"
-        elseif agent then phase, reason = "Failed", agent
-        else phase, reason = "Pending", "RetryingPlacement" end
-      end
-    else
-      error("invalid placement phase")
-    end
+    return {tx = tx, work = work, tenant = tenant, fabric = fabric, capacity = capacity,
+      initial = initial, sandbox = sandbox, status = status, gone = gone, hold = hold,
+      placement = placement, previous = previous, state = state, draining = placement and deleting(placement),
+      agent = agent, pinned = pinned, retain = pinned and not gone and not agent}
+  end
+
+  -- Publish the public projection together with the private transition.
+  -- Only a verified Ready claim can supply guest fields.
+  local function publish(o, phase, step, reason, claim)
+    local tx, work, sandbox = o.tx, o.work, o.sandbox
     if sandbox then
-      local patch = project(sandbox, phase, address, hold and (not gone or held(sandbox)), reason)
-      if phase == "Ready" then
-        local vm = claim.status
+      local vm = claim and claim.status
+      local patch = project(sandbox, phase, vm and vm.address, o.hold and (not o.gone or held(sandbox)), reason)
+      patch.status.sources = o.sources
+      if vm then
         if vm.userspace then patch.status.userspace = true end
-        if previous.init and vm.init and math.type(vm.init.exitCode) == "integer" then
+        if o.previous.init and vm.init and math.type(vm.init.exitCode) == "integer" then
           patch.status.init = {exitCode = vm.init.exitCode}
         end
       end
-      if not req.failure then patch.status.sources = req.sources end
-      publish(tx, k, sandbox, state, patch)
-    elseif state == "Offered" and phase == "Closing" then
+      if type(o.status.control) == "table" and (o.state == "Offered" or o.state == "Closed")
+          and (phase == "Closing" or phase == "Failed") then
+        -- Report interrupted child work and seal transcripts in the same
+        -- transaction that revokes the offer. Never replay it on a new root.
+        retire_agent(tx, sandbox)
+        patch.status.control = {ready = false, active = null, pending = null, pendingReceipt = null,
+          requests = array({}), answers = array({}), reports = array({}), cancel = null}
+      end
+      tx:patch(BOX, work.key, patch)
+    elseif o.state == "Offered" and phase == "Closing" then
       -- An orphaned offer can outlive the runner's Sandbox.
       transcript_seal(tx, work.uid, "Interrupted")
     end
-    commit(tx, state == "Closed" and capacity or nil, work)
-    -- Start delivery before yielding this worker to the rest of the burst.
-    if fresh then
-      local reply = with_host(work, fabric, capacity, fresh.destination, function(host)
-        if host then return deliver(work, tenant, host, fresh, "Open", open) end
-      end)
-      if reply == "Offered" then return "watch" end
-      if not reply then return "wait" end
-    end
+    return commit(tx, "origin") and step or "conflict"
+  end
+
+  -- Ready and its private pin commit together. A lost pin or placement
+  -- must never turn a live Sandbox back into an unserved request.
+  local function lost_pin(o)
+    if o.state == "Failed" or (o.retain and o.state ~= "Offered") then return true end
+    local status = o.status
+    if not o.pinned and (o.placement or held(o.sandbox))
+        and (status.phase == "Ready" or status.reason == "WaitingForRecovery") then return true end
+    return not o.placement and held(o.sandbox) and (status.phase == "Offered" or status.reason == "PlacementLost")
+  end
+
+  local function lost(o)
+    -- Keep both finalizers and the offer. Only Sandbox deletion may move
+    -- this placement into Closing, even if the policy later changes back.
+    if o.placement and o.state ~= "Failed" then o.tx:patch(PLACEMENT, o.work.key, {spec = {phase = "Failed"}}) end
+    local step = publish(o, "Failed", "done", "PlacementLost")
+    if step == "done" then o.capacity:release(o.work, o.placement ~= nil) end
     return step
+  end
+
+  local function offer(o, req)
+    local work, tenant, previous = o.work, o.tenant, o.previous
+    local uid, pool_rv = o.capacity:place(work, tenant, previous and previous.destination, req.locality)
+    if not uid then return publish(o, "Pending", "pending", "WaitingForCapacity") end
+    local attempt = previous and previous.attempt or 0
+    assert(attempt < math.maxinteger, "attempt overflow")
+    local fresh = {origin = work.origin, sandbox = work.uid, name = work.name, attempt = attempt + 1,
+      destination = uid, pool = tenant.pool, image = tenant.image, class = tenant.class, init = o.sandbox.spec.init,
+      disks = req.disks}
+    -- Freeze the watched pool fence before committing the origin. No
+    -- destination RPC until that commit succeeds. Retirement must now
+    -- invalidate this version even if both destination names are free.
+    local warm
+    if pool_rv and pool_rv ~= "0" then
+      warm = begin(uid)
+      warm:expect(POOL, "default/" .. fresh.pool, pool_rv)
+    end
+    local spec = {offer = fresh, saves = req.saves, phase = "Offered"}
+    if o.placement then
+      o.tx:patch(PLACEMENT, work.key, {spec = spec})
+    else
+      local ticket = record("SandboxPlacement", work.namespace, work.name, spec)
+      ticket.metadata.labels = {[PLACEMENT_HASH] = placement_hash(fresh)}
+      o.tx:create(PLACEMENT, ticket)
+    end
+    o.hold = true
+    if publish(o, "Offered", "now") == "conflict" then
+      o.capacity:release(work, false)
+      return "conflict"
+    end
+    -- Start delivery before yielding this worker to the rest of the burst.
+    local _, step = destination(o, fresh, "Open", warm)
+    return step
+  end
+
+  local function closed(o)
+    local req, step = prepare(o)
+    if not req then return step end
+    if not req.failure then o.sources = req.sources end
+    o.capacity:release(o.work, false)
+    if o.gone or o.draining then
+      -- Preserve the attempt counter until the Sandbox is going away too.
+      if o.placement and not o.draining then
+        o.tx:delete(PLACEMENT, o.work.key)
+      elseif o.placement and o.gone then
+        o.tx:patch(PLACEMENT, o.work.key, {metadata = {finalizers = finalizers(o.placement, false)}})
+      end
+      o.hold = o.placement ~= nil and not o.draining
+      return publish(o, o.gone and "Closing" or "Pending", o.hold and "now" or "done")
+    end
+    if o.agent or req.failure then return publish(o, "Failed", "done", o.agent or req.failure) end
+    return offer(o, req)
+  end
+
+  local function close(o, phase, step)
+    if o.retain then return lost(o) end
+    if phase == "Closed" then step = o.capacity:retire(o.work, o.gone) and "recycled" or "now" end
+    if phase ~= o.state then o.tx:patch(PLACEMENT, o.work.key, {spec = {phase = phase}}) end
+    if o.gone then return publish(o, "Closing", step) end
+    if o.agent then return publish(o, "Failed", step, o.agent) end
+    return publish(o, "Pending", step, "RetryingPlacement")
+  end
+
+  local function eligible(o)
+    local previous, tenant = o.previous, o.tenant
+    local dest = o.fabric.hosts[previous.destination]
+    return not policy(o.sandbox.spec or {}, tenant) and not text((o.status.control or {}).failure)
+      and previous.pool == tenant.pool and previous.image == tenant.image and previous.class == tenant.class
+      and dest and tenant.networks[dest.name] ~= nil
+  end
+
+  local function recover(o)
+    -- Publish deletion even during a rejection drain or an outage. The
+    -- destination close must wait for durable revocation at the origin.
+    if o.state == "Failed" or (o.gone and o.sandbox and o.status.phase ~= "Closing")
+        or (o.state == "Offered" and (o.gone or o.draining or not eligible(o))) then
+      return close(o, "Closing", "now")
+    end
+    if o.state == "Offered" and not o.pinned and not held(o.sandbox) then return publish(o, "Offered", "now") end
+    local mode = o.state == "Closing" and "Close" or o.pinned and "Observe" or "Recover"
+    local phase, step, claim = destination(o, o.previous, mode)
+    if not phase then return step end
+    if phase == "Closing" or phase == "Closed" then return close(o, phase, step) end
+    if phase == "Ready" then
+      -- A competing pre-Ready rejection must lose the same origin CAS.
+      if not o.pinned then o.tx:patch(PLACEMENT, o.work.key, {spec = {readyClaimUID = claim.metadata.uid}}) end
+      local released = o.capacity:release(o.work, true)
+      return publish(o, "Ready", released and "ready" or "idle", nil, claim)
+    end
+    if o.pinned then o.capacity:release(o.work, true) end
+    return publish(o, "Offered", step, o.pinned and "WaitingForRecovery" or nil)
+  end
+
+  -- Return a queue action for this exact origin UID. A conflict is a known
+  -- rejection; errors, including ambiguous commits, require a normal retry.
+  function place(work, fabric, capacity)
+    local o, step = read_origin(work, fabric, capacity)
+    if not o then return step end
+    if not o.gone and lost_pin(o) then return lost(o) end
+    if o.state == "Closed" then return closed(o) end
+    assert(o.state == "Offered" or o.state == "Closing" or o.state == "Failed", "invalid placement phase")
+    -- Bound the wait for a live runner, including when its writer is offline.
+    local control = o.status.control or {}
+    if o.gone and o.state == "Offered" and control.ready == true then
+      local t = math.floor(now())
+      if not uint(control.drainUntil) then
+        o.tx:patch(BOX, work.key, {status = {control = {drainUntil = t + 20}}})
+        return commit(o.tx, "origin") and "wait" or "conflict"
+      end
+      if t < control.drainUntil then return "wait" end
+    end
+    return recover(o)
   end
 end
