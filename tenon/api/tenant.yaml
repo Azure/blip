@@ -1,5 +1,6 @@
 kind: TenonTenant
 plural: tenontenants
+scope: Cluster
 schema:
   type: object
   description: >-
@@ -22,9 +23,11 @@ schema:
           minimum: 0
           maximum: 255
           description: >-
-            Immutable cell number. Choose a configured cell, starting at 0. If omitted,
-            Tenon hashes the tenant UID to a nonzero cell when available, otherwise 0.
-            Use 0 for delegated transactions that read platform inventory.
+            Immutable cell number. Omit it to let Tenon compare two nonzero cells selected
+            by tenant UID. It prefers ready cells with fresh usage data, then fewer stored
+            bytes, objects and open watches, in that order. If neither is ready, Tenon checks
+            the other nonzero cells. A single-cell cluster uses 0. Set `cell: 0` for
+            delegated transactions that read platform inventory.
         clientCA:
           type: string
           minLength: 1

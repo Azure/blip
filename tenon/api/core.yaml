@@ -1,5 +1,6 @@
 kind: TenonNamespace
 plural: tenonnamespaces
+scope: Cluster
 schema:
   type: object
   description: >-
@@ -24,6 +25,7 @@ example:
 ---
 kind: TenonResourceDefinition
 plural: tenonresourcedefinitions
+scope: Cluster
 schema:
   type: object
   description: >-
@@ -302,6 +304,7 @@ example:
 ---
 kind: TenonRole
 plural: tenonroles
+scope: Cluster
 schema:
   type: object
   description: >-
@@ -403,6 +406,7 @@ example:
 ---
 kind: TenonRoleBinding
 plural: tenonrolebindings
+scope: Cluster
 schema:
   type: object
   description: >-

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate Joinery's API reference from Tenon schemas."""
 
+import argparse
 import json
 import re
 from dataclasses import dataclass
@@ -8,6 +9,8 @@ from itertools import groupby
 from pathlib import Path
 
 import yaml
+
+from generated import CONTROLLER_HEADER, sync
 
 
 ROOT = Path(__file__).resolve().parent
@@ -63,43 +66,50 @@ class Resource:
 
     @property
     def scope(self):
-        return self.spec.get('scope', 'Cluster')
+        return self.spec['scope']
 
 
 def builtins():
-    # Built-ins are validated in Rust and have no TRD. Keep the reference in
-    # step with the (plural, kind) registry even when a new resource is added.
-    registry = (ROOT / 'tenon/src/obj.rs').read_text().split('pub fn builtin_resources()', 1)[1]
-    expected = set(re.findall(r'\("(\w+)", "(\w+)"\)', registry.split('\n}', 1)[0]))
-    documented = set()
+    # Built-ins have no TRD. The discovery test compares these schemas to a local node.
     for path in sorted((ROOT / 'tenon/api').glob('*.yaml')):
         for doc in yaml.safe_load_all(path.read_text()):
-            documented.add((doc['plural'], doc['kind']))
             yield Resource('tenon.io/v1', doc['kind'], doc['plural'], doc['schema'],
                            path, doc, doc.get('example'))
-    if expected != documented:
-        raise ValueError(f'Built-in resources and tenon/api disagree: {expected ^ documented}')
+
+
+def sources():
+    for name in ('blip/deploy', 'mortise/deploy', 'tenon/deploy', 'deploy/azure/manifests'):
+        folder = ROOT / name
+        templates = folder.parent / 'controllers'
+        yield from sorted(templates.glob('*.yaml.in'))
+        for path in sorted(folder.rglob('*.y*ml')):
+            if not (templates / (path.name + '.in')).is_file():
+                yield path
+
+
+def trds():
+    for path in sources():
+        data = path.read_bytes()
+        if data.startswith(CONTROLLER_HEADER):  # Orphaned bundle, no longer a source.
+            continue
+        # Azure templates contain placeholders in other YAML documents.
+        for text in re.split(r'^---[ \t]*(?:#.*)?$', data.decode(), flags=re.M):
+            if 'TenonResourceDefinition' not in text:
+                continue
+            doc = yaml.safe_load(text)
+            if doc and doc.get('kind') == 'TenonResourceDefinition':
+                yield path, doc
 
 
 def definitions():
-    for folder in [ROOT / 'deploy', *ROOT.glob('*/deploy')]:
-        for path in sorted(folder.rglob('*.y*ml')):
-            template = folder.parent / 'controllers' / (path.name + '.in')
-            source = template if template.is_file() else path
-            # Azure templates contain placeholders in other YAML documents.
-            for text in re.split(r'^---[ \t]*(?:#.*)?$', path.read_text(), flags=re.M):
-                if 'TenonResourceDefinition' not in text:
-                    continue
-                doc = yaml.safe_load(text)
-                if not doc or doc.get('kind') != 'TenonResourceDefinition':
-                    continue
-                spec = doc['spec']
-                names = spec['names']
-                for version in spec['versions']:
-                    if version.get('served'):
-                        schema = version.get('schema', {}).get('openAPIV3Schema', {})
-                        yield Resource(f"{spec['group']}/{version['name']}", names['kind'],
-                                       names['plural'], schema, source, spec, schema.get('example'))
+    for path, doc in trds():
+        spec = doc['spec']
+        names = spec['names']
+        for version in spec['versions']:
+            if version.get('served'):
+                schema = version.get('schema', {}).get('openAPIV3Schema', {})
+                yield Resource(f"{spec['group']}/{version['name']}", names['kind'],
+                               names['plural'], schema, path, spec, schema.get('example'))
 
 
 def table_cell(text):
@@ -282,23 +292,24 @@ def reference(resources):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--check', action='store_true', help='report outdated files without writing')
+    args = parser.parse_args()
     resources = sorted([*builtins(), *definitions()],
                        key=lambda r: (r.version != 'tenon.io/v1', r.version, r.kind))
     pages = {'README.md': reference(resources)}
     for resource in resources:
         if resource.path in pages:
             raise ValueError(f'Duplicate API: {resource.path}')
+        if resource.scope not in ('Cluster', 'Namespaced'):
+            raise ValueError(f'{resource.source}: invalid scope for {resource.kind}')
         if not resource.schema.get('description'):
             raise ValueError(f'{resource.source}: add a schema description for {resource.kind}')
         pages[resource.path] = page(resource)
-    for name, lines in pages.items():
-        path = OUT / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text('\n'.join(lines).rstrip() + '\n')
-    for path in OUT.glob('*/*/*.md'):
-        if str(path.relative_to(OUT)) not in pages and path.read_text().startswith(HEADER):
-            path.unlink()
-    print(f'Generated {len(resources)} API pages and index in {OUT.relative_to(ROOT)}')
+    files = {OUT / name: ('\n'.join(lines).rstrip() + '\n').encode() for name, lines in pages.items()}
+    sync(OUT, files, '*.md', HEADER.encode(), args.check)
+    action = 'Checked' if args.check else 'Generated'
+    print(f'{action} {len(resources)} API pages and index in {OUT.relative_to(ROOT)}')
 
 
 if __name__ == '__main__':
