@@ -1,5 +1,6 @@
 """Workstation-side setup for an Azure Blip fleet and the Mortise guest pool."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 import ipaddress
 import os
@@ -142,11 +143,17 @@ def grant_drain(k, hosts):
                  dict(local, resources=['diskpools'], verbs=['get', 'create', 'delete'])]
         grants.append(fabric.resource('TenonRole', key, rules=rules))
         grants.append(fabric.resource('TenonRoleBinding', key, roleRef={'name': key}, subjects=subjects))
-    for start in range(0, len(grants), 100):
+
+    def grant(start):
         controller = fabric.get(k, 'tenonrolebindings', 'azurevm-controller')
         fabric.require(controller and controller['roleRef']['name'] == 'azurevm-controller'
                        and controller['subjects'] == subjects, 'unexpected Azure controller binding')
         fabric.ensure(k, grants[start:start + 100])
+
+    # kubectl still makes individual API requests within a batch. Keep the
+    # same concurrency as host registration for high-latency deployments.
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        list(workers.map(grant, range(0, len(grants), 100)))
 
 
 def install(k, delegated, config):

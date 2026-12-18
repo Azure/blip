@@ -310,7 +310,7 @@ class FleetTest(unittest.TestCase):
                 key = obj['kind'] + '/' + obj['metadata']['name']
                 self.assertNotIn(key, live)
                 live[key] = obj
-                if interrupt and len(live) == 101:
+                if interrupt and key == 'TenonRole/azure-drain-blip-50':
                     raise RuntimeError('interrupted')
 
         run = self.enterContext(patch.object(fabric, 'kubectl', side_effect=kubectl))
