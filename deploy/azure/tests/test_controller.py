@@ -27,6 +27,7 @@ class FailoverTest(unittest.TestCase):
         vm = slot(0)
         fresh = deepcopy(vm)
         fresh['metadata']['resourceVersion'] = '2'
+        self.enterContext(patch.object(controller, 'ready', return_value=True))
         with patch.object(controller, 'exchange', return_value={'tenon_api_reads_running': 5}) as probe:
             with patch.object(controller, 'request', side_effect=[controller.Conflict(), fresh, {}]) as api:
                 controller.sample_node(None, vm)
@@ -76,7 +77,7 @@ class ControllerTest(unittest.TestCase):
         self.vm = slot(1)
         self.op = operation(self.vm, 'Drain')
         self.execute = self.enterContext(patch.object(operations, 'execute', return_value={'ok': True}))
-        self.enterContext(patch.object(controller, 'request', side_effect=self.api))
+        self.request = self.enterContext(patch.object(controller, 'request', side_effect=self.api))
         self.pool = self.enterContext(ThreadPoolExecutor(3))
 
     def sync(self, n, sha='old'):
@@ -94,7 +95,7 @@ class ControllerTest(unittest.TestCase):
             return {'metadata': {'continue': 'next'}, 'items': []}
         if path == controller.VMS + '?continue=next':
             return {'metadata': {}, 'items': [self.vm]}
-        self.assertEqual(path, controller.ACTIONS + '/tenon-1')
+        self.assertEqual(path, controller.ACTIONS + '/' + self.op['metadata']['name'])
         if body:
             self.assertEqual(body['metadata'], {k: self.op['metadata'][k] for k in ('uid', 'resourceVersion')})
             self.op['metadata']['resourceVersion'] = str(int(body['metadata']['resourceVersion']) + 1)
@@ -121,6 +122,53 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(self.op['status'], {})
         self.sync(0, 'new')
         self.execute.assert_called_once()
+
+    def test_only_disruptive_storage_actions_read_complete_fresh_inventory(self):
+        for role in ('blip', 'mortise', 'tenon'):
+            self.vm = slot(1, role)
+            for action in ('Enroll', 'Drain', 'Retire', 'Release', 'Transfer'):
+                if action == 'Transfer' and role != 'tenon':
+                    continue
+                with self.subTest(role=role, action=action):
+                    self.op = operation(self.vm, action)
+                    self.request.reset_mock()
+                    self.sync(0)
+                    reads = [c.args[1] for c in self.request.call_args_list if c.args[1].startswith(controller.VMS)]
+                    if role == 'tenon' and action in ('Drain', 'Transfer'):
+                        self.assertEqual(reads, [controller.VMS, controller.VMS + '?continue=next'])
+                    else:
+                        self.assertEqual(reads, [controller.VMS + '/' + self.vm['metadata']['name']])
+                    self.assertTrue(self.op['status']['result']['ok'])
+
+    def test_missing_point_binding_never_falls_back_to_a_list(self):
+        self.op = operation(self.vm, 'Retire')
+        def missing(tls, path, body=None):
+            if path.startswith(controller.VMS):
+                return None
+            return self.api(tls, path, body)
+
+        self.request.side_effect = missing
+        with self.assertLogs(level='ERROR'):
+            self.sync(0)
+        self.execute.assert_not_called()
+        self.assertIn('missing AzureVM binding', self.op['status']['message'])
+        self.assertNotIn(controller.VMS, [c.args[1] for c in self.request.call_args_list])
+
+    def test_claim_response_must_match_the_original_uid_and_live_lease(self):
+        for field, value in [('uid', 'replacement'), ('holder', 'mortise-2'), ('until', 0)]:
+            with self.subTest(field=field):
+                self.op = operation(self.vm, 'Drain')
+                def replaced(tls, path, body=None):
+                    response = self.api(tls, path, body)
+                    if body:
+                        response['metadata' if field == 'uid' else 'status'][field] = value
+                    return response
+
+                self.request.side_effect = replaced
+                with self.assertRaisesRegex(RuntimeError, 'lost AzureOperation'):
+                    self.sync(0)
+                self.execute.assert_not_called()
+                self.assertNotIn('result', self.op['status'])
 
     def test_fenced_before_azure_write_and_result(self):
         def replaced(*args):
@@ -267,6 +315,8 @@ class OperationTest(unittest.TestCase):
                 patch.object(node, 'start_voter', side_effect=lambda *_: events.append('start')):
             with patch.dict(dst['metadata'], uid='other'), self.assertRaisesRegex(RuntimeError, 'target changed'):
                 self.execute(op)
+            with patch.dict(dst['metadata'], deletionTimestamp='now'), self.assertRaisesRegex(RuntimeError, 'target changed'):
+                self.execute(op)
             self.assertEqual(events, [])
             result = self.execute(op, lambda: events.append('authorized'))
             self.assertEqual(events, ['authorized', 'fence', 'dns', 'start'])
@@ -382,8 +432,8 @@ class OperationTest(unittest.TestCase):
         vm = self.slots[3]
         with patch.object(cloud, 'arm') as arm:
             for name in ['tenon-03', 'tenon-1000', 'mortise-1000', 'blip-01', 'blip-1000', 'other-3']:
-                with self.assertRaises(ValueError):
-                    operations.ordinal(name)
+                with patch.dict(vm['metadata'], name=name), self.assertRaisesRegex(ValueError, 'slot name'):
+                    self.execute(operation(vm, 'Retire'))
             for size in ['', 'unknown', 'Standard_D', 'Standard_D2s_v5\n', 'Standard_D2;cmd', 'Standard_D٢s']:
                 vm['spec']['size'] = size
                 with self.assertRaises(ValueError):
@@ -392,6 +442,38 @@ class OperationTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.execute(operation(self.slots[0], action, remove=True))
             arm.assert_not_called()
+
+    def test_invalid_operation_or_replaced_binding_fails_before_resource_reads(self):
+        vm = self.slots[-1]
+        with patch.object(cloud, 'get_resource') as resource, patch.object(cloud, 'arm') as arm:
+            for action in ('Unexpected', 'Transfer'):
+                with self.assertRaisesRegex(ValueError, 'unknown Azure operation'):
+                    self.execute(operation(vm, action))
+            for field in ('uid', 'instanceUID', 'poolUID', 'vmID', 'machine', 'zone', 'size', 'osDisk'):
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'slot identity'):
+                    self.execute(operation(vm, 'Release', **{field: 'replaced'}))
+            resource.assert_not_called()
+            arm.assert_not_called()
+
+    def test_seed_enrollment_verifies_and_observes_one_owned_vm(self):
+        vm = self.slots[1]
+        vm['spec']['owner'] = 'seed-1'
+        physical = self.inventory['tenon-1']
+        physical['tags']['tenon-uid'] = 'seed-1'
+        instance = vm.pop('status')['vmID']
+        vm['status'] = {}
+        release = dict(tenon='1'*64, mortise='2'*64, azurevm='3'*64)
+        op = operation(vm, 'Enroll', release=release, temporary=True)
+        services = {c: release[guest.artifact(c)] for c in guest.components('tenon-1', True)}
+        output = 'expires 4102444800\n' + '\n'.join(f'{k} {v}' for k, v in services.items())
+        with patch.object(cloud, 'get_resource', return_value=physical) as read, \
+                patch.object(cloud, 'run_command', return_value=output) as run:
+            result = self.execute(op)
+        read.assert_called_once()
+        self.assertEqual(result['vmID'], instance)
+        self.assertEqual(result['running'], services)
+        self.assertIn(instance, run.call_args.args[1])
+        self.assertIn(op['metadata']['uid'].replace('-', ''), run.call_args.args[1])
 
     def test_retire_preserves_disk_and_nic_and_retries_after_lost_reply(self):
         vm, actual = self.slots[3], self.inventory['tenon-3']

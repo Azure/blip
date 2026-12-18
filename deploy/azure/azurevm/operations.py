@@ -11,8 +11,9 @@ from . import cloud, guest, monitoring, node
 SIZE = r'Standard_[A-Z][A-Za-z]*[0-9][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*'
 
 
-def ordinal(name):
-    return node.slot_id(name)[1]
+def monitor(settings):
+    return monitoring.validate(dict(identity_id=settings['identityID'], client_id=settings['clientID'],
+                                    write_url=settings['writeURL']))
 
 
 def ownership(config, vm):
@@ -146,12 +147,11 @@ def valid_size(size):
     return len(size) <= 64 and re.fullmatch(SIZE, size)
 
 
-def retire_member(config, slots, ready, maintenance, authorize, remove, report, slot, run):
+def retire_member(slot, n, report, run, recovered, authorize, withdraw, remove):
     name, ip = slot['metadata']['name'], slot['status']['privateIP']
-    n = ordinal(name)
     member = report.get('storageID')
     if not report.get('authorized'):
-        check(config, slots, ready, maintenance, 2)
+        recovered()
         member = int(run(guest.storage_id(n)))
     # A retry after partial fan-out must target exactly the same ID, even if
     # the guest no longer serves. Do not stop it until every cell has recovered.
@@ -161,15 +161,16 @@ def retire_member(config, slots, ready, maintenance, authorize, remove, report, 
         authorize(storageID=member)
     # A removed node immediately rejects API requests, before the next LB
     # health probe. Stop sending it new connections while it still serves.
-    tags, _, _, nic = ownership(config, slot)
-    node.ensure_nic(config, nic, tags, name, withdrawing=True)
+    withdraw()
     remove(member, ip + ':7000')
-    check(config, slots, ready, maintenance, 2, leaving=name)
+    recovered(leaving=name)
 
 
-def transfer(config, slots, source, req, ready, maintenance, run, op, report, authorize):
+def transfer(config, slots, source, req, report, run, fence, recovered, authorize):
     voter, target = req['voter'], req['target']
-    dest = next(vm for vm in slots if vm['metadata']['name'] == target['name'])
+    dest = next((vm for vm in slots if vm['metadata']['name'] == target['name']), None)
+    if not dest or dest['metadata'].get('deletionTimestamp'):
+        raise RuntimeError('voter target changed')
     st = dest['status']
     if (voter not in node.VOTERS or source['status'].get('voter') != voter or st.get('voter')
             or dest['metadata']['uid'] != target['uid'] or st['vmID'] != target['vmID'] or st['machine'] != target['name']
@@ -179,15 +180,14 @@ def transfer(config, slots, source, req, ready, maintenance, run, op, report, au
     tags, rid, disk, nic = ownership(config, dest)
     vm = cloud.get_resource(rid, cloud.COMPUTE, tags)
     check_instance(vm, tags, None if st.get('osDisk') == node.LOCAL else disk, nic, st['vmID'])
-    prefix = guest.fence(str(UUID(st['vmID'])), int(req['sequence']), op)
+    prefix = fence(st['vmID'])
     def start(command):
         return cloud.run_command(rid, prefix + command)
     if not report.get('authorized'):
         if st.get('monitoring'):
-            m = st['monitoring']
-            cfg = monitoring.validate(dict(identity_id=m['identityID'], client_id=m['clientID'], write_url=m['writeURL']))
+            cfg = monitor(st['monitoring'])
             start(monitoring.install(dict(config, voter=True, monitoring=cfg), target['name']))
-        check(config, slots, ready, maintenance, 2)
+        recovered()
         authorize()
     # DNS discovery is not a fence. The old process must be durably stopped
     # before even issuing credentials for a new owner of this Paxos identity.
@@ -196,20 +196,20 @@ def transfer(config, slots, source, req, ready, maintenance, run, op, report, au
     node.start_voter(config, voter, st['running']['node'], start)
     source['status'].pop('voter')
     st['voter'] = voter
-    check(config, slots, ready, maintenance, 2)
+    recovered()
     return {'voter': voter}
 
 
-def execute(config, operation, slots, ready, maintenance, authorize, remove, blip):
-    req = operation['spec']['request']
-    action = req['action']
-    op = UUID(operation['metadata']['uid']).hex
-    sequence = int(req['sequence'])
+def binding(req, slots):
     name, uid, size = req['node'], req['uid'], req['size']
-    n = ordinal(name)
-    role = name.partition('-')[0]
+    role, n = node.slot_id(name)
+    action = req['action']
+    if action not in ('Enroll', 'Drain', 'Retire', 'Release') and not (action == 'Transfer' and role == 'tenon'):
+        raise ValueError('unknown Azure operation')
     temporary = bool(req.get('temporary'))
-    slot = next(vm for vm in slots if vm['metadata']['name'] == name)
+    slot = next((vm for vm in slots if vm['metadata']['name'] == name), None)
+    if not slot:
+        raise ValueError('missing AzureVM binding')
     meta, status = slot['metadata'], slot.get('status') or {}
     spec = slot['spec']
     if (not uid or meta['uid'] != uid or meta.get('deletionTimestamp') or spec['role'] != role
@@ -221,24 +221,75 @@ def execute(config, operation, slots, ready, maintenance, authorize, remove, bli
             or (action not in ('Transfer', 'Enroll') and (not req.get('remove') or status.get('voter')))
             or req.get('vmID') != status.get('vmID') or req.get('machine') != status.get('machine')):
         raise ValueError('stale or invalid slot identity')
+    if req.get('osDisk') and req['osDisk'] != node.LOCAL:
+        raise ValueError('unknown OS disk placement')
+    if action == 'Enroll':
+        if status.get('vmID'):
+            raise RuntimeError('already enrolled')
+    elif not status.get('vmID') or req['machine'] != name or status['privateIP'] != node.private_ip(name):
+        raise ValueError('missing instance or unexpected address')
+    return slot, role, n
+
+
+def enroll(config, req, role, resources, fence, blip):
+    name, size = req['node'], req['size']
+    temporary = bool(req.get('temporary'))
+    tags, vm_id, disk, nic = resources
+    if req.get('monitoring'):
+        config['monitoring'] = monitor(req['monitoring'])
+    release = req['release']
+    pinned = {c: node.digest(release[guest.artifact(c)]) for c in guest.components(name, temporary)}
+    if not temporary:
+        config.update({guest.artifact(c) + '_sha': sha for c, sha in pinned.items()})
+        if role == 'blip':
+            config['assets'] = release['assets']
+        instance = node.ensure_node(config, name, size, req['uid'], fence=fence)
+    vm = cloud.get_resource(vm_id, cloud.COMPUTE, tags)
+    if temporary:
+        instance = vm['properties']['vmId']
+    check_instance(vm, tags, disk, nic, instance)
+    check_shape(config, name, vm, size, req['zone'])
+    result = dict(vmID=instance, machine=vm_id.split('/')[-1], privateIP=node.private_ip(name))
+    if req.get('osDisk') == node.LOCAL:
+        result['osDisk'] = node.LOCAL
+    if req.get('monitoring'):
+        if not node.has_identity(config['monitoring'], vm):
+            raise RuntimeError('missing monitoring identity')
+        result['monitoring'] = req['monitoring']
+    output = cloud.run_command(vm_id, fence(instance) + guest.observe(name, temporary))
+    running, expires = guest.parse(output, name, temporary)
+    if running != pinned:
+        raise RuntimeError('running components do not match enrollment release')
+    if role == 'blip':
+        blip.resume(req)
+    return dict(result, running=running, expires=expires)
+
+
+def execute(config, operation, slots, ready, maintenance, authorize, remove, blip):
+    req = operation['spec']['request']
+    name, action = req['node'], req['action']
+    if operation['metadata']['name'] != name:
+        raise ValueError('invalid AzureOperation target')
+    op = UUID(operation['metadata']['uid']).hex
+    sequence = int(req['sequence'])
+    slot, role, n = binding(req, slots)
     config = dict(config, zone=req['zone'])
     local = req.get('osDisk') == node.LOCAL
-    if req.get('osDisk') and not local:
-        raise ValueError('unknown OS disk placement')
     if local:
+        node.local_size(req['size'], config['storage_gib'] if role == 'blip' else 0)
         config['osDisk'] = node.LOCAL
-        node.local_size(size, config['storage_gib'] if role == 'blip' else 0)
-    if req.get('monitoring'):
-        m = req['monitoring']
-        config['monitoring'] = monitoring.validate(dict(identity_id=m['identityID'], client_id=m['clientID'],
-                                                       write_url=m['writeURL']))
     tags, vm_id, disk, nic = ownership(config, slot)
+    status = slot.get('status') or {}
     if status.get('osDisk') == node.LOCAL or (action == 'Enroll' and local):
         disk = None
-    instance = status.get('vmID')
-    if action != 'Enroll':
-        if not instance or req['machine'] != name or status['privateIP'] != node.private_ip(name):
-            raise ValueError('missing instance or unexpected address')
+
+    def fence(instance):
+        return guest.fence(str(UUID(instance)), sequence, op)
+
+    if action == 'Enroll':
+        return enroll(config, req, role, (tags, vm_id, disk, nic), fence, blip)
+
+    instance = status['vmID']
     if action == 'Retire':
         resources = req['resources']
         if role == 'blip' and resources.get('blip'):
@@ -247,46 +298,20 @@ def execute(config, operation, slots, ready, maintenance, authorize, remove, bli
     if action == 'Release':
         release(vm_id, tags, disk, nic, req['resources'])
         return {'released': instance}
-    if action == 'Enroll':
-        if instance:
-            raise RuntimeError('already enrolled')
-        pinned = {c: node.digest(req['release'][guest.artifact(c)]) for c in guest.components(name, temporary)}
-        config.update({guest.artifact(c) + '_sha': sha for c, sha in pinned.items()})
-        if temporary:
-            instance = cloud.get_resource(vm_id, cloud.COMPUTE, tags)['properties']['vmId']
-        else:
-            if role == 'blip':
-                config['assets'] = req['release']['assets']
-            instance = node.ensure_node(config, name, size, uid,
-                                        fence=lambda vm: guest.fence(str(UUID(vm)), sequence, op))
     vm = cloud.get_resource(vm_id, cloud.COMPUTE, tags)
     check_instance(vm, tags, disk, nic, instance)
-    check_shape(config, name, vm, size, req['zone'])
-    prefix = guest.fence(str(UUID(instance)), sequence, op)
+    check_shape(config, name, vm, req['size'], req['zone'])
+    prefix = fence(instance)
 
     def run(command):
         return cloud.run_command(vm_id, prefix + command)
 
-    if action == 'Enroll':
-        result = dict(vmID=instance, machine=vm_id.split('/')[-1], privateIP=node.private_ip(name))
-        if local:
-            result['osDisk'] = node.LOCAL
-        if req.get('monitoring'):
-            if not node.has_identity(config['monitoring'], vm):
-                raise RuntimeError('missing monitoring identity')
-            result['monitoring'] = req['monitoring']
-        running, expires = guest.parse(run(guest.observe(name, temporary)), name, temporary)
-        if running != pinned:
-            raise RuntimeError('running components do not match enrollment release')
-        if role == 'blip':
-            blip.resume(req)
-        return dict(result, running=running, expires=expires)
+    def recovered(*, leaving=None):
+        return check(config, slots, ready, maintenance, 2, leaving=leaving)
 
     report = operation['status']
     if action == 'Transfer':
-        return transfer(config, slots, slot, req, ready, maintenance, run, op, report, authorize)
-    if action != 'Drain':
-        raise ValueError('unknown Azure operation')
+        return transfer(config, slots, slot, req, report, run, fence, recovered, authorize)
     resources = check_handoff(tags, disk, nic, vm_id)
     if role == 'blip':
         beat = status.get('blip') or {}
@@ -301,9 +326,12 @@ def execute(config, operation, slots, ready, maintenance, authorize, remove, bli
         if pin:
             resources['blip'] = pin
     else:
-        if role == 'tenon':
-            retire_member(config, slots, ready, maintenance, authorize, remove, report, slot, run)
-        else:
+        def withdraw():
             node.ensure_nic(config, nic, tags, name, withdrawing=True)
-        run(guest.drain(name, op, True, temporary=temporary))
+
+        if role == 'tenon':
+            retire_member(slot, n, report, run, recovered, authorize, withdraw, remove)
+        else:
+            withdraw()
+        run(guest.drain(name, op, True, temporary=bool(req.get('temporary'))))
     return {'drained': instance, 'resources': resources}

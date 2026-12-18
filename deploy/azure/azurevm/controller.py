@@ -116,14 +116,15 @@ def sample_node(tls, vm):
     # Never fail over a node-local sample, nor target an address supplied by status.
     name = vm['metadata']['name']
     st = vm.get('status') or {}
-    if not st.get('vmID') or st.get('privateIP') != node.private_ip(name):
+    ip = node.private_ip(name)
+    if not st.get('vmID') or st.get('privateIP') != ip:
         return
     at = int(time.time())
-    sample = exchange(tls, node.private_ip(name), '/tenon/admin/capacity', None, 'GET')
+    sample = exchange(tls, ip, '/tenon/admin/capacity', None, 'GET')
     if sample:
         path = VMS + '/' + name
-        report = dict(at=at, vmID=st['vmID'], values=sample, ready=ready(st['privateIP']),
-                      coordinator=bool(st.get('voter')) and ready(st['privateIP'], 8081))
+        report = dict(at=at, vmID=st['vmID'], values=sample, ready=ready(ip),
+                      coordinator=bool(st.get('voter')) and ready(ip, 8081))
         try:
             status(tls, path, vm, tenon=report)
         except Conflict:
@@ -187,24 +188,44 @@ def sync(tls, config, pool, active):
             break
 
 
+def bindings(tls, name, action):
+    # Only voter handoff and storage removal must compare every cell with
+    # the full membership. Never authorize either from a probe snapshot.
+    if action in ('Transfer', 'Drain') and name.startswith('tenon-'):
+        return list(items(tls, VMS))
+    slot = request(tls, VMS + '/' + name)
+    if not slot or slot['metadata']['name'] != name:
+        raise RuntimeError('missing AzureVM binding')
+    return [slot]
+
+
 def execute(tls, config, op):
     name = op['metadata']['name']
+    uid = op['metadata']['uid']
     path = ACTIONS + '/' + name
     local = config['local']
     req = op['spec']['request']
+    action = req['action']
+    if name != req['node'] or name == local:
+        raise ValueError('invalid AzureOperation target')
     claim = uuid4().hex
+
+    def claimed(fresh):
+        meta = (fresh or {}).get('metadata') or {}
+        report = (fresh or {}).get('status') or {}
+        if (meta.get('uid') != uid or meta.get('name') != name or meta.get('deletionTimestamp')
+                or report.get('claim') != claim or report.get('holder') != local or report.get('result')
+                or report.get('until', 0) <= time.time()):
+            raise RuntimeError('lost AzureOperation claim')
+        return fresh
+
     try:
-        op = status(tls, path, op, claim=claim, holder=local, until=int(time.time()) + LEASE)
+        op = claimed(status(tls, path, op, claim=claim, holder=local, until=int(time.time()) + LEASE))
     except Conflict:
         return  # Another replica claimed it first.
 
     def current():
-        fresh = request(tls, path)
-        if (not fresh or fresh['metadata']['uid'] != op['metadata']['uid'] or fresh['metadata'].get('deletionTimestamp')
-                or fresh['status']['claim'] != claim or fresh['status']['until'] <= time.time()
-                or fresh['status'].get('result')):
-            raise RuntimeError('lost AzureOperation claim')
-        return fresh
+        return claimed(request(tls, path))
 
     def remove(member, address):
         current()
@@ -224,10 +245,7 @@ def execute(tls, config, op):
     token = cloud.before_write.set(current)
     started = time.monotonic()
     try:
-        if req['action'] == 'Enroll':
-            slots = [request(tls, VMS + '/' + req['node'])]
-        else:
-            slots = list(items(tls, VMS))
+        slots = bindings(tls, name, action)
         result = operations.execute(config, op, slots, ready,
                                     lambda: request(tls, '/tenon/admin/maintenance?members=true'),
                                     lambda **fields: status(tls, path, current(), authorized=True, **fields), remove,
@@ -235,16 +253,16 @@ def execute(tls, config, op):
                                                config.get('storage_gib')))
         fields = dict(result=result, message='', until=0)
     except Exception as error:
-        logging.exception('Executing %s (%s) failed', req['action'], name)
+        logging.exception('Executing %s (%s) failed', action, name)
         reason = error.controller_message() if isinstance(error, cloud.AzureError) else type(error).__name__
         if type(error) is RuntimeError:
             reason = str(error)
-        fields = dict(message=f"{req['action']}: {reason}; retrying", until=int(time.time()) + 10)
+        fields = dict(message=f'{action}: {reason}; retrying', until=int(time.time()) + 10)
     finally:
         cloud.before_write.reset(token)
         stop.set()
         lease.join()
-    metrics.record(req['action'], 'result' in fields, time.monotonic() - started)
+    metrics.record(action, 'result' in fields, time.monotonic() - started)
     status(tls, path, current(), **fields)
 
 
