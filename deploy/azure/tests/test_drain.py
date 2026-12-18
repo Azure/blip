@@ -243,11 +243,18 @@ class DrainTest(unittest.TestCase):
         self.assertIn('systemctl stop blip', self.run.call_args.args[1])
         result = self.op['status']['result']
         req = dict(self.op['spec']['request'], action='Retire', resources=result['resources'])
-        blip = drain.Blip(lambda *a, **kw: self.api(None, *a, **kw), lambda path: controller.items(None, path),
-                          lambda: None, GIB)
+        request = Mock(side_effect=lambda *a, **kw: self.api(None, *a, **kw))
+        blip = drain.Blip(request, lambda path: controller.items(None, path), lambda: None, GIB)
         layout['phase'] = 'Degraded'
         layout['slots'][0]['offline'] = True
         blip.retiring(req)
+        reads = [c.args[0] for c in request.call_args_list if '/bliphosts/' in c.args[0]]
+        self.assertCountEqual([path.rsplit('/', 1)[1] for path in reads], [NAME, origin, 'blip-2'])
+        peer = self.objects[next(path for path in reads if path.endswith('/' + origin))]
+        with patch.dict(peer['metadata'], deletionTimestamp='now'), self.assertRaisesRegex(RuntimeError, 'deleting'):
+            blip.retiring(req)
+        with patch.dict(peer['status'], session='restarted'), self.assertRaisesRegex(RuntimeError, 'waiting for snapshot'):
+            blip.retiring(req)
         layout['slots'][1]['offline'] = True
         with self.assertRaisesRegex(RuntimeError, 'waiting for snapshot'):
             blip.retiring(req)

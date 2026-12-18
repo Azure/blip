@@ -59,7 +59,8 @@ class Blip:
         if (meta.get('labels', {}).get(NODE) != name or host['spec']['address'] != dest['address']
                 or dest['address'] != a.get('blip.tenon.io/address')):
             raise RuntimeError('unexpected Blip host identity')
-        return base, meta
+        # Use identity and session from the same checked host revision.
+        return base, meta, host.get('status') or {}
 
     def conditional(self, base, resource, meta, write):
         # The pool and drain mark share one infrastructure tenant. Bind the
@@ -126,12 +127,10 @@ class Blip:
                 if host == stopped:
                     continue  # its two neighbours must still serve both mirrors
                 if host not in peers:
-                    target, h = self.host(host)
-                    obj = self.request(target + 'bliphosts/' + host)
-                    st = obj.get('status') or {}
+                    target, _, st = self.host(host)
                     pools = list(self.items(target + 'diskpools'))
-                    if (obj['metadata']['uid'] != h['uid'] or not st.get('ready') or not st.get('session')
-                            or not (st.get('storage') or {}).get('striping') or len(pools) != 1 or not ready(pools[0])):
+                    if (not st.get('ready') or not st.get('session') or not (st.get('storage') or {}).get('striping')
+                            or len(pools) != 1 or not ready(pools[0])):
                         raise RuntimeError(f'waiting for stripe host {host}')
                     peers[host] = st['session'], live(pools[0], host)['uid']
                 session, pool = peers[host]
@@ -143,7 +142,7 @@ class Blip:
 
     def retiring(self, req):
         pin = req['resources']['blip']
-        base, meta = self.host(req['node'])
+        base, meta, _ = self.host(req['node'])
         mark = f"azurevm/handoff/{req['uid']}/{req['vmID']}"
         if (base != pin['base'] or meta['uid'] != pin['host'] or meta.get('annotations', {}).get(DRAIN) != mark
                 or self.pool(base, req)['metadata']['uid'] != pin['pool']):
@@ -182,7 +181,7 @@ class Blip:
     def resume(self, req):
         # Only after the successor passed its fenced service inventory. A
         # repair may also be taking over an interrupted removal of this VM.
-        base, meta = self.host(req['node'])
+        base, meta, _ = self.host(req['node'])
         mark = meta.get('annotations', {}).get(DRAIN)
         prior = req.get('restore')
         if prior:
@@ -225,7 +224,7 @@ class Blip:
 
     def drain(self, req, report, authorize, run, op, beat):
         name, remove = req['node'], not req.get('replace')
-        base, meta = self.host(name)
+        base, meta, _ = self.host(name)
         mark = f"azurevm/{'remove' if remove else 'handoff'}/{req['uid']}/{req['vmID']}"
         owner = meta.get('annotations', {}).get(DRAIN)
         if owner is not None and owner != mark:
@@ -271,7 +270,7 @@ class Blip:
 
         def recheck():
             self.empty(base, remove)
-            target, fresh = self.host(name)
+            target, fresh, _ = self.host(name)
             if (target != base or fresh['uid'] != meta['uid'] or fresh.get('annotations', {}).get(DRAIN) != mark):
                 raise RuntimeError('Blip drain target changed during guest command')
             return fresh
