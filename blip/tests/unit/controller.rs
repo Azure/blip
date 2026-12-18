@@ -22,7 +22,21 @@ fn compares_only_patched_fields() {
     assert!(applied(&json!({"hosts": {"a": {"base": null}}}), &v));
     assert!(!applied(&json!({"hosts": {"a": {"phase": "Copying"}}}), &v));
     assert!(!applied(&json!({"hosts": {"c": {"phase": "Ready"}}}), &v));
-    let mut k = json!({"hosts": {"a": {"keys": [1], "phase": "Ready"}}, "keys": 2});
-    unkey(&mut k);
-    assert_eq!(k, json!({"hosts": {"a": {"phase": "Ready"}}}));
+}
+
+#[test]
+fn status_patch_keeps_proofs_and_sealed_keys_out_of_logs_only() {
+    let mut status = json!({"hosts": {"a": {"keys": [1], "phase": "Ready"}}, "keys": 2,
+        "striping": {"phase":"Ready"}, "copies":[{"keys":[3]}]});
+    status["striping"]["reuse"] = Value::String("x".repeat(1 << 20));
+    let proof = status["striping"]["reuse"].as_str().unwrap().as_ptr();
+    let mut patch = status_patch("uid", status);
+    let sent = &mut patch["status"];
+    assert_eq!(sent["striping"]["reuse"].as_str().unwrap().as_ptr(), proof);
+    assert_eq!(sent["hosts"]["a"]["keys"], json!([1]));
+    redact(sent);
+    assert_eq!(
+        *sent,
+        json!({"hosts": {"a": {"phase": "Ready"}}, "striping": {"phase":"Ready"}, "copies":[{}]})
+    );
 }

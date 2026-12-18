@@ -15,8 +15,43 @@ use crate::host::displaced;
 
 pub const FINALIZER: &str = "compute.tenon.io/blip";
 
+/// Borrow the watched status, including any large Snapshot block proofs.
+pub trait Managed: Resource {
+    fn observed(&self) -> (&'static str, &Value);
+}
+
+impl Managed for crate::pool::DiskPool {
+    fn observed(&self) -> (&'static str, &Value) {
+        ("DiskPool", &self.status)
+    }
+}
+
+impl Managed for crate::volume::Volume {
+    fn observed(&self) -> (&'static str, &Value) {
+        ("Volume", &self.status)
+    }
+}
+
+impl Managed for crate::snapshot::Snapshot {
+    fn observed(&self) -> (&'static str, &Value) {
+        ("Snapshot", &self.status)
+    }
+}
+
+impl Managed for crate::iface::Iface {
+    fn observed(&self) -> (&'static str, &Value) {
+        ("NetworkInterface", &self.status)
+    }
+}
+
+impl Managed for crate::vm::Vm {
+    fn observed(&self) -> (&'static str, &Value) {
+        ("VirtualMachine", &self.status)
+    }
+}
+
 pub trait Reconciler: Send + Sync + 'static {
-    type Obj: Resource;
+    type Obj: Managed;
     const LABEL: &'static str;
     /// Converges the host to a live object. Ok is its new status; Err becomes phase Failed.
     fn reconcile(&self, obj: &Self::Obj) -> impl Future<Output = Result<Value, String>> + Send;
@@ -126,37 +161,25 @@ async fn handle<R: Reconciler>(
         (Err(e), Some(h)) => json!({"hosts": {h: {"phase": "Failed", "message": e}}}),
     };
     // Only the returned fields count, so others (like other hosts' entries) are kept.
-    let o = serde_json::to_value(obj).map_err(|e| e.to_string())?;
-    if displaced() || applied(&status, &o["status"]) {
+    let (kind, observed) = obj.observed();
+    if displaced() || applied(&status, observed) {
         return Ok(false);
     }
-    // Keep sealed keys and potentially multi-MiB block proofs out of logs.
-    let mut shown = status.clone();
-    if let Some(layout) = shown.get_mut("striping").and_then(Value::as_object_mut) {
-        layout.remove("reuse");
-    }
-    unkey(&mut shown);
-    eprintln!(
-        "{} {}/{}: {shown}",
-        o["kind"].as_str().unwrap_or_default(),
-        m.namespace,
-        m.name
-    );
-    api.patch(
-        &m.namespace,
-        &m.name,
-        MERGE_PATCH,
-        &status_patch(&m.uid, status),
-    )
-    .await
-    .map(|_| false)
-    .map_err(|e| e.to_string())
+    let mut patch = status_patch(&m.uid, status);
+    let result = api.patch(&m.namespace, &m.name, MERGE_PATCH, &patch).await;
+    // Redact the sent patch in place rather than cloning proofs for logging.
+    let shown = &mut patch["status"];
+    redact(shown);
+    eprintln!("{kind} {}/{}: {shown}", m.namespace, m.name);
+    result.map(|_| false).map_err(|e| e.to_string())
 }
 
 // A cached finalizer may already have been released by another worker. Tenon rejects a
 // different UID, while allowing other replicas to advance the resource version.
 fn status_patch(uid: &str, status: Value) -> Value {
-    json!({"metadata": {"uid": uid}, "status": status})
+    let mut patch = json!({"metadata": {"uid": uid}});
+    patch["status"] = status;
+    patch
 }
 
 /// Whether merging `patch` into `v` would change nothing.
@@ -167,10 +190,15 @@ pub fn applied(patch: &Value, v: &Value) -> bool {
     }
 }
 
-fn unkey(v: &mut Value) {
-    if let Some(m) = v.as_object_mut() {
-        m.remove("keys");
-        m.values_mut().for_each(unkey);
+fn redact(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            m.remove("keys");
+            m.remove("reuse");
+            m.values_mut().for_each(redact);
+        }
+        Value::Array(a) => a.iter_mut().for_each(redact),
+        _ => (),
     }
 }
 

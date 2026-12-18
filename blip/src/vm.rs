@@ -71,7 +71,7 @@ pub struct Vm {
     kind: String,
     metadata: Meta,
     spec: Spec,
-    status: Value,
+    pub(crate) status: Value,
 }
 
 impl Resource for Vm {
@@ -363,8 +363,16 @@ impl Vm {
         Ok(Some(self.status("Stopped", vec![])))
     }
 
+    pub fn volumes(&self) -> impl Iterator<Item = &str> {
+        self.spec.disks.iter().map(|d| d.volume.as_str())
+    }
+
+    pub fn interfaces(&self) -> impl Iterator<Item = &str> {
+        self.spec.networks.iter().map(|n| n.interface.as_str())
+    }
+
     pub fn uses_volume(&self, key: &Key) -> bool {
-        self.metadata.namespace == key.0 && self.spec.disks.iter().any(|d| d.volume == key.1)
+        self.metadata.namespace == key.0 && self.volumes().any(|name| name == key.1)
     }
 
     pub fn running(&self) -> Option<(u64, u64)> {
@@ -373,7 +381,7 @@ impl Vm {
     }
 
     pub fn uses_interface(&self, key: &Key) -> bool {
-        self.metadata.namespace == key.0 && self.spec.networks.iter().any(|n| n.interface == key.1)
+        self.metadata.namespace == key.0 && self.interfaces().any(|name| name == key.1)
     }
 
     fn status(&self, phase: &str, mut volumes: Vec<String>) -> Value {
