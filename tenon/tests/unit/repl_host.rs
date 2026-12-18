@@ -133,6 +133,55 @@ mod recovery_tests {
     }
 
     #[test]
+    fn recovery_pins_only_the_latest_live_slots_and_rejects_holes() -> io::Result<()> {
+        let disk = SimDisk::new(74);
+        let h = open_disk(&disk)?;
+        let meta = |g, gc, len| {
+            let m = Meta { gc, len, commit: len, ..Meta::default() };
+            Mutation::Put(key(b'm', g, &[]), encode(&m).into())
+        };
+        let slot = |g, i, rev| (lkey(g, i), encode(&Entry { rev, data: None }).to_vec());
+        let mut l = h.lsm.borrow_mut();
+        let old = l.cur_wal();
+        l.retain = old;
+        // Bad encodings below gc and overwritten in the next WAL are not live.
+        let log = [(lkey(0, 0), vec![]), (lkey(0, 1), vec![]), slot(0, 2, 12), slot(1, 0, 8)];
+        l.write_split(vec![meta(0, 1, 4), meta(1, 0, 1)], &log, vec![Mutation::Delete(vec![0])])?;
+        l.barrier()?;
+        let new = l.cur_wal();
+        let log = [slot(0, 3, 9), slot(1, 0, 10), slot(0, 1, 11), slot(0, 3, 13)];
+        l.write_split(vec![], &log, vec![])?;
+        l.sync()?;
+        drop(l);
+        drop(h);
+        disk.crash();
+        let h = open_disk(&disk)?;
+        let revs = |g| h.stored[&g].0.log.v.iter().map(|e| e.rev).collect::<Vec<_>>();
+        assert_eq!(revs(0), [11, 12, 13]);
+        assert_eq!(revs(1), [10]);
+        assert_eq!(h.lsm.borrow().retain, old);
+        assert_eq!(h.wals[&old][&0].0, [2..3, 0..0]);
+        assert!(!h.wals[&old].contains_key(&1));
+        assert_eq!(h.wals[&new][&0].0, [1..2, 3..4]);
+        assert_eq!(h.wals[&new][&1].0, [0..1, 0..0]);
+
+        // A slot in the next group cannot fill g0's hole. Once filled, its latest
+        // encoding must decode, even if an older copy was valid.
+        let mut l = h.lsm.borrow_mut();
+        l.write(vec![meta(0, 1, 5)])?;
+        l.sync()?;
+        let err = open_disk(&disk).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "group 0: log hole");
+        l.write_split(vec![], &[slot(0, 4, 14), (lkey(0, 4), vec![])], vec![])?;
+        l.sync()?;
+        let err = open_disk(&disk).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "group 0: corrupt log entry");
+        Ok(())
+    }
+
+    #[test]
     fn gated_entry_is_tried_once_per_step_and_pins_its_suffix() -> io::Result<()> {
         let mut h = fixture(7);
         deliver(&mut h, state(1, &[vec![5, 6, 7]], vec![]));

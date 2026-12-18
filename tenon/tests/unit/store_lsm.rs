@@ -286,6 +286,26 @@ fn cell_log_recovery_and_pins() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn replay_rechecks_even_shadowed_log_records() -> io::Result<()> {
+    let disk = SimDisk::new(7);
+    let open = || Lsm::open(Box::new(disk.clone()), small());
+    let mut l = open()?;
+    let slot = |i, v| (key(i), vec![v]);
+    l.write_split(vec![], &[slot(0, 1)], vec![])?;
+    l.write_split(vec![], &[slot(0, 2), slot(1, 3), slot(0, 4)], vec![])?;
+    l.sync()?;
+    drop(l);
+    disk.crash();
+    let mut l = open()?;
+    assert_eq!(l.take_log(|_| true)?, [(0, vec![slot(1, 3), slot(0, 4)])]);
+    let mut l = open()?;
+    // Damage the first batch after open verified it, before the cell reads its log.
+    disk.write_at("wal.0", 8, &[0xff])?;
+    assert_eq!(l.take_log(|_| true).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    Ok(())
+}
+
 fn random_value(rng: &mut Rng) -> Vec<u8> {
     let mut v: Vec<u8> = (0..rng.below(6)).map(|_| rng.next() as u8).collect();
     if rng.below(8) == 0 {

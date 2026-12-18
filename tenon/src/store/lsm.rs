@@ -368,7 +368,8 @@ impl Lsm {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "manifest id"));
         }
         let next_id = next_id + 1;
-        let (mut wal, mut batches, mut log) = (None, Vec::new(), Vec::new());
+        let (mut wal, mut log) = (None, Vec::new());
+        let (mut mem, mut mem_bytes) = (Mem::new(), 0);
         let mut wal_offsets = BTreeMap::new();
         let mut offset = 0;
         for id in wals {
@@ -379,7 +380,9 @@ impl Lsm {
             // Log puts are read on demand, not held whole.
             let w = Wal::replay(&*disk, name, id == last, |record, (rows, l)| {
                 if id >= wal_id || crate::repl::bug(51) {
-                    batches.push(rows);
+                    for m in rows {
+                        mem_bytes += Self::apply(&mut mem, m);
+                    }
                 }
                 if let Some((k, _)) = l.first() {
                     log.push((id, k.first().copied().unwrap_or_default(), record));
@@ -396,7 +399,7 @@ impl Lsm {
         let wal = wal.unwrap();
         // The replayed WAL counts as log: else a node killed before every freeze never rotates it.
         let log_bytes = if crate::repl::bug(128) { 0 } else { wal.off as usize };
-        let mut lsm = Lsm {
+        Ok(Lsm {
             cache: RefCell::new(Cache::new(opts.cache_bytes)),
             bulk: RefCell::new(Cache::new(opts.cache_bytes / 16)),
             hot: RefCell::default(),
@@ -411,8 +414,8 @@ impl Lsm {
             opts,
             disk,
             wal_id,
-            mem: BTreeMap::new(),
-            mem_bytes: 0,
+            mem,
+            mem_bytes,
             log_bytes,
             debt: 0,
             imm: Arc::default(),
@@ -425,9 +428,7 @@ impl Lsm {
             wal_offsets,
             wal_bytes: 0,
             copy_at: 0,
-        };
-        batches.into_iter().flatten().for_each(|m| lsm.apply(m));
-        Ok(lsm)
+        })
     }
 
     /// Set the fixed on-disk cell layout once, immediately after `open`, on every restart.
@@ -582,7 +583,14 @@ impl Lsm {
         self.log_bytes +=
             log.iter().map(|(k, v)| prefix.as_slice().len() + k.len() + v.len()).sum::<usize>();
         let before = self.mem_bytes;
-        batch.into_iter().chain(mem).for_each(|m| self.apply(m));
+        let hot = self.hot.get_mut();
+        for m in batch.into_iter().chain(mem) {
+            if !hot.is_empty() {
+                let (Mutation::Put(k, _) | Mutation::Delete(k) | Mutation::Merge(k, _)) = &m;
+                hot.remove(k);
+            }
+            self.mem_bytes += Self::apply(&mut self.mem, m);
+        }
         if self.worker.is_none() {
             let ratio = match self.score() >= 1.0 || self.levels.len() > MAX_RUNS {
                 true => SLOW_RATIO,
@@ -618,34 +626,47 @@ impl Lsm {
     pub fn take_log(&mut self, mut keep: impl FnMut(&[u8]) -> bool) -> io::Result<Logs> {
         let mut out = Logs::new();
         let mut seen = BTreeSet::new();
-        let prefix = self.prefix();
-        let mut name = String::new();
-        let records = std::mem::take(&mut self.owners[self.cell as usize].log);
-        for (id, _, record) in records.into_iter().rev() {
+        self.replay_log(|id, k, v| {
             if out.last().is_none_or(|r| r.0 != id) {
-                name = format!("wal.{id}");
                 out.push((id, Vec::new()));
             }
-            let bad = || io::Error::new(io::ErrorKind::InvalidData, "corrupt WAL log");
-            let (_, log) = record.read(&*self.disk, &name)?.ok_or_else(bad)?;
-            let kept = &mut out.last_mut().unwrap().1;
-            for (mut k, v) in log.into_iter().rev() {
-                if let Some(cell) = prefix {
-                    if k.first() != Some(&cell) {
-                        return Err(bad());
-                    }
-                    k.remove(0);
-                }
-                if keep(&k) && seen.insert(k.clone()) {
-                    kept.push((k, v));
-                }
+            if keep(&k) && seen.insert(k.clone()) {
+                out.last_mut().unwrap().1.push((k, v));
             }
-        }
+        })?;
         for (_, kept) in &mut out {
             kept.reverse();
         }
         out.reverse();
         Ok(out)
+    }
+
+    /// Consume this cell's log puts newest first, including rewrites. The host can
+    /// deduplicate directly in its slot index instead of materializing `Logs` too.
+    pub(crate) fn replay_log(
+        &mut self,
+        mut put: impl FnMut(u64, Vec<u8>, Vec<u8>),
+    ) -> io::Result<()> {
+        let prefix = self.prefix();
+        let records = std::mem::take(&mut self.owners[self.cell as usize].log);
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "corrupt WAL log");
+        for wal in records.chunk_by(|a, b| a.0 == b.0).rev() {
+            let id = wal[0].0;
+            let name = format!("wal.{id}");
+            for (_, _, record) in wal.iter().rev() {
+                let (_, log) = record.read(&*self.disk, &name)?.ok_or_else(bad)?;
+                for (mut k, v) in log.into_iter().rev() {
+                    if let Some(cell) = prefix {
+                        if k.first() != Some(&cell) {
+                            return Err(bad());
+                        }
+                        k.remove(0);
+                    }
+                    put(id, k, v);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn memtable_bytes(&self) -> usize {
@@ -951,21 +972,19 @@ impl Lsm {
             .collect()
     }
 
-    fn apply(&mut self, m: Mutation) {
-        let (Mutation::Put(k, _) | Mutation::Delete(k) | Mutation::Merge(k, _)) = &m;
-        if !self.hot.get_mut().is_empty() {
-            self.hot.get_mut().remove(k);
-        }
+    /// Apply a physical mutation and return its charge, the same on replay and write.
+    fn apply(mem: &mut Mem, m: Mutation) -> usize {
         let (n, k, base) = match m {
             Mutation::Put(k, v) => (k.len() + v.len(), k, Base::Put(v)),
             Mutation::Delete(k) => (k.len(), k, Base::Del),
             Mutation::Merge(k, op) => {
-                self.mem_bytes += k.len() + 16 + op.len();
-                return self.mem.entry(k).or_default().ops.push(op);
+                let n = k.len() + 16 + op.len();
+                mem.entry(k).or_default().ops.push(op);
+                return n;
             }
         };
-        self.mem_bytes += n + 16;
-        self.mem.insert(k, base.into());
+        mem.insert(k, base.into());
+        n + 16
     }
 
     fn new_id(&self) -> u64 {

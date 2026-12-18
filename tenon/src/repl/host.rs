@@ -520,28 +520,28 @@ impl<M: Apply> Host<M> {
         let slot = |k: &[u8]| {
             Some((key_g(k)?, u64::from_be_bytes(k.get(5..13)?.try_into().ok()?) as usize))
         };
-        // Every live log put (gc..len), later writes of a slot first; the pins they hold.
-        let (mut puts, mut wals) = (BTreeMap::new(), BTreeMap::<_, BTreeMap<_, Pins>>::new());
-        for (id, log) in l.take_log(|k| {
-            slot(k).is_some_and(|(g, i)| metas.get(&g).is_some_and(|m| (m.gc..m.len).contains(&i)))
-        })? {
-            for (k, v) in log {
-                let Some((g, i)) = slot(&k) else {
-                    continue;
-                };
-                wals.entry(id).or_default().entry(g).or_default().add(i..i + 1);
-                puts.insert((g, i), v);
+        // First put seen is the newest copy of a slot. Keep just that copy and its WAL id.
+        let mut puts = BTreeMap::new();
+        l.replay_log(|id, k, v| {
+            if let Some((g, i)) = slot(&k)
+                && metas.get(&g).is_some_and(|m| (m.gc..m.len).contains(&i))
+            {
+                puts.entry((g, i)).or_insert((id, v));
             }
-        }
-        l.retain = wals.keys().next().copied().unwrap_or(u64::MAX);
+        })?;
+        // Consume in group and slot order so each encoded entry dies as we decode it.
+        let mut puts = puts.into_iter();
+        let mut wals = BTreeMap::<_, BTreeMap<_, Pins>>::new();
         let mut stored_alive = BTreeMap::new();
         for (g, m) in metas {
             let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
             let bad = |m: &str| bad(&format!("group {g}: {m}"));
             let (gc, len) = (m.gc, m.len);
             let e = |i| {
-                let v = puts.get(&(g, i)).ok_or_else(|| bad("log hole"))?;
-                decode(v).ok_or_else(|| bad("corrupt log entry"))
+                let (_, (id, v)) =
+                    puts.next().filter(|p| p.0 == (g, i)).ok_or_else(|| bad("log hole"))?;
+                wals.entry(id).or_default().entry(g).or_default().add(i..i + 1);
+                decode(&v).ok_or_else(|| bad("corrupt log entry"))
             };
             let v = (gc..len).map(e).collect::<io::Result<_>>()?;
             let log = group::Log { gc, rev: m.rev, v };
@@ -562,6 +562,7 @@ impl<M: Apply> Host<M> {
             }
             stored.insert(g, (acc, applied, arev, snap));
         }
+        l.retain = wals.keys().next().copied().unwrap_or(u64::MAX);
         let floor =
             stored_field(&l, &key(b'v', u32::MAX, &[]), "configuration floor")?.unwrap_or(0);
         // A crash in `drop_rows` between deleting `m` (which reloads the slot) and `a`/`e`/`s`
