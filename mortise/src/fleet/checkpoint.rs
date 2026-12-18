@@ -245,6 +245,9 @@ impl Journal {
                     }
                     if base {
                         self.image = serde_json::from_slice(&buf).map_err(Error::external)?;
+                        // Like a v1 fold onto an empty projection, never pass
+                        // a row tombstone to the restore callback.
+                        self.image.rows.retain(|_, row| row.is_some());
                         base = false;
                     } else if boundary.identity == legacy {
                         let cut: Cut = serde_json::from_slice(&buf).map_err(Error::external)?;

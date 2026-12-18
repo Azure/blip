@@ -1,6 +1,13 @@
 use super::*;
+use std::time::Duration;
+use tenon_client::runtime::KeyQueue;
+use tokio::sync::oneshot;
 
-async fn peer(mut log: Vec<Record>) -> Client {
+async fn peer(log: Vec<Record>) -> Client {
+    serve(log, None).await
+}
+
+async fn serve(mut log: Vec<Record>, mut withhold: Option<oneshot::Sender<()>>) -> Client {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper::Response;
@@ -9,7 +16,7 @@ async fn peer(mut log: Vec<Record>) -> Client {
     let (client, _, mut calls) = crate::peer::peer().await;
     tokio::spawn(async move {
         let mut parent = None;
-        while let Some((req, reply)) = calls.recv().await {
+        while let Some((req, mut reply)) = calls.recv().await {
             let mut status = 200;
             let mut data = Vec::new();
             if req.uri().path().ends_with("/records") {
@@ -24,6 +31,11 @@ async fn peer(mut log: Vec<Record>) -> Client {
                         let mut record = a.records.pop().unwrap();
                         record.position = tail + 1;
                         log.push(record);
+                        if let Some(committed) = withhold.take() {
+                            committed.send(()).unwrap();
+                            reply.closed().await;
+                            continue;
+                        }
                         ciborium::into_writer(
                             &Receipt {
                                 first: tail + 1,
@@ -86,13 +98,15 @@ fn cursor(rv: u64) -> Cursor {
     serde_json::from_value(json!({"rv":rv,"membership":4})).unwrap()
 }
 
-async fn interrupt(j: &Journal, headers: serde_json::Value) -> Result<()> {
+const FRAGMENT: &[u8] = br#"{"cursors":[{"rv":999}],"work":{"#;
+
+async fn append(j: &Journal, headers: serde_json::Value, payload: &[u8]) -> Result<()> {
     let a = Append {
         uid: j.uid.clone(),
         expected_tail: Some(j.tail),
         records: vec![Record {
             headers,
-            payload: br#"{"cursors":[{"rv":999}],"work":{"#.to_vec(),
+            payload: payload.to_vec(),
             ..Record::default()
         }],
         ..Append::default()
@@ -101,9 +115,21 @@ async fn interrupt(j: &Journal, headers: serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+async fn cancel_after_append(
+    committed: oneshot::Receiver<()>,
+    save: impl Future<Output = Result<Journal>>,
+) {
+    tokio::select! {
+        _ = save => panic!("receipt not withheld"),
+        result = committed => result.unwrap(),
+    }
+}
+
+// Pinned to the v1 writer's identity, independent of the current hash function.
+const LEGACY: &str = "d7db2473a4b96f7aa0bc2e9befe492d0d1e5cd11a3c3fb28908d883ebfc613f8";
+
 // Literal old wire shape: every v1 commit (even a row delta) replaced work.
 fn legacy() -> Vec<Record> {
-    let identity = hash((1, "scheduler", None::<&str>, "spec", Some("a"), [0, 2]));
     let first = json!({"cursors":[cursor(7)],"work":{"obsolete":0},"rows":{"s1":"1","s2":"2"}});
     let second =
         json!({"cursors":[cursor(8)],"work":{"retry":0,"timer":2000.25},"rows":{"s2":null}});
@@ -111,19 +137,19 @@ fn legacy() -> Vec<Record> {
     vec![
         Record {
             position: 1,
-            headers: json!({"identity":identity,"base":0,"end":0}),
+            headers: json!({"identity":LEGACY,"base":0,"end":0}),
             payload: data[..10].to_vec(),
             ..Record::default()
         },
         Record {
             position: 2,
-            headers: json!({"identity":identity,"base":1,"end":2}),
+            headers: json!({"identity":LEGACY,"base":1,"end":2}),
             payload: data[10..].to_vec(),
             ..Record::default()
         },
         Record {
             position: 3,
-            headers: json!({"identity":identity,"base":1,"end":3}),
+            headers: json!({"identity":LEGACY,"base":1,"end":3}),
             payload: second.to_string().into_bytes(),
             ..Record::default()
         },
@@ -134,6 +160,10 @@ fn legacy() -> Vec<Record> {
 async fn legacy_replacements_and_incremental_edits_fold_in_one_range() -> Result<()> {
     let client = peer(legacy()).await;
     let j = open(&client, "a").await?;
+    assert_eq!(
+        j.key.1,
+        "mortise-84bd5a593333c049a61b6dc47b9153abd2436d234c916d7a"
+    );
     assert!(j.current(&[cursor(8)]));
     assert_ne!(j.identity, j.head.identity);
     assert_eq!(
@@ -164,23 +194,73 @@ async fn legacy_replacements_and_incremental_edits_fold_in_one_range() -> Result
     assert!(j.current(&[cursor(10)]));
     // A legacy binary cannot consume the v2 chain. If its replacement base
     // tears, it leaves a zero head instead of pointing back at v2.
-    interrupt(&j, legacy()[0].headers.clone()).await?;
+    append(&j, legacy()[0].headers.clone(), FRAGMENT).await?;
     let prior = open(&client, "a").await?;
     assert_eq!(prior.image.work, j.image.work);
     assert_eq!(prior.image.cursors, j.image.cursors);
     assert_eq!(prior.image.rows, j.image.rows);
     assert!(!prior.current(&[cursor(10)]));
+    // Once the old binary publishes its own base, that replacement wins.
+    // The v1 reader applied row tombstones even on the first cut.
+    let end = prior.tail + 1;
+    append(
+        &prior,
+        json!({"identity":LEGACY,"base":end,"end":end}),
+        br#"{"cursors":[{"rv":11,"membership":4}],"work":{"gone":0},"rows":{"s1":null}}"#,
+    )
+    .await?;
+    let upgraded = open(&client, "a").await?;
+    assert!(upgraded.current(&[cursor(11)]));
+    assert_eq!(upgraded.image.work, HashMap::from([("gone".into(), 0.)]));
+    assert!(upgraded.image.rows.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_receipt_recovers_delete_and_all_consumers_at_the_same_cut() -> Result<()> {
+    let (committed, receipt) = oneshot::channel();
+    let client = serve(legacy(), Some(committed)).await;
+    let j = open(&client, "a").await?;
+    let mut queue = KeyQueue::checkpointed();
+    queue.restore("retry", Duration::ZERO, j.image.work["retry"]);
+    queue.restore("timer", Duration::from_secs(1000), j.image.work["timer"]);
+    let running = queue.pop().unwrap();
+    // A deletion wakes both a running consumer and a sleeping one. Finishing
+    // the earlier reconcile must not erase the wake for the deleted row.
+    for key in ["retry", "timer"] {
+        queue.push(key.into(), Duration::ZERO, 1000.25);
+    }
+    queue.finish(running, Ok(()));
+    let rows = Rows::from([("s1".into(), None)]);
+    cancel_after_append(
+        receipt,
+        j.save(vec![cursor(9)], queue.take_edits(), rows, None),
+    )
+    .await;
+    let recovered = open(&client, "a").await?;
+    assert!(recovered.current(&[cursor(9)]));
+    assert!(recovered.image.rows.is_empty());
+    assert_eq!(
+        recovered.image.work,
+        HashMap::from([("retry".into(), 1000.25), ("timer".into(), 1000.25)])
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn torn_upgrade_keeps_old_head_and_repairs_with_a_fresh_base() -> Result<()> {
-    let client = peer(legacy()).await;
+    let (committed, receipt) = oneshot::channel();
+    let client = serve(legacy(), Some(committed)).await;
     let next = open(&client, "b").await?;
     assert!(next.image.work.is_empty());
-    interrupt(&next, json!(next.head)).await?;
+    let rows = Rows::from([("slarge".into(), Some("x".repeat(CHUNK)))]);
+    cancel_after_append(
+        receipt,
+        next.save(vec![cursor(9)], WorkEdits::new(), rows, None),
+    )
+    .await;
     let j = open(&client, "a").await?;
-    assert_eq!(j.head.identity, next.head.identity);
+    assert_eq!(j.head.identity, LEGACY);
     assert_eq!(j.image.cursors, vec![cursor(8)]);
     assert_eq!(j.image.work["timer"], 2000.25);
     assert!(!j.current(&[cursor(8)]));
@@ -242,13 +322,14 @@ async fn oversized_image_keeps_last_complete_cut_until_work_drains() -> Result<(
 
 #[tokio::test]
 async fn one_change_and_cursor_only_cuts_with_100k_sleepers() -> Result<()> {
-    use std::time::Duration;
-    use tenon_client::runtime::KeyQueue;
-
     let client = peer(Vec::new()).await;
     let mut queue = KeyQueue::checkpointed();
     for n in 0..100_000 {
-        queue.push(format!("sleep-{n}"), Duration::from_secs(3600), 1000.);
+        queue.push(
+            format!("sleep-{n}"),
+            Duration::from_millis(3_600_000 + 125 * n),
+            1000.,
+        );
     }
     let load = queue.workload();
     assert_eq!((load.queued, load.ready, load.running), (100_000, 0, 0));
@@ -322,6 +403,7 @@ async fn one_change_and_cursor_only_cuts_with_100k_sleepers() -> Result<()> {
     let restored = open(&client, "a").await?;
     assert_eq!(restored.image.work, j.image.work);
     assert_eq!(restored.image.work["sleep-789"], 1300.);
+    assert_eq!(restored.image.work["sleep-99999"], 17099.875);
     assert_eq!(restored.image.work.len(), 99_999);
     assert!(restored.current(&[cursor(129)]));
     Ok(())
@@ -374,7 +456,7 @@ async fn handoff_loads_one_consistent_cut_and_fences_late_publishers() -> Result
     );
     // The previous run died after one chunk of its next snapshot. The
     // tail must still recover the complete cut, not that fragment.
-    interrupt(&j, json!(j.head)).await?;
+    append(&j, json!(j.head), FRAGMENT).await?;
     let next = open(&client, "a").await?;
     assert_eq!(
         next.image.rows,
