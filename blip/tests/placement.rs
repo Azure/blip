@@ -78,20 +78,38 @@ fn scale_run(shape: &[usize]) -> mlua::Result<()> {
         }
         Ok(())
     })?;
-    let resume = lua.create_function(|lua, restore: Function| {
+    let resume = lua.create_function(|lua, (restore, work): (Function, Table)| {
+        // Mortise's full base includes unfinished work and one position per
+        // active watch and cell. Budget full-width cursor values for all 16 cells.
+        #[derive(serde::Serialize)]
+        struct Cut {
+            cursors: Vec<tenon_client::WatchPosition>,
+            work: BTreeMap<String, f64>,
+            rows: BTreeMap<String, String>,
+        }
+        let position = tenon_client::WatchPosition {
+            rv: u64::MAX,
+            membership: Some(u64::MAX),
+        };
         let rows = std::mem::take(&mut *lua.app_data_mut::<BTreeMap<String, String>>().unwrap());
-        let bytes = serde_json::to_vec(&rows).unwrap().len();
+        let cut = Cut {
+            cursors: vec![position; 4 * 16],
+            work: lua.from_value(Lv::Table(work))?,
+            rows,
+        };
+        let bytes = serde_json::to_vec(&cut).unwrap().len();
         println!(
-            "{} projection rows, {:.1} MiB",
-            rows.len(),
+            "{} projection rows, {} scheduled keys, {:.1} MiB checkpoint",
+            cut.rows.len(),
+            cut.work.len(),
             bytes as f64 / 1048576.0
         );
-        assert!(!rows.is_empty() && bytes < 96 << 20);
-        for (key, row) in &rows {
+        assert!(!cut.rows.is_empty() && !cut.work.is_empty() && bytes <= 96 << 20);
+        for (key, row) in &cut.rows {
             let value: Value = serde_json::from_str(row).unwrap();
             restore.call::<()>((&key[1..], lua.to_value_with(&value, OPTS)?))?;
         }
-        Ok(rows.len())
+        Ok(cut.rows.len())
     })?;
     lua.globals().set("persist", persist)?;
     lua.globals().set("resume", resume)?;

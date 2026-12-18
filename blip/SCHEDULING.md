@@ -134,8 +134,9 @@ Cold starts, membership changes and expired cursors can require a scan.
 25,000 tenants on 100,000 simulated hosts. It disconnects one of 16 cells
 for a million placements, then replays one of 64 scheduler shards. It checks
 claim gaps, depleted pools, name reuse and recovery from a serialized
-checkpoint. RPCs and time are simulated. The rate is placements per CPU
-second, not VM boots per second.
+checkpoint. The size check includes scheduled work and 64 watch cursors
+(four feeds across 16 cells). RPCs and time are simulated. The rate is
+placements per CPU second, not VM boots per second.
 
 The same target also fills one tenant's pools across all 100,000 hosts. It
 checks that a disconnected cell contributes no capacity, that its slots come
@@ -143,11 +144,12 @@ back exactly once and that 25,000 other tenants can still place work after
 the first tenant runs out of slots.
 
 At that size the replay peaked at 515 MiB of sampled Lua heap. After 25,000
-more offers the shard restored 358,192 rows from a 75.6 MiB projection. Start
+more offers the shard restored 358,192 rows and two scheduled keys from a
+75.6 MiB checkpoint. Start
 global Mortise with `--script-memory 768 --script-timeout 15s` for this shape;
 the default 256 MiB heap is too small. Budget separately for each active shard,
 checkpoint buffers and watches. The 96 MiB checkpoint limit includes work and
-cursors, so check the projection size with your own names and pool layout.
+cursors, so check the size with your own names, backlog and pool layout.
 
 [latency.sh](tests/latency.sh) measures submission to claim creation across
 three cells, excluding VM binding and boot. Set `RESTORE=1` to clone a shared

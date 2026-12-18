@@ -341,12 +341,16 @@ report("retained (routes)", owned + nt - lost - 1)
 -- The Rust harness supplies the serialized checkpoint. Replace the shard,
 -- resume without a scan, then check a claim still wakes exactly its owner.
 if resume then
+  assert(#fifo == 0)
+  local work = timers
+  for k, at in pairs(work) do work[k] = now() + at - clock end
   fifo, timers, expected = {}, {}, {}
   dofile(dir .. "scheduler.lua")
   collectgarbage("collect")
   assert(init() == root.uid)
   for _, r in ipairs({POOL, BOX, PLACEMENT, CLAIM}) do all(r, "disconnected") end
-  local rows = resume(restore)
+  local rows = resume(restore, work)
+  for k, at in pairs(work) do queue(k, at - now()) end
   for _, r in ipairs({POOL, BOX, PLACEMENT, CLAIM}) do all(r, "resume"); all(r, "ready") end
   drain(0)
   waiting[pending], expected[pending] = nil, target
