@@ -10,8 +10,8 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+import tenon_azure as cli
 from azurevm import node
-from tests.test_fleet import cli
 
 
 class PublicationTest(unittest.TestCase):

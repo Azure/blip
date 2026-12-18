@@ -19,7 +19,7 @@ import json
 import os
 from types import SimpleNamespace
 from unittest.mock import patch
-from tests.test_fleet import cli
+import tenon_azure as cli
 
 k = ['kubectl', '--kubeconfig', os.environ['KUBECONFIG']]
 api = cli.fabric

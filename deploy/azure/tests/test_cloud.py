@@ -7,7 +7,6 @@ import hmac
 from io import StringIO
 import json
 from pathlib import Path
-import runpy
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -15,6 +14,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+import tenon_azure as cli
 from azurevm import certs, cloud
 
 
@@ -64,7 +64,6 @@ class GrantTest(unittest.TestCase):
 
 class DeferredTest(unittest.TestCase):
     def setUp(self):
-        self.cli = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tenon-azure'))
         self.resources = {VAULT: dict(tags=TAGS, properties=dict(provisioningState='Succeeded')),
                           IDENTITY: dict(tags=TAGS, properties=dict(clientId='client', principalId='principal'))}
         self.config = dict(dns='zone', rg_id=GROUP, vault='test', vault_id=VAULT, defer_grants=True, client_ca='ca', pools={})
@@ -78,10 +77,10 @@ class DeferredTest(unittest.TestCase):
 
     def test_tagged_vault_and_identity_need_no_role_assignment_access(self):
         with patch.object(cloud, 'request', side_effect=cloud.AzureError(404, 'SecretNotFound', '/secrets/tenon-cluster')):
-            self.assertIsNone(self.cli['vault'](self.config, 'caller', {}))
+            self.assertIsNone(cli.vault(self.config, 'caller', {}))
         with patch.object(cloud, 'signer'), patch.object(certs, 'verify_ca'), patch.object(
                 cloud, 'request', return_value=({'value': 'issued'}, {})):
-            self.cli['identity'](self.config)
+            cli.identity(self.config)
         self.assertEqual(self.config['client_id'], 'client')
         output = self.err.getvalue()
         self.assertIn('Controller identity principal', output)
@@ -95,12 +94,12 @@ class DeferredTest(unittest.TestCase):
     def test_missing_or_unowned_resources(self):
         self.resources[VAULT] = None
         with self.assertRaisesRegex(ValueError, 'pre-created'):
-            self.cli['vault'](self.config, 'caller', {})
+            cli.vault(self.config, 'caller', {})
         self.resources[VAULT] = self.resources[IDENTITY] = {'tags': {}}
         with self.assertRaisesRegex(RuntimeError, 'ownership'):
-            self.cli['vault'](self.config, 'caller', {})
+            cli.vault(self.config, 'caller', {})
         with self.assertRaisesRegex(ValueError, 'unowned'):
-            self.cli['identity'](self.config)
+            cli.identity(self.config)
 
     def test_down_deletes_tagged_resources_without_touching_roles(self):
         resources = [dict(id=rid, type=rid.split('/providers/')[1].rsplit('/', 1)[0], name='test', tags=TAGS)
@@ -120,7 +119,7 @@ class DeferredTest(unittest.TestCase):
         args = ['tenon-azure', 'down', '-g', 'test', '--vault', 'test', '--yes', '--defer-grants']
         with tempfile.TemporaryDirectory() as home, patch.dict('os.environ', HOME=home), patch('os.umask'), \
                 patch('sys.argv', args), patch.object(cloud, 'CLI'), patch.object(subprocess, 'check_output', az):
-            self.cli['main']()
+            cli.main()
         self.assertCountEqual(deleted, [IDENTITY, VAULT])
         self.assertIn('Controller identity principal: remove externally', self.err.getvalue())
         self.assertIn('Virtual Machine Contributor: ' + GROUP, self.err.getvalue())
@@ -152,7 +151,7 @@ class DeferredTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, patch.object(subprocess, 'check_output', az):
             args = SimpleNamespace(vault='test', rg_id=GROUP, resource_group='test', pending=Path(d) / 'pending',
                                    defer_grants=True, monitoring=None)
-            self.cli['down'](args)
+            cli.down(args)
         self.assertCountEqual(deleted[:3], ['tenon-2', 'tenon-7', 'mortise-8'])
         self.assertEqual(deleted[3], 'blip-3')
         self.assertCountEqual(deleted[-3:-1], ['api', 'extensions'])

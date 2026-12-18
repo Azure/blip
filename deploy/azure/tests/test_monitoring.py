@@ -9,9 +9,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+import tenon_azure as cli
 from azurevm import cloud, metrics, monitoring, node
 from monitoring import setup
-from tests.test_fleet import cli
 
 
 class MonitoringTest(unittest.TestCase):

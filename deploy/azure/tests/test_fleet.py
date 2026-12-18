@@ -1,8 +1,6 @@
 """Fresh deployment contracts, with local issuers and no cloud or cluster."""
 
 from hashlib import sha256
-from importlib.machinery import SourceFileLoader
-from importlib.util import module_from_spec, spec_from_loader
 import json
 from pathlib import Path
 import sys
@@ -12,13 +10,9 @@ from unittest.mock import Mock, patch
 
 import admin
 import fleet
+import tenon_azure as cli
 from azurevm import cloud, node
 from blip.deploy import fabric, sandboxes
-
-
-loader = SourceFileLoader('cli', str(Path(__file__).resolve().parents[1] / 'tenon-azure'))
-cli = module_from_spec(spec_from_loader('cli', loader))
-loader.exec_module(cli)
 
 
 class FleetTest(unittest.TestCase):
