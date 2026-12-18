@@ -189,10 +189,16 @@ fn dedicated_storage_addresses_replace_wireguard_endpoints() {
 }
 
 #[test]
-fn formats_time() {
-    assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
-    assert_eq!(rfc3339(951_825_600), "2000-02-29T12:00:00Z");
-    assert_eq!(rfc3339(1_798_761_599), "2026-12-31T23:59:59Z");
+fn formats_fixed_width_utc_nanoseconds() {
+    assert_eq!(timestamp(Duration::ZERO), "1970-01-01T00:00:00.000000000Z");
+    assert_eq!(
+        timestamp(Duration::new(951_825_600, 1)),
+        "2000-02-29T12:00:00.000000001Z"
+    );
+    assert_eq!(
+        timestamp(Duration::new(1_798_761_599, 123_456_789)),
+        "2026-12-31T23:59:59.123456789Z"
+    );
 }
 
 #[test]

@@ -48,6 +48,7 @@ fn published_snapshot_tracks_bases_in_its_namespace_instead_of_volume() {
 #[test]
 fn hashes_are_stable() {
     assert_eq!(fnv1a(*b"123456789"), 0x06d5_5739_23c6_cdfc);
+    assert_eq!(hex(&[0, 15, 171, 255]), "000fabff");
 }
 
 #[test]
@@ -60,7 +61,10 @@ fn decodes_canonical_base64() {
     ] {
         assert_eq!(unbase64(&base64(&b)).as_deref(), Some(b.as_slice()));
     }
-    for bad in ["Zg", "Zg===", "Zg==\n", "Zg==Zg=", "====", "A===", "Zh=="] {
+    assert_eq!(base64(&[251, 255]), "+/8=");
+    for bad in [
+        "Zg", "Zg===", "Zg==\n", "Zg==Zg==", "====", "A===", "Zh==", "Zm9=", "-_8=",
+    ] {
         assert!(unbase64(bad).is_none(), "{bad:?}");
     }
 }

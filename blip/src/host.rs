@@ -667,25 +667,9 @@ pub(crate) fn now() -> String {
 }
 
 fn timestamp(t: Duration) -> String {
-    let mut stamp = rfc3339(t.as_secs());
+    let mut stamp = tenon_client::rfc3339(t.as_secs() as i64);
     stamp.pop();
     format!("{stamp}.{:09}Z", t.subsec_nanos())
-}
-
-/// Seconds since the Unix epoch in RFC 3339, with Howard Hinnant's civil_from_days.
-fn rfc3339(s: u64) -> String {
-    let (z, t) = (s / 86400 + 719468, s % 86400);
-    let (era, doe) = (z / 146097, z % 146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, m) = (
-        doy - (153 * mp + 2) / 5 + 1,
-        if mp < 10 { mp + 3 } else { mp - 9 },
-    );
-    let y = era * 400 + yoe + (m <= 2) as u64;
-    let (h, min, sec) = (t / 3600, t / 60 % 60, t % 60);
-    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}Z")
 }
 
 #[cfg(test)]

@@ -31,6 +31,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use tenon_client::{Api, Client, Config, Informer, Key};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, mpsc, watch};
@@ -629,59 +630,22 @@ pub fn fnv1a(b: impl IntoIterator<Item = u8>) -> u64 {
 }
 
 pub fn base64(b: &[u8]) -> String {
-    let abc = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::new();
-    for c in b.chunks(3) {
-        let n = c
-            .iter()
-            .enumerate()
-            .fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
-        for i in 0..4 {
-            let ch = abc[(n >> (18 - 6 * i) & 63) as usize];
-            s.push(if i <= c.len() { ch as char } else { '=' });
-        }
-    }
-    s
+    STANDARD.encode(b)
 }
 
 /// The bytes of standard base64 `s`, if it is canonical: the encoding of its bytes is `s`.
 pub fn unbase64(s: &str) -> Option<Vec<u8>> {
-    let b = s.as_bytes();
-    if !b.len().is_multiple_of(4) {
-        return None;
-    }
-    let val = |c: u8| match c {
-        b'A'..=b'Z' => Some(c - b'A'),
-        b'a'..=b'z' => Some(c - b'a' + 26),
-        b'0'..=b'9' => Some(c - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    };
-    let mut out = Vec::with_capacity(b.len() / 4 * 3);
-    for chunk in b.chunks(4) {
-        let (mut n, mut pad) = (0u32, 0);
-        for (j, &c) in chunk.iter().enumerate() {
-            if c == b'=' {
-                if j < 2 {
-                    return None;
-                }
-                pad += 1;
-                n <<= 6;
-            } else {
-                if pad > 0 {
-                    return None;
-                }
-                n = (n << 6) | val(c)? as u32;
-            }
-        }
-        out.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8][..3 - pad]);
-    }
-    (base64(&out) == s).then_some(out)
+    STANDARD.decode(s).ok()
 }
 
 pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(b.len() * 2);
+    for &byte in b {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    out
 }
 
 #[cfg(test)]

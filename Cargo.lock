@@ -89,6 +89,7 @@ dependencies = [
 name = "blip"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bytes",
  "crypto_box",
  "futures-util",
