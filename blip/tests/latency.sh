@@ -23,8 +23,8 @@ from hashlib import sha256
 from pathlib import Path
 from queue import Queue
 from threading import Thread
-import json, math, os, subprocess, sys, time
-from fleet_fixture import install_fleet
+import json, math, os, sys, time
+from fleet_fixture import install_fleet, mortise_worker
 from sandboxes import CUSTOMER_TYPES, HOST_TYPES, schedulers
 from tenants import connection, events, request, scope
 
@@ -159,17 +159,13 @@ def report(label, samples):
           f'tenants={origins} {label} n={n} p50={ms[math.ceil(.50*n)-1]:.2f}ms '
           f'p95={ms[math.ceil(.95*n)-1]:.2f}ms wall={wall:.3f}s rate={n/wall:.1f}/s', flush=True)
 
-worker = subprocess.Popen([binary, '--name', 'm1', '--heartbeat', '2s', '--config', tmp / 'm1.toml'])
-try:
+with mortise_worker(binary, tmp) as worker:
     list(isolated('warmup', 12))  # Exclude controller startup, replay and client TLS handshakes.
     report('isolated', list(isolated('isolated', 40)))
     with ThreadPoolExecutor(len(clients)) as writers:
         requests = [item for batch in writers.map(burst, range(len(clients))) for item in batch]
     report('burst', list(collect(requests)))
     assert worker.poll() is None, 'Mortise exited'
-finally:
-    worker.kill()
-    worker.wait()
 
 live = [(h['uid'], c['metadata']['name']) for h in hosts
         for c in request(admin, claims, h=scope(h['uid']))['items']]

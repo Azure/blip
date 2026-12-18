@@ -29,8 +29,8 @@ tenon_fleet_python "$tmp" "$port" "$workers" "$MORTISE_BIN" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
-import json, subprocess, sys, time
-from fleet_fixture import install_fleet
+import json, sys, time
+from fleet_fixture import install_fleet, mortise_worker
 from sandboxes import manifests
 from tenants import connection, exchange, request, scope
 
@@ -97,9 +97,7 @@ def cleanup():
         assert time.monotonic() < deadline, 'transcript cleanup stalled'
         time.sleep(.05)
 
-worker = subprocess.Popen([binary, '--name', 'm1', '--heartbeat', '2s', '--config', tmp / 'm1.toml',
-                           '--extensions', tmp / 'mortise.json'])
-try:
+with mortise_worker(binary, tmp, '--extensions', tmp / 'mortise.json') as worker:
     deadline = time.monotonic() + 15
     while True:
         try:
@@ -236,7 +234,4 @@ try:
         dict(name='work', snapshot='work-v1', mode='CopyOnWrite'), dict(name='ref', snapshot='ref', mode='ReadOnly'),
         dict(name='empty', sizeGiB=2, mode='CopyOnWrite')]}, obj
     print('ok: guest poll, receipts, permission, stream fencing, recovery, cleanup and child disks')
-finally:
-    worker.kill()
-    worker.wait()
 PY

@@ -1,7 +1,22 @@
 """Shared platform and tenant setup for the local Mortise controller tests."""
 
+from contextlib import contextmanager
+import subprocess
+
 from sandboxes import manifests
 from tenants import api, default_namespace, registration, request, scope, tenants, trds
+
+
+@contextmanager
+def mortise_worker(binary, tmp, *args, env=None):
+    """Crash and reap m1 before the next recovery or inventory check."""
+    worker = subprocess.Popen([binary, '--name', 'm1', '--heartbeat', '2s', '--config', tmp / 'm1.toml', *args],
+                              env=env)
+    try:
+        yield worker
+    finally:
+        worker.kill()
+        worker.wait()
 
 
 def install_fleet(admin, *, pools=True, pool_rbac=False):

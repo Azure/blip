@@ -14,14 +14,15 @@ tenon_fleet_node "$tmp" "$port" 3
 tenon_fleet_python "$tmp" "$port" "$MORTISE_BIN" <<'PY'
 from contextlib import contextmanager
 from pathlib import Path
-import json, os, subprocess, sys, time
+import json, os, sys, time
 from urllib.request import urlopen
-from fleet_fixture import install_fleet
+from fleet_fixture import install_fleet, mortise_worker
 from sandboxes import CUSTOMER_TYPES, HOST_TYPES, manifests
 from tenants import connection, events, namespaces, request, scope, tenants, transactions
 
 tmp, port, binary = sys.argv[1:]
-admin = connection(Path(tmp), port)
+tmp = Path(tmp)
+admin = connection(tmp, port)
 tenant = install_fleet(admin)
 api = '/apis/compute.tenon.io/v1alpha1/'
 ns = api + 'namespaces/default/'
@@ -91,7 +92,7 @@ def prefer(uid):
 # its own cell's final list revision after both controllers stop.
 streams = {}
 for dest in (east, west):
-    c = connection(Path(tmp), port)
+    c = connection(tmp, port)
     c.request('GET', ns + 'virtualmachineclaims?watch=true&allowWatchBookmarks=true&timeoutSeconds=90',
               headers=scope(dest))
     streams[dest] = c.getresponse()
@@ -102,13 +103,9 @@ metrics = os.environ.get('HANDOFF_METRICS_PORT')
 @contextmanager
 def racing(instrument=False):
     env = dict(os.environ, BLIP_METRICS_PORT=metrics) if instrument and metrics else None
-    worker = subprocess.Popen([binary, '--name', 'm1', '--heartbeat', '2s', '--config', tmp + '/m1.toml'], env=env)
-    try:
+    with mortise_worker(binary, tmp, env=env) as worker:
         yield
         assert worker.poll() is None, 'Mortise exited'
-    finally:
-        worker.kill()
-        worker.wait()
 
 def wait(phase, dest=None):
     deadline = time.monotonic() + 15
