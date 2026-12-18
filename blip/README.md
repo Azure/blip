@@ -142,6 +142,10 @@ underlay's endpoint IPs unless both hosts set `storageAddress` in
 and pass `--rdma-underlay NAME` on both ends. Connections can fall back to TCP;
 live clones keep their transport.
 
+Each host runs up to eight full replica transfers, eight stripe jobs and
+`--pulls` image imports (default four) at once. The limits are independent so a
+stalled registry or a backlog of replica transfers leaves room for stripe repair.
+
 ## Striped Snapshots
 
 [Fleet setup](deploy/fabric.md#fabric-storage) distributes images and saves

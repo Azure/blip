@@ -127,5 +127,10 @@ For [external work](../blip/src/controller.rs), use `Controller::cached` and wai
 for caches to sync. Call `finalizer` first: wait on `Pending`, act on `Live`,
 and on `Deleting` finish cleanup before `remove_finalizer`.
 
+For [reverse lookups](../blip/src/dependencies.rs), pass an empty `Index` to
+`Controller::indexed`. The informer publishes objects and index entries together,
+including when a cell finishes relisting. Use `lookup` to copy out keys or shared
+objects before doing I/O or querying another cache. Use `values` for a full scan.
+
 Run `cargo test --locked` for unit tests. `make e2e` builds Tenon or uses the
 binary at `TENON_BIN`.
