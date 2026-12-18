@@ -35,12 +35,15 @@ check: check-generated
 	$(MAKE) -C tenon shellcheck
 	$(MAKE) -C mortise shellcheck
 	$(MAKE) -C blip shellcheck
+	shellcheck test-api-discovery.sh
 
 # The optimized CI profile keeps assertions on. Always run the client against
 # a real server: its server-backed tests otherwise skip when TENON_BIN is unset.
 test:
 	cargo build --profile ci --locked -p tenon --bin tenon
 	TENON_BIN="$(CARGO_TARGET_DIR)/ci/tenon" cargo test --workspace --locked --profile ci
+	python3 -B -m unittest test_generation
+	TENON_BIN="$(CARGO_TARGET_DIR)/ci/tenon" ./test-api-discovery.sh
 	$(MAKE) -C mortise test-tools
 	$(MAKE) -C blip test-tools
 	$(MAKE) -C deploy/azure test
