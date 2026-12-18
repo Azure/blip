@@ -1973,6 +1973,17 @@ impl<T: Resource> Informer<T> {
         self.cache.read().unwrap().keys().cloned().collect()
     }
 
+    /// Take a point-in-time snapshot for a full scan. The caller owns only
+    /// shared references; neither iteration nor I/O holds the cache lock.
+    pub fn values(&self) -> Vec<Arc<T>> {
+        self.cache
+            .read()
+            .unwrap()
+            .values()
+            .map(|(_, o)| o.clone())
+            .collect()
+    }
+
     /// Waits for the first complete snapshot of every stream.
     pub async fn synced(&self) {
         let _ = self.pending.subscribe().wait_for(|n| *n == 0).await;

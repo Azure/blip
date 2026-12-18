@@ -244,8 +244,7 @@ impl Net {
                         Some(old) => old.plan.clone(),
                         None => Arc::new(mesh.plan(private, public, &status.keys)),
                     };
-                    let local = self.ifaces.keys().into_iter().filter_map(|k| {
-                        let i = self.ifaces.get(&k)?;
+                    let local = self.ifaces.values().into_iter().filter_map(|i| {
                         let addr = i.address()?;
                         Some((addr, iface::tap(&i.metadata.uid), iface::ready_index(&i)?))
                     });
@@ -290,10 +289,7 @@ impl Net {
 
     fn overlay(&self, private: &str, public: &str) -> (Option<Arc<Host>>, Applied, Value) {
         let mut local = BTreeMap::new();
-        for k in self.ifaces.keys() {
-            let Some(i) = self.ifaces.get(&k) else {
-                continue;
-            };
+        for i in self.ifaces.values() {
             if i.status["phase"] == "Ready" {
                 match i.address() {
                     Some(c) if c.usable() => {
@@ -310,12 +306,7 @@ impl Net {
                 }
             }
         }
-        let mut hosts: Vec<_> = self
-            .hosts
-            .keys()
-            .iter()
-            .filter_map(|k| self.hosts.get(k))
-            .collect();
+        let mut hosts = self.hosts.values();
         hosts.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
         let found = hosts.iter().find(|h| h.metadata.name == self.node).cloned();
         let me = found.clone().unwrap_or_else(|| {

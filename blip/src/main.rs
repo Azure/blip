@@ -342,31 +342,31 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
                 .is_some_and(|h| h.status["ready"] == true);
         gauge(out, "blip_host_ready", u8::from(ready));
         let (mut capacity, mut free, mut healthy) = (0, 0, 0);
-        let keys = disks.keys();
-        for p in keys.iter().filter_map(|k| disks.get(k)) {
+        let pools = disks.values();
+        gauge(out, "blip_diskpools", pools.len());
+        for p in pools {
             capacity += p.status["sizeGiB"].as_u64().unwrap_or(0) << 30;
             if p.status["phase"] == "Ready" {
                 healthy += 1;
                 free += p.status["freeMiB"].as_u64().unwrap_or(0) << 20;
             }
         }
-        gauge(out, "blip_diskpools", keys.len());
         gauge(out, "blip_diskpools_ready", healthy);
         gauge(out, "blip_diskpool_capacity_bytes", capacity);
         gauge(out, "blip_diskpool_available_bytes", free);
-        let keys = vols.keys();
-        gauge(out, "blip_volumes", keys.len());
+        let volumes = vols.values();
+        gauge(out, "blip_volumes", volumes.len());
         gauge(
             out,
             "blip_volumes_ready",
-            keys.iter()
-                .filter_map(|k| vols.get(k))
+            volumes
+                .into_iter()
                 .filter(|v| v.status["phase"] == "Ready")
                 .count(),
         );
         let (mut ready, mut failed, mut hydrating) = (0, 0, 0);
         let (mut degraded, mut unavailable, mut copying) = (0, 0, 0);
-        for s in snaps.keys().iter().filter_map(|k| snaps.get(k)) {
+        for s in snaps.values() {
             match s.status["striping"]["phase"].as_str() {
                 Some("Degraded") => degraded += 1,
                 Some("Unavailable") => unavailable += 1,
@@ -393,7 +393,7 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
                 net::ROUTES.load(std::sync::atomic::Ordering::Relaxed),
             );
             let (mut running, mut cpu, mut ram) = (0, 0u64, 0u64);
-            for (c, m) in vms.keys().iter().filter_map(|k| vms.get(k)?.running()) {
+            for (c, m) in vms.values().into_iter().filter_map(|vm| vm.running()) {
                 running += 1;
                 cpu += c;
                 ram += m;
@@ -401,13 +401,13 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             gauge(out, "blip_vm_running", running);
             gauge(out, "blip_vm_allocated_cpus", cpu);
             gauge(out, "blip_vm_allocated_memory_bytes", ram);
-            let keys = ifaces.keys();
-            gauge(out, "blip_interfaces", keys.len());
+            let links = ifaces.values();
+            gauge(out, "blip_interfaces", links.len());
             gauge(
                 out,
                 "blip_interfaces_ready",
-                keys.iter()
-                    .filter_map(|k| ifaces.get(k))
+                links
+                    .into_iter()
                     .filter(|i| i.status["phase"] == "Ready")
                     .count(),
             );

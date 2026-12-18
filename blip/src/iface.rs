@@ -337,10 +337,8 @@ impl Ifaces {
         // Fabric slices are disjoint by construction. Host status isn't an allocator.
         let hosts = self.fabric.is_none().then(|| self.hosts.revision());
         addresses.refresh(self.ifaces.inf.revision(), hosts, |next| {
-            for key in self.ifaces.inf.keys() {
-                if let Some(i) = self.ifaces.inf.get(&key)
-                    && let Ok(addr) = i.spec.ip.parse()
-                {
+            for i in self.ifaces.inf.values() {
+                if let Ok(addr) = i.spec.ip.parse() {
                     next.claim(
                         Cidr {
                             addr,
@@ -351,10 +349,7 @@ impl Ifaces {
                 }
             }
             if hosts.is_some() {
-                for key in self.hosts.keys() {
-                    let Some(h) = self.hosts.get(&key) else {
-                        continue;
-                    };
+                for h in self.hosts.values() {
                     next.hosts.extend(net::address(&h));
                     if h.metadata.name < self.node {
                         for (addr, len) in net::cidrs(&h) {

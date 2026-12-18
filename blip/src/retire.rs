@@ -38,16 +38,14 @@ pub async fn run(client: &Client, thin: &Thin, node: &str, target: &str) -> Resu
     volumes.synced().await;
     snaps.synced().await;
     let deleting = volumes
-        .keys()
-        .iter()
-        .filter_map(|k| volumes.get(k))
+        .values()
+        .into_iter()
         .filter(|v| !v.metadata.deletion_timestamp.is_empty())
         .map(|v| v.metadata.uid.clone())
         .collect();
     let covered = snaps
-        .keys()
-        .iter()
-        .filter_map(|k| snaps.get(k))
+        .values()
+        .into_iter()
         .filter(|s| stripe::covered_elsewhere(s, node))
         .map(|s| s.metadata.uid.clone())
         .collect();

@@ -504,9 +504,8 @@ impl Snapshots {
     /// Watch status alone is not proof that this process verified the pool.
     pub(crate) fn ready_pools(&self) -> impl Iterator<Item = Arc<DiskPool>> + '_ {
         self.pools
-            .keys()
+            .values()
             .into_iter()
-            .filter_map(|k| self.pools.get(&k))
             .filter(|p| p.metadata.labels.get(crate::NODE) == Some(&self.node))
             .filter(|p| p.metadata.deletion_timestamp.is_empty())
             .filter(|p| p.status["phase"] == "Ready")
