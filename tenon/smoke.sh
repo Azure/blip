@@ -574,15 +574,16 @@ EOF
     # kind apiserver.
     init_kind e2e
     NS=tenon
-    # The kind apiserver's aggregated discovery document lags a few seconds behind a new
-    # APIService's per-group endpoint (it retries a transient 503): poll up to 30 s.
+    # Discovery and the OpenAPI index are published independently. kubectl needs both
+    # to discover server-side field validation before the first create.
     wait_resources() {
-      t0=$SECONDS
-      until "${K[@]}" api-resources 2>/dev/null | grep -q "$1"; do
-        [ $((SECONDS - t0)) -ge 30 ] && fail "kubectl api-resources does not show $2 after 30 s"
+      local t0=$SECONDS
+      until "${K[@]}" api-resources 2>/dev/null | grep -q "$1" &&
+        "${K[@]}" get --raw /openapi/v3 | jq -e --arg gv "apis/$2/v1" '.paths[$gv]' >/dev/null; do
+        [ $((SECONDS - t0)) -ge 30 ] && fail "discovery or OpenAPI missing $2 after 30 s"
         sleep 1
       done
-      echo "api-resources shows $2 after $((SECONDS - t0)) s"
+      echo "discovered $2 after $((SECONDS - t0)) s"
     }
 
     # ---------------------------------------------------------------- build
@@ -730,7 +731,7 @@ EOF
     pass "APIService v1.tenon.io Available=True"
 
     say "discovery through the kind apiserver"
-    wait_resources "tenonresourcedefinitions" "Tenon resources"
+    wait_resources "tenonresourcedefinitions" tenon.io
     "${K[@]}" get --raw /apis/tenon.io/v1 | grep -q '"kind":"APIResourceList"' \
       || fail "kubectl get --raw /apis/tenon.io/v1"
     "${K[@]}" get --raw /apis/tenon.io | grep -q '"name":"tenon.io"' \
@@ -751,7 +752,7 @@ EOF
     "${K[@]}" wait --for=condition=Available apiservice/v1.demo.tenon.io --timeout=120s >/dev/null \
       || { "${K[@]}" get apiservice v1.demo.tenon.io -o yaml >&2; fail "APIService v1.demo.tenon.io not Available"; }
     pass "APIService v1.demo.tenon.io Available=True"
-    wait_resources "widgets.*demo.tenon.io" "widgets.demo.tenon.io"
+    wait_resources "widgets.*demo.tenon.io" demo.tenon.io
     pass "custom group visible in aggregated discovery"
 
     # ---------------------------------------------------------------- CRUD via kind
