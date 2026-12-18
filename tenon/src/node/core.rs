@@ -588,13 +588,10 @@ impl Core {
                                 }
                             }
                             let state = matches!(f, Frame::Coord(C::State(_)));
-                            let r = host.handle(now, from, f);
-                            // Only a state the host accepted (version check).
-                            if let (true, Some(st)) = (state, &host.state) {
-                                *topo.borrow_mut() =
-                                    TopoV::new(st.topo.clone(), st.groups.iter().map(|g| g.home));
+                            or_die(host.handle(now, from, f), WRITE);
+                            if state {
+                                topo.borrow_mut().update(&host);
                             }
-                            or_die(r, WRITE);
                         }
                         #[cfg(test)]
                         CoreIn::Horizon(v, done) => {
@@ -725,7 +722,7 @@ impl Core {
             src.tick(&host, t, now, |to, f| self.send(&sent, to, f));
             let mut emit = |to, f| self.send(&sent, to, f);
             serve_reads(&lsm.borrow(), &mut h, t, &host, reads, &mut emit);
-            let r = mv.step(&mut host, &topo.borrow().0, now, &mut id);
+            let r = mv.step(&mut host, t, now, &mut id);
             or_die(r, WRITE);
             // A snapshot install raises the horizon durably; adopt it.
             h = h.max(lsm.borrow().horizon());
@@ -1125,16 +1122,34 @@ pub(crate) fn serve(
 // Repartition, data path: rows are keyed by the group's home, shared by split siblings, so a
 // move copies nothing. Apply gates and epoch seals prevent sibling groups from writing a row twice.
 
-/// The core's copy of the topology epochs and group homes (from the host's latest State).
+/// Accepted epochs, (home, next sibling) by group, and directed owner changes.
 #[derive(Default, Clone)]
-pub struct TopoV(pub Vec<Epoch>, Vec<(u32, u32)>);
+pub struct TopoV(pub Vec<Epoch>, Vec<(u32, u32)>, Rc<[(u32, u32)]>);
 pub type Topo = Rc<RefCell<TopoV>>;
 
 impl TopoV {
-    /// A group starts at its own home. Splits append a group with the same home
-    /// as its parent. Link each (home, next sibling) ring once per State, so a
-    /// write or scan never has to walk unrelated groups to check a Seal.
     pub fn new(epochs: Vec<Epoch>, homes: impl IntoIterator<Item = u32>) -> Self {
+        let pairs = coord::moving(&epochs).into();
+        Self(epochs, Self::siblings(homes), pairs)
+    }
+
+    pub(crate) fn update(&mut self, host: &Host<ObjMachine>) {
+        let Some(st) = &host.state else { return };
+        // The host replaces the shared slice only when it accepts different epochs.
+        if !Rc::ptr_eq(&self.2, &host.pairs) {
+            self.0.clone_from(&st.topo);
+            self.2 = host.pairs.clone();
+        }
+        let homes = st.groups.iter().map(|g| g.home);
+        if self.1.iter().map(|g| g.0).ne(homes.clone()) {
+            self.1 = Self::siblings(homes);
+        }
+    }
+
+    /// A group starts at its own home. Splits append a group with the same home
+    /// as its parent. Link each (home, next sibling) ring once per change, so a
+    /// write or scan never has to walk unrelated groups to check a Seal.
+    fn siblings(homes: impl IntoIterator<Item = u32>) -> Vec<(u32, u32)> {
         let homes = homes.into_iter();
         let mut groups: Vec<(u32, u32)> = Vec::with_capacity(homes.size_hint().0);
         for h in homes {
@@ -1148,7 +1163,7 @@ impl TopoV {
             };
             groups.push((h, next));
         }
-        Self(epochs, groups)
+        groups
     }
 
     fn next(&self, g: u32) -> u32 {
@@ -1253,10 +1268,8 @@ fn scan(
     let io = |e: std::io::Error| ApiError::internal(e.to_string());
     let h = home(t, g);
     let (from, to) = (in_group(from, h), in_group(to, h));
-    if let [a, last] = &t.0[..]
-        && coord::changed(&a.ranges, &last.ranges)
-            .iter()
-            .any(|p| p.1 == g && sealed(l, p.0).0 < last.e)
+    if let [_, last] = &t.0[..]
+        && t.2.iter().any(|&(o, n)| n == g && sealed(l, o).0 < last.e)
     {
         return Err(not_leader());
     }
@@ -1296,20 +1309,22 @@ impl Moves {
     pub(crate) fn step(
         &mut self,
         host: &mut Host<ObjMachine>,
-        t: &[Epoch],
+        t: &TopoV,
         now: u64,
         id: &mut u64,
     ) -> std::io::Result<()> {
-        let (moved, e) = match t {
-            [a, last] => (coord::changed(&a.ranges, &last.ranges), last.e),
-            _ => (vec![], 0),
+        let e = match &t.0[..] {
+            [_, last] => last.e,
+            _ => 0,
         };
         if self.e != e {
             *self = Moves::default();
             self.e = e;
         }
-        let mut seals = vec![];
-        for (o, _) in moved {
+        host.seals.clear();
+        // One proposal and durability ticket per loser, even with several destinations.
+        for pairs in t.2.chunk_by(|a, b| a.0 == b.0) {
+            let o = pairs[0].0;
             let Some(gr) = host.group(o) else { continue };
             if !gr.is_leader() {
                 // A proposal lost with the leadership is re-proposed by the next leader here.
@@ -1322,12 +1337,10 @@ impl Moves {
             if sealed(&host.lsm.borrow(), o).0 >= e {
                 let t = *self.durable.entry(o).or_insert_with(|| host.durable_ticket());
                 if host.is_durable(t) || bug(105) {
-                    seals.push((o, e));
+                    host.seals.push((o, e));
                 }
             }
         }
-        seals.dedup();
-        host.seals = seals;
         Ok(())
     }
 }

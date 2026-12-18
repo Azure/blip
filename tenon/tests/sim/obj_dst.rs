@@ -874,12 +874,11 @@ impl Wl for ObjMachine {
     }
     /// As `Core::run`: topology from host-accepted states only, then `Moves::step`.
     fn post(h: &mut Host<Self>, x: &mut Self::X, now: u64, st: Option<&ClusterState>) {
-        let set =
-            |s: &ClusterState| core::TopoV::new(s.topo.clone(), s.groups.iter().map(|g| g.home));
         if crate::repl::bug(28) {
             // Injected bug 28: topology from any State frame, unchecked.
             if let Some(s) = st {
-                *x.0.borrow_mut() = set(s);
+                *x.0.borrow_mut() =
+                    core::TopoV::new(s.topo.clone(), s.groups.iter().map(|g| g.home));
             }
         } else if let Some(s) = h.state.as_ref().filter(|s| s.version != x.3) {
             // Once the old routing table disappears, reads no longer check the
@@ -904,7 +903,8 @@ impl Wl for ObjMachine {
                     }
                 }
             }
-            (*x.0.borrow_mut(), x.3) = (set(s), s.version);
+            x.0.borrow_mut().update(h);
+            x.3 = s.version;
             // Probe the actual point-read path as soon as routing changes. Even a
             // completed read-index round cannot replace the old owner's local Seal.
             if let [old, new] = &s.topo[..] {
@@ -926,8 +926,7 @@ impl Wl for ObjMachine {
                 }
             }
         }
-        let t = x.0.borrow().0.clone();
-        x.1.step(h, &t, now, &mut x.2).unwrap();
+        x.1.step(h, &x.0.borrow(), now, &mut x.2).unwrap();
         if x.4.is_none() {
             horizon(h, &mut x.5, &x.0.borrow(), now);
             if now.is_multiple_of(4) {

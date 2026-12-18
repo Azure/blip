@@ -129,6 +129,13 @@ pub fn changed(a: &[(u64, u32)], b: &[(u64, u32)]) -> Vec<(u32, u32)> {
     v
 }
 
+pub(crate) fn moving(topo: &[Epoch]) -> Vec<(u32, u32)> {
+    match topo {
+        [a, b] => changed(&a.ranges, &b.ranges),
+        _ => vec![],
+    }
+}
+
 /// Both owners of each changed range belong to the same placement component. Start
 /// each traversal at the lowest remaining group and remove each adjacency list once.
 fn move_roots(pairs: &[(u32, u32)]) -> BTreeMap<u32, u32> {
@@ -192,10 +199,7 @@ impl ClusterState {
 
     /// `(old, new)` pairs of the move in progress (empty with one epoch).
     pub fn moving(&self) -> Vec<(u32, u32)> {
-        match &self.topo[..] {
-            [a, b] => changed(&a.ranges, &b.ranges),
-            _ => vec![],
-        }
+        moving(&self.topo)
     }
 
     /// The epoch `Admin::Split`/`Ranges` would append (colocation, single-move and shape checked), plus a new group.

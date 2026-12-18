@@ -860,6 +860,47 @@ fn pre_split_revision_must_follow_every_other_sibling_seal() {
     }
 }
 
+#[test]
+fn scans_share_accepted_moves_but_recheck_local_seals() -> io::Result<()> {
+    use crate::repl::coord::Msg as C;
+    use crate::repl::host::Frame;
+    let (mut host, lsm) = host2(vec![
+        Epoch { e: 1, ranges: vec![(0, 0), (1 << 63, 1)] },
+        Epoch { e: 2, ranges: vec![(0, 1), (1 << 63, 0)] },
+    ]);
+    let mut t = super::TopoV::default();
+    t.update(&host);
+    let pairs = t.2.clone();
+    assert_eq!(&*pairs, &[(0, 1), (1, 0)]);
+    let mut st = host.state.clone().unwrap();
+    st.version += 1;
+    st.seq.res += 100;
+    host.handle(1, 9, Frame::Coord(C::State(st.clone())))?;
+    t.update(&host);
+    assert!(std::rc::Rc::ptr_eq(&pairs, &t.2));
+    let scan =
+        |t: &super::TopoV, g| super::scan(&lsm.borrow(), t, g, &[0; 4], &[0, 0, 0, 0, 0xff], 1);
+    assert!(scan(&t, 1).is_err());
+    let v = crate::repl::encode(&(2u64, 40u64)).into();
+    lsm.borrow_mut().write(vec![Mutation::Put(super::seal_key(0), v)])?;
+    assert!(scan(&t, 1).is_ok());
+    assert!(scan(&t, 0).is_err());
+    lsm.borrow_mut().write(vec![Mutation::Delete(super::seal_key(0))])?;
+    assert!(scan(&t, 1).is_err());
+
+    st.topo.remove(0);
+    host.handle(2, 9, Frame::Coord(C::State(st.clone())))?; // stale prune
+    t.update(&host);
+    assert!(scan(&t, 1).is_err());
+    st.version += 1;
+    host.handle(3, 9, Frame::Coord(C::State(st)))?;
+    t.update(&host);
+    assert!(t.2.is_empty());
+    assert!(scan(&t, 0).is_ok() && scan(&t, 1).is_ok());
+    assert!(host.group(0).unwrap().max_lag.is_some());
+    Ok(())
+}
+
 /// Bug 105 (RP-5): an applied Seal is reported in heartbeats only once durable.
 #[test]
 fn seal_reported_once_durable() {
@@ -870,7 +911,9 @@ fn seal_reported_once_durable() {
                 Epoch { e: 1, ranges: vec![(0, 0)] },
                 Epoch { e: 2, ranges: vec![(0, 0), (1 << 63, 1)] },
             ];
-            let (mut host, lsm) = host2(t.clone());
+            let (mut host, lsm) = host2(t);
+            let mut t = super::TopoV::default();
+            t.update(&host);
             let v = crate::repl::encode(&(2u64, 40u64)).into();
             lsm.borrow_mut().write(vec![Mutation::Put(super::seal_key(0), v)]).unwrap();
             let mut mv = super::Moves::default();

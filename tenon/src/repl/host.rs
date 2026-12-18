@@ -359,7 +359,10 @@ pub struct Host<M: Machine> {
     /// Our id belongs to another data dir and is tombstoned: silent (no heartbeats).
     fenced: bool,
     pub state: Option<ClusterState>,
-    /// Groups in a move under `state`: computed once per state, asked per group per tick.
+    /// Sorted (old, new) owners, shared with the core. Replaced on every accepted
+    /// topology change, including a prune with the same newest epoch.
+    pub(crate) pairs: Rc<[(u32, u32)]>,
+    /// Both endpoints of `pairs`, asked per group per tick.
     moving: BTreeSet<u32>,
     /// Repartition report for the heartbeat: (group, epoch) of an applied `Seal`.
     pub seals: Vec<(u32, u64)>,
@@ -598,6 +601,7 @@ impl<M: Apply> Host<M> {
             nonce,
             fenced: false,
             state: None,
+            pairs: Rc::default(),
             moving: BTreeSet::new(),
             seals: vec![],
             floor,
@@ -1259,7 +1263,14 @@ impl<M: Apply> Host<M> {
             let v = encode(&st.version).into();
             self.lsm.borrow_mut().write(vec![Mutation::Put(k, v)])?;
         }
-        let (pairs, moves) = (st.moving(), moving(&st));
+        if meaningful && self.state.as_ref().is_none_or(|s| s.topo != st.topo) {
+            self.pairs = st.moving().into();
+            // Injected bug 27 (sim/obj_dst.rs): log GC and snapshots during a move.
+            self.moving.clear();
+            if !bug(27) {
+                self.moving.extend(self.pairs.iter().flat_map(|&(o, n)| [o, n]));
+            }
+        }
         for (g, gr) in st.groups.iter().enumerate() {
             let g = g as u32;
             if !has(gr, self.id) {
@@ -1306,7 +1317,7 @@ impl<M: Apply> Host<M> {
             // of g are only with g's replicas.
             let sib = |x: &u32| {
                 (st.groups.get(*x as usize)).is_some_and(|o| o.home == gr.home)
-                    && (pairs.contains(&(*x, g)) || bug(135))
+                    && (self.pairs.binary_search(&(*x, g)).is_ok() || bug(135))
             };
             let has = |x: &u32| self.groups.get(x).is_none_or(|s| s.snap.is_none()) || bug(126);
             let stored = self.stored.iter().filter(|s| s.1.3.is_none()).map(|s| s.0);
@@ -1388,18 +1399,18 @@ impl<M: Apply> Host<M> {
             // Plus two memtables: a member's reported (durable) applied index lags its apply
             // by up to the rows of the memtable being filled and the one being flushed.
             let mem = 2 * self.lsm.borrow().memtable_bytes();
-            s.g.max_lag = (!moves.contains(&g)).then_some(self.max_lag + mem);
+            let moving = self.moving.contains(&g);
+            s.g.max_lag = (!moving).then_some(self.max_lag + mem);
             let me = st.nodes.get(&self.id).is_some_and(|i| i.dead);
             let e = st.topo.last().map(|t| t.e);
-            if !me && !moves.contains(&g) && s.alive_at != e {
+            if !me && !moving && s.alive_at != e {
                 s.alive_at = e;
                 if let Some(e) = e {
                     let x = Mutation::Put(key(b'x', g, &[]), encode(&e).into());
                     self.lsm.borrow_mut().write(vec![x])?;
                 }
             }
-            s.dead =
-                me && (!moves.contains(&g) || s.dead) && (s.alive_at != e || bug(91)) && !bug(85);
+            s.dead = me && (!moving || s.dead) && (s.alive_at != e || bug(91)) && !bug(85);
             s.g.void = gr.void;
             if s.cfg != (gr.leader, gr.bal) {
                 s.cfg = (gr.leader, gr.bal);
@@ -1408,7 +1419,7 @@ impl<M: Apply> Host<M> {
                 self.run(g, acts)?;
             }
         }
-        (self.state, self.moving) = (Some(st), moves);
+        self.state = Some(st);
         self.share = self.cap();
         Ok(())
     }
@@ -1742,18 +1753,9 @@ impl<M: Apply> Host<M> {
 /// default), shared by the core's groups holding their fair share.
 const LOG_CAP: usize = 4;
 
-/// g is one of the `(old, new)` groups of the move in progress.
 /// `id` holds a replica of group `gr` (a member, or in `prev`).
 fn has(gr: &coord::Group, id: NodeId) -> bool {
     gr.members.contains(&id) || gr.prev.contains(&id)
-}
-
-fn moving(st: &ClusterState) -> BTreeSet<u32> {
-    // Injected bug 27 (sim/obj_dst.rs): log GC and snapshots during a move.
-    match bug(27) {
-        true => BTreeSet::new(),
-        false => st.moving().into_iter().flat_map(|p| [p.0, p.1]).collect(),
-    }
 }
 
 /// Durable acceptor and apply state of a group (`m g`).
