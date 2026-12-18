@@ -60,24 +60,32 @@ def compact(obj):
     return json.dumps(obj, separators=(',', ':'), sort_keys=True)
 
 
-def kubectl(k, *args, objects=None):
-    stdin = None
+def client(kubeconfig, *options):
+    return ['kubectl', '--kubeconfig', str(kubeconfig), *options]
+
+
+def kubectl(k, *args, objects=None, stdin=None):
     if objects is not None:
+        require(stdin is None, 'expected either objects or raw kubectl input')
         args += ('--validate=false', '-f', '-')
         stdin = ''.join('---\n' + compact(doc) + '\n' for doc in objects)
     return subprocess.check_output([*k, *args], text=True, input=stdin).strip()
 
 
 def platform(kubeconfig):
-    k = ['kubectl', '--kubeconfig', kubeconfig]
+    k = client(kubeconfig)
     server = kubectl(k, 'config', 'view', '--minify', '-o', 'jsonpath={.clusters[0].cluster.server}')
     return k, delegated(k, server)
+
+
+def tenant_server(server, uid):
+    return f'{server}/tenants/{uid}'
 
 
 def delegated(k, server):
     server = server.rstrip('/')
     require(re.fullmatch(r'https://[^/?#]+', server), 'expected platform https://HOST[:PORT] kubeconfig')
-    return lambda uid: [*k, '--server', f'{server}/tenants/{uid}', '-n', 'default']
+    return lambda uid: [*k, '--server', tenant_server(server, uid), '-n', 'default']
 
 
 def get(k, resource, key):

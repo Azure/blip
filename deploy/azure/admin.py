@@ -23,7 +23,8 @@ from azurevm import certs, cloud
 MANIFESTS = Path(__file__).with_name('manifests')
 REPO = MANIFESTS.parents[2]
 sys.path.insert(0, str(REPO))
-from blip.deploy import fabric
+from blip.deploy import fabric  # noqa: E402
+from blip.deploy.fabric import kubectl as _kubectl  # noqa: E402
 
 
 def caller_oid() -> str:
@@ -80,10 +81,6 @@ def kubeconfig(vault) -> Path:
     return path
 
 
-def _kubectl(path, *args, stdin=None):
-    return subprocess.check_output(['kubectl', '--kubeconfig', str(path), *args], input=stdin, text=True).strip()
-
-
 def _front_proxy(target):
     auth = _kubectl(target, '-n', 'kube-system', 'get', 'configmap', 'extension-apiserver-authentication', '-o', 'json')
     data = json.loads(auth)['data']
@@ -112,8 +109,7 @@ def _login(cluster, uid, issuer):
             '--oidc-extra-scope=offline_access', '--oidc-pkce-method=S256']
     plugin = {'apiVersion': 'client.authentication.k8s.io/v1', 'command': 'kubectl', 'args': args,
               'interactiveMode': 'IfAvailable'}
-    endpoint = dict(cluster, server=f"{cluster['server']}/tenants/{uid}")
-    return _config(f"joinery-{uid}-{issuer['prefix']}", endpoint, {'exec': plugin})
+    return _config(f"joinery-{uid}-{issuer['prefix']}", cluster, {'exec': plugin})
 
 
 @contextmanager
@@ -121,7 +117,7 @@ def session(data, *options):
     with tempfile.NamedTemporaryFile('w') as operator:
         json.dump(data, operator)
         operator.flush()
-        yield ['kubectl', '--kubeconfig', operator.name, *options], data['clusters'][0]['cluster']
+        yield fabric.client(operator.name, *options), data['clusters'][0]['cluster']
 
 
 def operator(vault, *options):
@@ -177,7 +173,7 @@ def _enroll(k, obj, proxy, issuer, cell, storage_mb, objects):
             spec.setdefault('limits', {})[key] = value
     # Replace the checked resourceVersion; never patch a replacement tenant.
     verb = 'replace' if obj['metadata'].get('uid') else 'create'
-    return json.loads(fabric.kubectl(k, verb, '-o', 'json', objects=[obj]))
+    return json.loads(_kubectl(k, verb, '-o', 'json', objects=[obj]))
 
 
 def _seed(target, compute):
@@ -215,7 +211,7 @@ def _bindings(k, target, uid, user, compute, *, revoke=False):
             writes.append(dict(item, verb='create', object=grant))
     if writes:
         path = f'/tenants/{uid}/apis/tenon.io/v1/transactions'
-        subprocess.check_output([*k, 'create', '--raw', path, '-f', '-'], text=True, input=json.dumps({'writes': writes}))
+        _kubectl(k, 'create', '--raw', path, '-f', '-', stdin=json.dumps({'writes': writes}))
 
 
 def tenant_access(vault, name, directory, user, *, revoke=False):
@@ -223,7 +219,8 @@ def tenant_access(vault, name, directory, user, *, revoke=False):
     with operator(vault) as (k, cluster):
         obj, compute = _customer(k, name)
         uid = obj['metadata']['uid']
-        target = [*k, '--server', f"{cluster['server']}/tenants/{uid}"]
+        server = fabric.tenant_server(cluster['server'], uid)
+        target = [*k, '--server', server]
         identity = f'oidc:entra-{directory}:{user}'
         if not revoke:
             issuer = next((o for o in obj['spec'].get('oidc', []) if o.get('prefix') == 'entra-' + directory), None)
@@ -232,7 +229,7 @@ def tenant_access(vault, name, directory, user, *, revoke=False):
             _seed(target, compute)
         _bindings(k, target, uid, identity, compute, revoke=revoke)
         if not revoke:
-            return _login(cluster, uid, issuer)
+            return _login(dict(cluster, server=server), uid, issuer)
 
 
 def _aggregate(target, cluster, compute):
@@ -276,17 +273,18 @@ def tenant_add(vault, name, kubeconfig=None, cell=None, storage_mb=None, objects
         kubeconfig = Path(kubeconfig)
         if not kubeconfig.is_file() or not kubeconfig.stat().st_size:
             raise ValueError('pass --kubeconfig PATH for the Kubernetes cluster')
-        user = json.loads(_kubectl(kubeconfig, 'auth', 'whoami', '-o', 'json'))['status']['userInfo']['username']
+        kubernetes = fabric.client(kubeconfig)
+        user = json.loads(_kubectl(kubernetes, 'auth', 'whoami', '-o', 'json'))['status']['userInfo']['username']
         if not isinstance(user, str) or not user:
             raise ValueError('expected a Kubernetes username')
-        proxy = _front_proxy(kubeconfig)
+        proxy = _front_proxy(kubernetes)
     with operator(vault) as (k, cluster):
         obj, compute = _customer(k, name, create=True, proxy=proxy)
         tenant = _enroll(k, obj, proxy, issuer, cell, storage_mb, objects)
         uid = tenant['metadata']['uid']
-        target = [*k, '--server', f"{cluster['server']}/tenants/{uid}"]
+        target = [*k, '--server', fabric.tenant_server(cluster['server'], uid)]
         _seed(target, compute)
         if proxy:
             _bindings(k, target, uid, 'k8s:' + user, compute)
-            _aggregate(kubeconfig, cluster, compute)
+            _aggregate(kubernetes, cluster, compute)
     print(f"enrolled {name} ({uid}) in cell {tenant['spec']['cell']}", file=sys.stderr)
