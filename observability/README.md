@@ -9,7 +9,8 @@ missing-targets panel is inconclusive.
 **13 · Azure Pool Autoscaling** shows the [Mortise controller's estimates](../deploy/azure/README.md#autoscaling),
 including observation-only pools. Start with coverage and observation age, then
 compare demand, forecast and recommendation to the requested and ready VM counts.
-Only the desired and ready counts are present for manually sized pools.
+All counts are pool totals, including Mortise. Only the desired and ready
+counts are present here for manually sized pools.
 
 See [metric definitions and aggregation](metrics.md) for timing boundaries,
 replica deduplication and the meaning of missing series.
@@ -115,7 +116,9 @@ snapshot replicas and all three startup milestones, use `--workload` with a
 window spanning the workload. The [Azure smoke test](../smoke/README.md)
 exercises these on a dedicated test deployment and deliberately disrupts hosts.
 
-For a local integration run, put `prometheus` 3.5.1 and `node_exporter` 1.10.2
+Run `python3 -m unittest discover -s observability` to check the rendered
+queries and selectors offline. For a local integration run, put `prometheus`
+3.5.1 and `node_exporter` 1.10.2
 on `PATH`, set `GRAFANA_HOME` to an unpacked Grafana distribution, and build
 debug `tenon` and `mortise` binaries. Run `python3 observability/local_test.py`.
 This exercises remote write to a local receiver, Grafana queries, scheduler

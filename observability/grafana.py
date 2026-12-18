@@ -105,9 +105,9 @@ def verify(config, deployment, minutes, workload=False, local=False, kubeconfig=
                        'scheduler shards': 'count(time() - blip_scheduler_sample_timestamp_seconds{deployment="$deployment"} < 60)',
                        'VM boots': 'sum(increase(blip_vm_boot_duration_seconds_count{deployment="$deployment"}[%dm]))' % minutes})
         for stage in dashboards.BUDGETS:
-            checks[stage] = ('sum(increase(blip_sandbox_startup_duration_seconds_count{deployment="$deployment",'
-                             'stage="%s"}[%dm]))' % (stage, minutes))
-            duration = dashboards.latency(dashboards.START, where='{deployment="$deployment",stage="' + stage + '"}')
+            where = dashboards.deployment(f'stage="{stage}"')
+            checks[stage] = f'sum(increase({dashboards.START}_count{where}[{minutes}m]))'
+            duration = dashboards.latency(dashboards.START, where)
             checks[stage + ' p95 seconds'] = duration.replace('$__rate_interval', f'{minutes}m')
     for title, expr in checks.items():
         data = instant(expr)

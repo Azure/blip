@@ -1,9 +1,9 @@
 # Reading the metrics
 
 The agent adds `deployment` (vault), `region`, `zone`, `role` (slot pool),
-`instance` (logical slot) and `job` (local service). Seeds run several jobs
-with `role="tenon"`. Use `job="mortise"` for all Mortise processes, including
-those on seeds. `machine` identifies a physical Azure VM only on the fleet
+`instance` (logical slot) and `job` (local service). Each Mortise worker runs
+both `job="mortise"` and `job="azurevm"`. Filter by job to include processes
+on temporary bootstrap machines. `machine` identifies a physical Azure VM only on the fleet
 mapping metric. Sandbox, tenant, user, disk and request identifiers are not
 dimensions. Filters apply where the dimension exists, e.g. `cell` filters
 sandbox state but startup histograms cover all cells.
@@ -42,13 +42,14 @@ Subtract `observation_timestamp_seconds` and `last_decision_timestamp_seconds`
 from `time()` for age. `coverage` is the fraction of fresh sources;
 `history_continuous` indicates whether recent stream samples were recovered.
 `utilization` and `target_utilization` are ratios, `demand` and `forecast` are
-full-VM equivalents including the three seed workers for Mortise. Missing
+full-VM equivalents for the whole component pool. Missing
 measurements do not count as idle. `capacity_exhaustion_seconds` appears only
 for rising demand. `provisioning_p90_seconds` is the bounded horizon used in
 the forecast. `recommended_replicas` is step-limited; `recommendation_ready`
 signals completion of stabilization, before rollout admission. `min_replicas`
-and `max_replicas` use the same units as `desired_replicas` (extra workers
-only for Mortise). No Prometheus query participates in a scaling decision.
+and `max_replicas`, like recommended, desired and ready replicas, are total
+counts for each pool, including Mortise. No Prometheus query participates in
+a scaling decision.
 
 ## Startup and coverage
 
@@ -65,7 +66,9 @@ requests is a flow ratio and can exceed one as a backlog clears.
 
 `blip_azure_expected_target` enumerates every service expected on a slot,
 including the agent and host exporter. Monitoring Health compares this fleet
-view with successful `up` samples newer than 90 seconds. Scrape duration,
+view with successful `up` samples newer than 90 seconds. Both sides ignore
+host filters. Check inventory age first: missing or stale inventory (60 seconds
+or older) can leave the missing-target panel empty even during an outage. Scrape duration,
 post-filter sample count by job, active series per agent, agent CPU and memory, remote
 write backlog and failed, retried or dropped sample rates help isolate gaps.
 The native Azure panels use the selected VM, deployment load balancer and
