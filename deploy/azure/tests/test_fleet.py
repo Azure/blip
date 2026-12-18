@@ -162,7 +162,7 @@ class FleetTest(unittest.TestCase):
         up.assert_not_called()
 
     def test_deploy_builds_once_and_preserves_pending_artifacts(self):
-        args = self.parse('--blip-replicas', '3', '--guest-kernel', 'kernel', '--base-image', 'joinery:base')
+        args = self.parse(blip_replicas=3, base_image='joinery:base')
         args.pending = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'pending'
         with patch.object(cloud, 'get_resource', return_value=None), patch.object(cli.subprocess, 'run') as build, \
                 patch.object(cli, 'up') as up:
@@ -174,13 +174,12 @@ class FleetTest(unittest.TestCase):
             build.assert_not_called()
             self.assertEqual(up.call_count, 2)
 
-    def parse(self, *args):
-        flags = ['--location', 'eastus', '--vault', 'demo', '-g', 'rg', '--allowed-cidr', '192.0.2.23/32', *args]
-        with patch.object(sys, 'argv', ['tenon-azure', 'bootstrap']), patch.object(cli, 'deployment_args', return_value=flags), \
-                patch.object(cli, 'deploy') as up, patch.object(cli.os, 'umask'), \
-                patch.object(cloud, 'CLI', None), patch.object(cli.subprocess, 'check_output', return_value='{"id":"s"}'):
-            cli.main()
-            return up.call_args.args[0]
+    def parse(self, **settings):
+        config = dict(location='eastus', vault='demo', resource_group='rg', allowed_cidr='192.0.2.23/32',
+                      subscription='sub', expected_tenant='tenant')
+        args = cli.bootstrap_settings(config | {k: str(v) for k, v in settings.items()})
+        args.rg_id = '/subscriptions/sub/resourceGroups/rg'
+        return args
 
     def test_target_file_rejects_wrong_tenant_before_bootstrap(self):
         tenant = 'fbfacfea-8ea1-466d-b438-0a8bc30fdac4'
@@ -223,9 +222,9 @@ class FleetTest(unittest.TestCase):
             az.assert_called_with('group', 'delete', '--name', 'rg', '--yes')
 
     def test_minimal_and_full_rollout(self):
-        for flags, capacity in [([], 0), (['--tenon-replicas', '5', '--mortise-replicas', '4',
-                '--blip-replicas', '3', '--blip-capacity', '5', '--guest-kernel', 'k'], 6)]:
-            args = self.parse(*flags)
+        full = dict(tenon_replicas=5, mortise_replicas=4, blip_replicas=3, blip_capacity=5)
+        for settings, capacity in [({}, 0), (full, 6)]:
+            args = self.parse(**settings)
             config = dict(args.fleet, size=args.node_size, osDisk=node.LOCAL,
                           **{k + '_sha': k * 4 for k in ('tenon', 'mortise', 'azurevm')})
             written = []
@@ -248,50 +247,56 @@ class FleetTest(unittest.TestCase):
                     cli.first_pools([], lambda _, name: db.get(name), config, release)
             self.assertEqual(len(db), len(config['pools']) + 3)
             self.assertEqual(db['tenon-0']['spec']['poolUID'], db['tenon']['metadata']['uid'])
-            self.assertEqual(db['mortise']['spec']['replicas'], args.mortise_replicas)
+            self.assertEqual(db['mortise']['spec']['replicas'], settings.get('mortise_replicas', 3))
 
     def test_autoscaling_bootstrap_and_bounds(self):
-        args = self.parse('--tenon-min-replicas', '3', '--tenon-max-replicas', '6',
-                          '--mortise-min-replicas', '3', '--mortise-max-replicas', '7', '--mortise-observe-only',
-                          '--blip-replicas', '3', '--blip-capacity', '5', '--guest-kernel', 'k',
-                          '--blip-min-replicas', '3', '--blip-max-replicas', '5', '--blip-target-utilization', '.55')
+        args = self.parse(tenon_min_replicas=3, tenon_max_replicas=6,
+                          mortise_min_replicas=3, mortise_max_replicas=7, mortise_observe_only='true',
+                          blip_replicas=3, blip_capacity=5, blip_min_replicas=3, blip_max_replicas=5,
+                          blip_target_utilization='.55')
         pools = args.fleet['pools']
         self.assertEqual(pools['mortise']['replicas'], 3)
         self.assertTrue(pools['mortise']['autoscaling']['observeOnly'])
         self.assertEqual(pools['mortise']['autoscaling']['maxReplicas'], 7)
         self.assertEqual(pools['blip']['autoscaling']['targetUtilization'], 0.55)
         self.assertEqual(pools['tenon']['autoscaling']['targetUtilization'], 0.70)
-        for flags in ['--tenon-min-replicas 2 --tenon-max-replicas 5', '--tenon-observe-only',
-                      '--mortise-min-replicas 0 --mortise-max-replicas 62', '--mortise-max-replicas 3',
-                      '--tenon-min-replicas 3 --tenon-max-replicas 4 --tenon-target-utilization nan',
-                      '--blip-replicas 3 --guest-kernel k --blip-min-replicas 3 --blip-max-replicas 4',
-                      '--blip-replicas 3 --guest-kernel k --blip-min-replicas 1 --blip-max-replicas 3']:
-            with self.subTest(flags=flags), self.assertRaises(ValueError):
-                self.parse(*flags.split())
+        for settings in [dict(tenon_min_replicas=2, tenon_max_replicas=5), dict(tenon_observe_only='true'),
+                         dict(mortise_min_replicas=0, mortise_max_replicas=62), dict(mortise_max_replicas=3),
+                         dict(tenon_min_replicas=3, tenon_max_replicas=4, tenon_target_utilization='nan'),
+                         dict(blip_replicas=3, blip_min_replicas=3, blip_max_replicas=4),
+                         dict(blip_replicas=3, blip_min_replicas=1, blip_max_replicas=3)]:
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                self.parse(**settings)
 
     def test_invalid_inputs(self):
-        for flags in [['--tenon-replicas', '2'], ['--blip-replicas', '1'], ['--mortise-replicas', '1001'],
-                      ['--base-image', 'demo:v1'], ['--blip-replicas', '1', '--guest-kernel', 'k', '--base-image', '/tmp/x'],
-                      ['--blip-replicas', '2', '--guest-kernel', 'k', '--mortise-image', 'x.io/a:b',
-                       '--mortise-cidr', '10.42.0.0/16']]:
-            with self.assertRaises(ValueError):
-                self.parse(*flags)
+        for settings in [dict(tenon_replicas=2), dict(blip_replicas=1), dict(mortise_replicas=1001),
+                         dict(base_image='demo:v1'), dict(blip_replicas=3, base_image='/tmp/x'),
+                         dict(blip_replicas=3, mortise_image='x.io/a:b', mortise_cidr='10.42.0.0/16')]:
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                self.parse(**settings)
 
-    def test_build_uses_shim_output_and_workspace_mortise_binary(self):
-        args = self.parse('--blip-replicas', '3', '--guest-kernel', __file__, '--cloud-hypervisor', __file__)
-        with patch.object(fleet.subprocess, 'check_output', return_value=__file__ + '\n') as build:
-            self.assertEqual(fleet.assets(args)['initramfs'], Path(__file__))
-            build.assert_called_once_with([fleet.REPO / 'blip/shim/build.sh', '--vsock'], text=True)
+    def test_build_uses_staged_guest_assets_and_workspace_mortise_binary(self):
+        args = self.parse(blip_replicas=3)
+        local = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (local / 'kernel').mkdir()
+        for name in ('kernel/vmlinuz', 'guest.cpio', 'cloud-hypervisor'):
+            (local / name).write_bytes(b'artifact')
+        with patch.object(fleet.shutil, 'which', return_value=None):
+            paths = fleet.assets(local, None)
+            self.assertEqual(paths, {'kernel': local / 'kernel/vmlinuz', 'initramfs': local / 'guest.cpio',
+                                     'cloud-hypervisor': local / 'cloud-hypervisor'})
+            with self.assertRaisesRegex(ValueError, 'crane'):
+                fleet.assets(local, 'registry/image:tag')
+        (local / 'guest.cpio').unlink()
+        with self.assertRaisesRegex(ValueError, 'initramfs'):
+            fleet.assets(local, None)
         with patch.dict(fleet.os.environ, CARGO_TARGET_DIR=''), patch.object(fleet.subprocess, 'run') as build, \
                 patch.object(fleet, 'rootfs'):
             fleet.image(dict(args.fleet, vault='demo', server_ca='ca'), None, Mock())
             self.assertEqual(build.call_args.kwargs['env']['MORTISE_BIN'], str(fleet.REPO / 'target/release/mortise'))
 
     def test_private_images_resume_after_partial_export(self):
-        args = self.parse('--blip-replicas', '3', '--guest-kernel', __file__, '--guest-initramfs', __file__,
-                          '--cloud-hypervisor', __file__, '--base-image', 'demo:v1')
-        with patch.object(fleet.shutil, 'which', return_value=None):
-            self.assertNotIn('crane', fleet.assets(args))
+        args = self.parse(blip_replicas=3, base_image='demo:v1')
         pending = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'pending'
         target = dict(args.fleet, vault='demo', assets={'kernel_sha': 'a' * 64})
         trust = dict(server_ca='server', client_ca='client')
@@ -345,10 +350,9 @@ class FleetTest(unittest.TestCase):
 
     def test_install_before_pool_launch(self):
         with self.assertRaisesRegex(ValueError, 'three active'):
-            self.parse('--blip-replicas', '2', '--blip-capacity', '3', '--guest-kernel', 'k')
-        args = self.parse('--blip-replicas', '3', '--blip-capacity', '3', '--guest-kernel', 'k',
-                          '--mortise-image', 'r.example/mortise:test', '--scheduler-shards', '4',
-                          '--parked-per-host', '2', '--guest-memory-mib', '2048')
+            self.parse(blip_replicas=2, blip_capacity=3)
+        args = self.parse(blip_replicas=3, blip_capacity=3, mortise_image='r.example/mortise:test',
+                          scheduler_shards=4, parked_per_host=2, guest_memory_mib=2048)
         config = dict(args.fleet, cells=args.cells, controller_id='executor',
                       assets={'kernel_sha': 'a' * 64, 'initramfs_sha': 'b' * 64},
                       execution_image='r.example/mortise@sha256:' + 'c' * 64)

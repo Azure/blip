@@ -3,6 +3,13 @@ import re
 import uuid
 
 
+def flag(settings, key):
+    value = settings.pop(key, 'false')
+    if value not in ('true', 'false'):
+        raise ValueError(f'{key.upper()} must be true or false')
+    return value == 'true'
+
+
 def deployment_settings(path):
     # Read literal settings, never source the file as shell or Make code.
     if not path.is_file():

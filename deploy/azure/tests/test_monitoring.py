@@ -21,7 +21,7 @@ class MonitoringTest(unittest.TestCase):
             path = Path(directory) / '.deploy.env'
             path.write_text(f'EXPECTED_TENANT={uuid4()}\nSUBSCRIPTION={subscription}\nRESOURCE_GROUP=stable\n'
                             'LOCATION=canadacentral\nMON_RG=monitoring\nMON_NAME=metrics\n')
-            self.assertFalse(any(a.startswith('--mon-') for a in cli.deployment_args(path)))
+            self.assertFalse({'mon_rg', 'mon_name'} & cli.deployment_args(path).keys())
             other = json.dumps({'id': subscription, 'tenantId': str(uuid4())}).encode()
             with patch.object(setup.sys, 'argv', ['setup.py', '--config', str(path)]), \
                     patch.object(subprocess, 'check_output', return_value=other) as run, \

@@ -23,7 +23,7 @@ import admin
 import fleet
 from azurevm import certs, cloud, monitoring, node, operations
 from blip.deploy import fabric
-from deployment_config import deployment_settings
+from deployment_config import deployment_settings, flag
 
 
 HERE = Path(__file__).resolve().parent
@@ -558,7 +558,7 @@ def prepare_guests(config, env, options, dry_run):
         check_guest_pins(config['assets'])
         return
     subprocess.run(['make', '-C', HERE, 'guest-assets'], check=True)
-    paths = fleet.assets(guest_paths(config['pools']['blip']['replicas'], guest['tag']))
+    paths = fleet.assets(HERE / '.local', guest['tag'])
     assets = config.setdefault('assets', {})
 
     def upload(name, path):
@@ -856,63 +856,26 @@ def deployment_args(path):
     return {k.lower(): v for k, v in deployment_settings(path).items() if k not in ('MON_RG', 'MON_NAME')}
 
 
-def guest_paths(replicas, tag):
-    local = HERE / '.local'
-    return argparse.Namespace(blip_replicas=replicas, mortise_image=tag, crane=None,
-                              guest_kernel=local / 'kernel/vmlinuz', guest_initramfs=local / 'guest.cpio',
-                              cloud_hypervisor=local / 'cloud-hypervisor')
-
-
 def bootstrap_settings(settings):
-    """Bind literal settings to the field types and defaults declared by fleet."""
-    fields = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    fields.add_argument('--subscription')
-    fields.add_argument('--expected-tenant')
-    fields.add_argument('--vault')
-    fields.add_argument('-g', '--resource-group')
-    fields.add_argument('--location')
-    fields.add_argument('--node-size', default='Standard_D4ds_v6')
-    fields.add_argument('--groups', type=int, default=24)
-    fields.add_argument('--cells', type=int)
-    fields.add_argument('--monitoring', type=Path)
-    fields.add_argument('--allowed-cidr', action='append')
-    fields.add_argument('--admin', action='append', default=[])
-    fields.add_argument('--defer-grants', action='store_true')
-    fields.add_argument('--create-group', action='store_true')
-    fleet.arguments(fields)
-    if isinstance(settings, dict):
-        for key in ('subscription', 'expected_tenant', 'resource_group', 'vault', 'location', 'allowed_cidr'):
-            if key not in settings:
-                raise ValueError(f'{key.upper()} is required')
-        defaults = vars(fields.parse_args(()))
-        values = {}
-        for key, value in settings.items():
-            if key not in defaults:
-                raise ValueError('unknown bootstrap setting: ' + key.upper())
-            if key in ('allowed_cidr', 'admin'):
-                value = [item.strip() for item in value.split(',')]
-            elif defaults[key] is False:
-                if value not in ('true', 'false'):
-                    raise ValueError(f'{key.upper()} must be true or false')
-                value = value == 'true'
-            values[key] = value
-        # argparse applies declared types to string defaults. No setting is
-        # reinterpreted as a command-line option, including values like --help.
-        fields.set_defaults(**values)
-        args = fields.parse_args(())
-        if args.blip_replicas:
-            vars(args).update(vars(guest_paths(args.blip_replicas, args.mortise_image)))
-    else:
-        # Compatibility with callers of the fleet argument interface.
-        args = fields.parse_args(settings)
-    args.allowed_cidr = [str(ipaddress.IPv4Network(cidr)) for cidr in args.allowed_cidr]
-    args.admin = [str(uuid.UUID(oid)) for oid in args.admin]
-    args.fleet = fleet.configure(args)
-    if args.cells is None:
-        args.cells = 3 if args.blip_replicas else 1
+    settings = settings.copy()
+    required = ('subscription', 'expected_tenant', 'resource_group', 'vault', 'location', 'allowed_cidr')
+    for key in required:
+        if key not in settings:
+            raise ValueError(f'{key.upper()} is required')
+    args = argparse.Namespace(command='bootstrap', **{key: settings.pop(key) for key in required})
+    args.allowed_cidr = [str(ipaddress.IPv4Network(cidr.strip())) for cidr in args.allowed_cidr.split(',')]
+    args.admin = [str(uuid.UUID(oid.strip())) for oid in settings.pop('admin').split(',')] if 'admin' in settings else []
+    args.node_size = settings.pop('node_size', 'Standard_D4ds_v6')
+    args.groups = int(settings.pop('groups', 24))
+    args.monitoring = Path(settings.pop('monitoring')) if 'monitoring' in settings else None
+    args.defer_grants = flag(settings, 'defer_grants')
+    args.create_group = flag(settings, 'create_group')
+    args.fleet = fleet.configure(settings, args.node_size)
+    args.cells = int(settings.pop('cells', 3 if 'guest' in args.fleet else 1))
+    if settings:
+        raise ValueError('unknown bootstrap setting: ' + next(iter(settings)).upper())
     if not 1 <= args.cells <= min(args.groups, 256) or args.groups >= 2**24:
         raise ValueError('expected 1..256 cells and at least that many groups (< 2^24)')
-    args.command = 'bootstrap'
     return args
 
 
