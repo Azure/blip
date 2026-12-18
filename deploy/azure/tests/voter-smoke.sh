@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Recover every logical voter on an empty disk using only its surviving peers.
 set -euo pipefail
-cd "$(dirname "$0")/.."
-source ../../tenon/scripts/lib.sh
-cargo build --quiet --locked --manifest-path ../../tenon/Cargo.toml --bin tenon
-bin=${CARGO_TARGET_DIR:-../../target}/debug/tenon
+# shellcheck source=SCRIPTDIR/../../../tenon/scripts/lib.sh
+source "$(dirname "$0")/../../../tenon/scripts/lib.sh"
+tenon_bins debug tenon
+bin=$TENON_BIN
+cd "$TENON_REPO/deploy/azure"
 tmp=$(mktemp -d)
 declare -a voters=() storage=() coords=() genesis=()
 cleanup() {

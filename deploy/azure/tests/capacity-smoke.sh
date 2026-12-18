@@ -3,15 +3,15 @@
 # Simulate Azure, demand and one idle guest pool. Run real members, release
 # transactions and capacity decisions, shortening only the stabilization times.
 set -euo pipefail
-cd "$(dirname "$0")/.."
 # shellcheck source=SCRIPTDIR/../../../tenon/scripts/lib.sh
-source ../../tenon/scripts/lib.sh
-for bin in tenon mortise; do
-  cargo build --quiet --locked --manifest-path "../../$bin/Cargo.toml" --bin "$bin"
-done
+source "$(dirname "$0")/../../../tenon/scripts/lib.sh"
+tenon_bins debug tenon mortise
+cd "$TENON_REPO/deploy/azure"
 tmp=$(mktemp -d)
 addr=127.0.0.1:$(tenon_ports 1)
 pids=()
+# Invoked indirectly by the EXIT trap.
+# shellcheck disable=SC2317
 cleanup() {
   rc=$?
   if (( rc )); then tail -n 12 "$tmp"/*.log || true; fi
@@ -25,7 +25,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=services -addext bas
   -keyout "$tmp/services.key" -out "$tmp/services.crt" 2>/dev/null
 export KUBECONFIG="$tmp/kubeconfig"
 tenon_kubeconfig "$tmp" "$addr" "$KUBECONFIG"
-"${CARGO_TARGET_DIR:-../../target}/debug/tenon" node --listen "$addr" --cert "$tmp/server.crt" \
+"$TENON_BIN" node --listen "$addr" --cert "$tmp/server.crt" \
   --key "$tmp/server.key" --client-ca "$tmp/ca.crt" --service-ca "$tmp/services.crt" --data "$tmp/data" >"$tmp/tenon.log" 2>&1 &
 pids+=("$!")
 tenon_wait "$tmp" "$addr" "${pids[0]}"
@@ -154,7 +154,7 @@ start_member() {
   tenon_leaf "$tmp" "$p" "/CN=mortise:$p/O=mortise" services 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n'
   tenon_client_config "$tmp" "$addr" "$tmp/$p.toml" "$p"
   echo 'fleet = true' >>"$tmp/$p.toml"
-  "${CARGO_TARGET_DIR:-../../target}/debug/mortise" --config "$tmp/$p.toml" --name "$p" --heartbeat 2s "${extensions[@]}" >"$tmp/$p.log" 2>&1 &
+  "$MORTISE_BIN" --config "$tmp/$p.toml" --name "$p" --heartbeat 2s "${extensions[@]}" >"$tmp/$p.log" 2>&1 &
   pids+=("$!")
   workers[$p]=$!
 }
