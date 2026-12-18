@@ -1,4 +1,59 @@
 use super::*;
+use crate::runtime::KeyQueue;
+
+#[tokio::test(start_paused = true)]
+async fn restore_merges_init_and_wall_edits_do_not_move_local_time() {
+    let mut work = KeyQueue::checkpointed();
+    work.push("earlier".into(), Duration::from_secs(5), 1000.);
+    work.push("later".into(), Duration::from_secs(20), 1000.);
+    for key in ["earlier", "later", "sleep"] {
+        work.restore(key, Duration::from_secs(10), 1010.);
+    }
+    assert_eq!(
+        work.take_edits(),
+        HashMap::from([("earlier".into(), Some(1005.))])
+    );
+    // A wall clock step backwards can move the handoff time earlier without
+    // postponing the local wake. A forward step must not hide an earlier wake.
+    work.push("sleep".into(), Duration::from_secs(100), 800.);
+    work.push("later".into(), Duration::from_secs(1), 1100.);
+    assert_eq!(
+        work.take_edits(),
+        HashMap::from([("sleep".into(), Some(900.))])
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(work.pop().as_deref(), Some("later"));
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert_eq!(work.pop().as_deref(), Some("earlier"));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(work.pop().as_deref(), Some("sleep"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_load_observes_exclusion_debounce_and_retry_instead_of_handoff_time() {
+    let mut q = KeyQueue::checkpointed();
+    q.restore("running", Duration::ZERO, 0.);
+    assert_eq!(q.workload().ready, 1);
+    let key = q.pop().unwrap();
+    q.push(key.clone(), Duration::ZERO, 1000.);
+    let load = q.workload();
+    assert_eq!((load.ready, load.running), (0, 1));
+    q.finish(key, Ok(()));
+    assert_eq!(q.workload().ready, 0);
+    tokio::time::advance(DEBOUNCE).await;
+    let key = q.pop().unwrap();
+    q.finish(key, Err("retry".into()));
+    let load = q.workload();
+    assert_eq!(
+        (load.queued, load.running, load.ready, load.oldest),
+        (1, 0, 0, 0.)
+    );
+    assert_eq!(q.take_edits()["running"], Some(0.));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let load = q.workload();
+    assert_eq!(load.ready, 1);
+    assert!((1.0..=1.5).contains(&load.oldest));
+}
 
 #[test]
 fn coalesces_and_prioritizes_live_changes() {

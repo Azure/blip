@@ -1,11 +1,19 @@
 use super::*;
+use checkpoint::WorkEdits;
 
 #[tokio::test(start_paused = true)]
 async fn subscription_precedes_reads_and_survives_a_yield() -> Result<()> {
     let (lua, _) = Script::sandbox("fleet", 1 << 20, Duration::from_secs(2)).unwrap();
     let changes = Arc::new(Changes::default());
-    let queue = Arc::new(Queue::default());
-    register(&lua, || install(&lua, queue.clone(), changes.clone()))?;
+    let queue = Arc::new(Mutex::new(KeyQueue::checkpointed()));
+    let keys = queue.clone();
+    register(&lua, || {
+        install(
+            &lua,
+            move |k, d| keys.lock().unwrap().push(k, d, unix()),
+            changes.clone(),
+        )
+    })?;
     lua.load("wait = subscribe('key'); assert(not coroutine and not get)")
         .exec()?;
     changes.wake("other");
@@ -22,11 +30,11 @@ async fn subscription_precedes_reads_and_survives_a_yield() -> Result<()> {
     )
     .exec_async()
     .await?;
-    let mut keys = queue.keys.lock().unwrap();
+    let mut keys = queue.lock().unwrap();
     assert_eq!(keys.pop().as_deref(), Some("again"));
-    keys.finish("again", Ok(()));
-    assert_eq!(keys.keys.deadline(), None);
-    assert!(keys.snapshot().unwrap().is_empty());
+    keys.finish("again".into(), Ok(()));
+    assert_eq!(keys.deadline(), None);
+    assert_eq!(keys.take_edits(), WorkEdits::from([("again".into(), None)]));
     Ok(())
 }
 
@@ -34,7 +42,7 @@ async fn subscription_precedes_reads_and_survives_a_yield() -> Result<()> {
 async fn subscriptions_isolate_busy_uids_and_release_the_last_listener() -> Result<()> {
     let (lua, _) = Script::sandbox("fleet", 1 << 20, Duration::from_secs(2)).unwrap();
     let changes = Arc::new(Changes::default());
-    register(&lua, || install(&lua, Arc::default(), changes.clone()))?;
+    register(&lua, || install(&lua, |_, _| (), changes.clone()))?;
     lua.load("a = subscribe('hot'); b = subscribe('hot'); c = subscribe('cold')")
         .exec()?;
     // More changes than would fit in the former shared broadcast ring.
@@ -58,7 +66,7 @@ async fn subscriptions_isolate_busy_uids_and_release_the_last_listener() -> Resu
 async fn long_poll_times_out_then_wakes_only_for_its_own_uid() -> Result<()> {
     let (lua, _) = Script::sandbox("fleet", 1 << 20, Duration::from_secs(2)).unwrap();
     let changes = Arc::new(Changes::default());
-    register(&lua, || install(&lua, Arc::default(), changes.clone()))?;
+    register(&lua, || install(&lua, |_, _| (), changes.clone()))?;
     let poll = lua.load("local wait = subscribe('a'); assert(not wait(20)); assert(wait(20))");
     let events = async {
         sleep(Duration::from_secs(10)).await;
@@ -71,29 +79,42 @@ async fn long_poll_times_out_then_wakes_only_for_its_own_uid() -> Result<()> {
 
 #[tokio::test(start_paused = true)]
 async fn handoff_preserves_running_work_retries_and_earliest_timer() {
-    let mut work = Work::default();
+    let mut work = KeyQueue::checkpointed();
     work.push("key".into(), Duration::ZERO, 1000.);
-    assert_eq!(work.snapshot().unwrap()["key"], 1000.);
-    assert_eq!(work.snapshot(), None);
+    assert_eq!(work.take_edits()["key"], Some(1000.));
+    assert!(work.take_edits().is_empty());
     assert_eq!(work.pop().unwrap(), "key");
-    assert_eq!(work.snapshot().unwrap()["key"], 0.);
+    let in_flight = work.take_edits();
     work.push("key".into(), Duration::from_secs(30), 1000.);
     work.push("key".into(), Duration::from_secs(60), 1000.);
     time::advance(Duration::from_secs(29)).await;
-    let in_flight = work.snapshot().unwrap();
-    work.finish("key", Ok(()));
-    assert_eq!(in_flight["key"], 0.);
-    assert_eq!(work.snapshot().unwrap()["key"], 1030.);
+    assert!(work.take_edits().is_empty());
+    work.finish("key".into(), Ok(()));
+    assert_eq!(in_flight["key"], Some(0.));
+    assert_eq!(work.take_edits()["key"], Some(1030.));
     assert_eq!(work.pop(), None);
-    assert_eq!(work.snapshot(), None);
+    assert!(work.take_edits().is_empty());
     time::advance(Duration::from_secs(1)).await;
     assert_eq!(work.pop().as_deref(), Some("key"));
-    work.finish("key", Ok(()));
-    assert!(work.snapshot().unwrap().is_empty());
+    work.finish("key".into(), Ok(()));
+    assert_eq!(work.take_edits()["key"], None);
     work.push("failed".into(), Duration::ZERO, 1030.);
     assert_eq!(work.pop().unwrap(), "failed");
-    work.finish("failed", Err("retry".into()));
-    assert_eq!(work.snapshot().unwrap()["failed"], 0.);
+    work.push("failed".into(), Duration::from_secs(60), 1030.);
+    work.finish("failed".into(), Err("retry".into()));
+    work.push("failed".into(), Duration::ZERO, 1030.);
+    let failed = work.take_edits()["failed"].unwrap();
+    assert_eq!(failed, 0.);
+    assert_eq!(work.pop(), None, "retry backs off locally");
+    let mut replacement = KeyQueue::checkpointed();
+    replacement.restore(
+        "failed",
+        duration((failed - 1030.).max(0.)).unwrap(),
+        failed,
+    );
+    assert_eq!(replacement.pop().as_deref(), Some("failed"));
+    time::advance(Duration::from_secs(1)).await;
+    assert_eq!(work.pop().as_deref(), Some("failed"));
 }
 
 #[test]

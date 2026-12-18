@@ -12,7 +12,7 @@ use mlua::{Error, Function, Lua, LuaSerdeExt, Result, Table, Value};
 use ring::digest::{SHA256, digest};
 pub use scheduler::{member_state, metrics};
 use serde_json::{Map, Value as Json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::pending;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,73 +29,14 @@ fn duration(seconds: f64) -> Result<Duration> {
     Duration::try_from_secs_f64(seconds.min(31_536_000.)).map_err(Error::external)
 }
 
-#[derive(Default)]
-struct Queue {
-    keys: Mutex<Work>,
-    added: Notify,
-}
-
-// Keep the first requested wall deadline for handoff. KeyQueue still owns
-// monotonic scheduling, exclusion and local retry backoff.
-#[derive(Default)]
-struct Work {
-    keys: KeyQueue,
-    waiting: HashMap<String, f64>,
-    running: HashSet<String>,
-    dirty: bool,
-}
-
-impl Work {
-    fn push(&mut self, key: String, delay: Duration, now: f64) {
-        self.keys.push(&key, time::Instant::now() + delay);
-        let at = now + delay.as_secs_f64();
-        self.dirty = true;
-        self.waiting
-            .entry(key)
-            .and_modify(|t| *t = t.min(at))
-            .or_insert(at);
-    }
-
-    fn pop(&mut self) -> Option<String> {
-        let key = self.keys.pop()?;
-        self.dirty = true;
-        self.waiting.remove(&key);
-        self.running.insert(key.clone());
-        Some(key)
-    }
-
-    fn finish(&mut self, key: &str, result: std::result::Result<(), String>) {
-        self.dirty = true;
-        self.running.remove(key);
-        if result.is_err() {
-            self.waiting.insert(key.to_owned(), 0.);
+async fn due(deadline: Option<time::Instant>, added: &Notify) {
+    if let Some(at) = deadline {
+        tokio::select! {
+            _ = time::sleep_until(at) => (),
+            _ = added.notified() => (),
         }
-        self.keys.finish(key, result);
-    }
-
-    // Only one cut can be in flight. Edits during its save belong to the next
-    // cut; otherwise the journal already owns the exact pending map.
-    fn snapshot(&mut self) -> Option<HashMap<String, f64>> {
-        if !std::mem::take(&mut self.dirty) {
-            return None;
-        }
-        let mut pending = self.waiting.clone();
-        pending.extend(self.running.iter().map(|k| (k.clone(), 0.)));
-        Some(pending)
-    }
-}
-
-impl Queue {
-    async fn due(&self) {
-        let deadline = self.keys.lock().unwrap().keys.deadline();
-        if let Some(at) = deadline {
-            tokio::select! {
-                _ = time::sleep_until(at) => (),
-                _ = self.added.notified() => (),
-            }
-        } else {
-            self.added.notified().await;
-        }
+    } else {
+        added.notified().await;
     }
 }
 
@@ -151,7 +92,11 @@ impl Drop for Subscription {
     }
 }
 
-fn install(lua: &Lua, queue: Arc<Queue>, changes: Arc<Changes>) -> Result<()> {
+fn install(
+    lua: &Lua,
+    enqueue: impl Fn(String, Duration) + Send + 'static,
+    changes: Arc<Changes>,
+) -> Result<()> {
     let globals = lua.globals();
     for name in [
         "get", "list", "reads", "steer", "expect", "create", "patch", "delete", "resync",
@@ -162,8 +107,7 @@ fn install(lua: &Lua, queue: Arc<Queue>, changes: Arc<Changes>) -> Result<()> {
         "queue",
         lua.create_function(move |_, (key, seconds): (String, Option<f64>)| {
             let delay = duration(seconds.unwrap_or_default())?;
-            queue.keys.lock().unwrap().push(key, delay, unix());
-            queue.added.notify_one();
+            enqueue(key, delay);
             Ok(())
         })?,
     )?;
@@ -500,13 +444,21 @@ async fn instance(
 ) -> Result<()> {
     let (lua, budget) =
         Script::sandbox(&runtime.name, opts.memory, opts.timeout).map_err(Error::runtime)?;
-    let queue = Arc::new(Queue::default());
+    let queue = Arc::new(Mutex::new(KeyQueue::checkpointed()));
+    let added = Arc::new(Notify::new());
     let changes = Arc::new(Changes::default());
     let server = opts
         .extensions
         .clone()
         .filter(|_| plan.placement == Placement::Serving);
-    register(&lua, || install(&lua, queue.clone(), changes.clone()))?;
+    let enqueue = {
+        let (queue, added) = (queue.clone(), added.clone());
+        move |key, delay| {
+            queue.lock().unwrap().push(key, delay, unix());
+            added.notify_one();
+        }
+    };
+    register(&lua, || install(&lua, enqueue, changes.clone()))?;
     lua.set_app_data(lease.clone());
     lua.set_app_data(Rows::default());
     scoped::install(
@@ -611,13 +563,13 @@ async fn instance(
                 ids.entries.insert(k.clone(), (value.to_owned(), true));
             }
         }
-        let mut keys = queue.keys.lock().unwrap();
+        let mut keys = queue.lock().unwrap();
         for (k, &at) in &j.image.work {
-            let now = unix();
-            keys.push(k.clone(), duration((at - now).max(0.))?, now);
+            keys.restore(k, duration((at - unix()).max(0.))?, at);
         }
         Some(j)
     } else {
+        queue.lock().unwrap().disable_checkpoints();
         None
     };
     let mut saving = JoinSet::new();
@@ -677,6 +629,7 @@ async fn instance(
     let mut tick = time::interval(Duration::from_secs(1));
     let mut failures = HashMap::new();
     loop {
+        let deadline = queue.lock().unwrap().deadline();
         tokio::select! {
             Some(done) = background.join_next() => return done.map_err(Error::external)?,
             Some(done) = feeds.join_next() => {
@@ -687,31 +640,19 @@ async fn instance(
             _ = tick.tick() => {
                 reporter.status(u64::MAX, &failures);
                 if let Some(worker) = &worker {
-                    let keys = queue.keys.lock().unwrap();
-                    let now = unix();
-                    // A failed key uses zero in the checkpoint until its retry.
-                    // It is neither runnable work nor a wait since the Unix epoch.
-                    let mut ready = 0;
-                    let mut oldest = 0f64;
-                    for (key, &at) in &keys.waiting {
-                        if at > 0. && at <= now && !keys.running.contains(key) {
-                            ready += 1;
-                            oldest = oldest.max(now - at);
-                        }
+                    let mut load = queue.lock().unwrap().workload();
+                    if load.ready > 0 || load.running > 0 {
+                        load.busy = 1 << runtime.home();
                     }
-                    worker.update(metrics::Work {
-                        ready, busy: if ready > 0 || !keys.running.is_empty() { 1 << runtime.home() } else { 0 },
-                        queued: keys.waiting.len(), running: keys.running.len(),
-                        oldest,
-                        failures: failures.len(), shards: 0,
-                    });
+                    load.failures = failures.len();
+                    worker.update(load);
                 }
                 if let Some(j) = journal.take() {
                     // This task and all Lua coroutines share one current-thread
                     // worker. No callback can interleave this synchronous cut.
-                    let work = queue.keys.lock().unwrap().snapshot();
+                    let work = queue.lock().unwrap().take_edits();
                     let rows = std::mem::take(&mut *lua.app_data_mut::<Rows>().unwrap());
-                    if work.is_none() && rows.is_empty() && j.current(&cursors) {
+                    if work.is_empty() && rows.is_empty() && j.current(&cursors) {
                         journal = Some(j);
                     } else {
                         saving.spawn_on(j.save(cursors.clone(), work, rows, lease.clone()), &runtime.rt);
@@ -739,8 +680,8 @@ async fn instance(
                 }
                 cursors[index] = cursor;
             }
-            _ = queue.due(), if jobs.len() < opts.reconciles => {
-                let mut keys = queue.keys.lock().unwrap();
+            _ = due(deadline, &added), if jobs.len() < opts.reconciles => {
+                let mut keys = queue.lock().unwrap();
                 while jobs.len() < opts.reconciles {
                     let Some(key) = keys.pop() else { break };
                     let (budget, f) = (budget.clone(), reconcile.clone());
@@ -759,7 +700,7 @@ async fn instance(
                     eprintln!("mortise: {}: {key}: {e}", runtime.name);
                     failures.insert(key.clone(), (runtime.home(), e.clone()));
                 } else { failures.remove(&key); }
-                queue.keys.lock().unwrap().finish(&key, result);
+                queue.lock().unwrap().finish(key, result);
             }
         }
     }

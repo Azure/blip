@@ -46,9 +46,10 @@ pub(crate) fn fail(what: &str, e: &Error) -> Done {
 }
 
 /// How a distributed controller can recover a pending key on handoff.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) enum Recovery {
     /// Save the key itself, including keys restored from the previous checkpoint.
+    #[default]
     Pending,
     /// The primary existed at the cursor. A list or a subsequent deletion queues it.
     Listed,
@@ -58,7 +59,7 @@ pub(crate) enum Recovery {
 }
 
 /// A key queued, backing off or being reconciled.
-pub(crate) struct Item {
+pub(crate) struct Item<R = Recovery> {
     started: Option<Instant>,
     pub shard: u32,
     /// When it is due, if queued.
@@ -71,12 +72,12 @@ pub(crate) struct Item {
     conflicts: u32,
     fails: u32,
     until: Instant,
-    pub recovery: Recovery,
+    pub recovery: R,
     /// Its object as its last commit wrote it, if its last event was that write.
     pub own: Option<Value>,
 }
 
-impl Item {
+impl<R> Item<R> {
     /// An interrupted run is due immediately, even if it also scheduled a later run.
     pub fn deadline(&self) -> Option<Instant> {
         self.at.filter(|_| self.started.is_none())
@@ -152,7 +153,7 @@ pub(crate) fn message(d: &Done) -> Option<String> {
 /// Applies a finished reconcile to its key's item: a key queued while it ran waits a quiet
 /// window after it, so that the changes its own commit caused and the agent's answers arrive
 /// first and the next run sees them all.
-fn apply(i: &mut Item, d: &Done, key: &str, started: Option<Instant>, now: Instant) {
+fn apply<R>(i: &mut Item<R>, d: &Done, key: &str, started: Option<Instant>, now: Instant) {
     if let Some(t) = i.at {
         i.at = Some(t.max(now + DEBOUNCE));
     }
@@ -181,10 +182,14 @@ fn apply(i: &mut Item, d: &Done, key: &str, started: Option<Instant>, now: Insta
     }
 }
 
+// Both schedulers use the same exclusion, debounce and retry machinery. Only
+// the information needed to recover a key on handoff differs.
+pub(crate) type WorkQueue = Queue<Recovery>;
+
 #[derive(Default)]
-pub(crate) struct WorkQueue {
+pub(crate) struct Queue<R> {
     starts: usize,
-    pub keys: HashMap<String, Item>,
+    pub keys: HashMap<String, Item<R>>,
     /// The keys queued and not running, by when they are due.
     due: BTreeSet<(Instant, String)>,
     /// The keys queued by replays only, due now, the most recently changed first: most are of
@@ -192,7 +197,7 @@ pub(crate) struct WorkQueue {
     replays: BTreeSet<(Reverse<u64>, String)>,
 }
 
-impl WorkQueue {
+impl<R: Default> Queue<R> {
     pub fn next(&self) -> Option<Instant> {
         self.due.first().map(|d| d.0)
     }
@@ -218,7 +223,7 @@ impl WorkQueue {
     /// Queues `key` in shard `s` for `at`, unless it is due sooner; one backing off waits. A
     /// replay of its object, at version `rv`, queues it among the replays unless it is queued
     /// otherwise or backing off; anything else moves it from there to `due`.
-    pub fn push(&mut self, key: &str, s: u32, at: Instant, rv: Option<u64>) {
+    pub fn push(&mut self, key: &str, s: u32, at: Instant, rv: Option<u64>) -> &mut Item<R> {
         let now = Instant::now();
         let i = self.keys.entry(key.to_string()).or_insert(Item {
             shard: s,
@@ -228,19 +233,19 @@ impl WorkQueue {
             conflicts: 0,
             fails: 0,
             until: now,
-            recovery: Recovery::Pending,
+            recovery: R::default(),
             own: None,
         });
         let at = at.max(i.until);
         let rv = rv.filter(|_| at <= now);
         if i.at.is_some_and(|t| t <= at) && (rv.is_some() || i.replayed.is_none()) {
-            return;
+            return i;
         }
         let at = i.at.map_or(at, |t| t.min(at));
         let old = (i.at.replace(at), std::mem::replace(&mut i.replayed, rv));
         // A key running is queued again once it is done.
         if i.started.is_some() {
-            return;
+            return i;
         }
         let key = key.to_string();
         if let Some(v) = old.1 {
@@ -253,6 +258,7 @@ impl WorkQueue {
             Some(v) => drop(self.replays.insert((Reverse(v), key))),
             None => drop(self.due.insert((at, key))),
         }
+        i
     }
 
     pub fn pop(&mut self) -> Option<(String, u32, bool, Option<Value>)> {
@@ -308,6 +314,107 @@ impl WorkQueue {
             (None, _) => drop(self.keys.remove(key)),
         }
         Some(s)
+    }
+}
+
+/// A key's recovery metadata here is its earliest requested wall deadline.
+/// Local debounce, scheduling and retry backoff always use monotonic time.
+pub struct ScheduledQueue {
+    queue: Queue<Option<f64>>,
+    edits: Option<HashMap<String, Option<f64>>>,
+}
+
+impl crate::runtime::KeyQueue {
+    /// Track coalesced changes for a controller that checkpoints its own feeds.
+    pub fn checkpointed() -> ScheduledQueue {
+        ScheduledQueue {
+            queue: Queue::default(),
+            edits: Some(HashMap::new()),
+        }
+    }
+}
+
+impl ScheduledQueue {
+    /// A controller may only discover after initialization that it has no
+    /// journal. Do not accumulate tombstones in that case.
+    pub fn disable_checkpoints(&mut self) {
+        self.edits = None;
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.queue.next()
+    }
+
+    pub fn push(&mut self, key: String, delay: Duration, now: f64) {
+        let item = self.queue.push(&key, 0, Instant::now() + delay, None);
+        let at = now + delay.as_secs_f64();
+        if item.recovery.is_some_and(|t| t <= at) {
+            return;
+        }
+        item.recovery = Some(at);
+        // A wake during a reconcile only becomes durable on success. Until
+        // then an interrupted reconcile must be redone immediately.
+        if item.started.is_none()
+            && let Some(edits) = &mut self.edits
+        {
+            edits.insert(key, Some(at));
+        }
+    }
+
+    /// Seed a saved deadline without marking it dirty. Initialization may
+    /// already have scheduled this key earlier, in either clock domain.
+    pub fn restore(&mut self, key: &str, delay: Duration, at: f64) {
+        let item = self.queue.push(key, 0, Instant::now() + delay, None);
+        if item.recovery.is_none_or(|t| at <= t) {
+            item.recovery = Some(at);
+            if let Some(edits) = &mut self.edits {
+                edits.remove(key);
+            }
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<String> {
+        let (key, ..) = self.queue.pop()?;
+        self.queue.keys.get_mut(&key).unwrap().recovery = None;
+        if let Some(edits) = &mut self.edits {
+            edits.insert(key.clone(), Some(0.));
+        }
+        Some(key)
+    }
+
+    pub fn finish(&mut self, key: String, result: Result<(), String>) {
+        let done = result.err().map_or(Done::Ok, Done::Transient);
+        self.queue.finish(&key, &done);
+        // A failed key backs off here, but its next owner retries immediately
+        // even if the interrupted run had requested a later wake.
+        let at = self.queue.keys.get_mut(&key).and_then(|item| {
+            if !matches!(done, Done::Ok) {
+                item.recovery = Some(0.);
+            }
+            item.recovery
+        });
+        if let Some(edits) = &mut self.edits {
+            edits.insert(key, at);
+        }
+    }
+
+    /// One cut in flight; new changes belong to the next one. None is a
+    /// tombstone, and zero marks work that is due immediately on handoff.
+    pub fn take_edits(&mut self) -> HashMap<String, Option<f64>> {
+        std::mem::take(self.edits.as_mut().expect("checkpoints enabled"))
+    }
+
+    /// Only visit the ready prefix. A handoff deadline of zero is never an
+    /// age since the Unix epoch, nor a reason to count a sleeping retry.
+    pub fn workload(&self) -> crate::metrics::Work {
+        let queued = self.queue.due.len();
+        crate::metrics::Work {
+            queued,
+            running: self.queue.keys.len() - queued,
+            ready: self.queue.ready(usize::MAX),
+            oldest: self.deadline().map_or(0., |at| at.elapsed().as_secs_f64()),
+            ..Default::default()
+        }
     }
 }
 
