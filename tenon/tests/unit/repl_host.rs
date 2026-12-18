@@ -335,14 +335,14 @@ mod recovery_tests {
         for sibling in [false, true] {
             let mut h = fixture(12);
             let other = if sibling { vec![5, 6, 7] } else { vec![6, 7, 8] };
-            let st = state(1, &[vec![6, 7, 8], other], vec![]);
+            deliver(&mut h, state(1, &[vec![5, 6, 7], other.clone()], vec![]));
             let (a, b) = (data_key(0, b"a"), data_key(0, b"a\0"));
             h.lsm.borrow_mut().write(vec![
                 Mutation::Put(a.clone(), vec![1; PAGE_BYTES]),
                 Mutation::Put(b.clone(), vec![2]),
             ])?;
-            h.drop_rows(0, 0, st)?;
-            h.drop_pages(1)?;
+            deliver(&mut h, state(2, &[vec![6, 7, 8], other], vec![]));
+            h.flush()?;
             assert_eq!(h.dropping[0].lo, b);
             assert_eq!(h.lsm.borrow().get(&a)?.is_some(), sibling);
             assert!(h.lsm.borrow().get(&b)?.is_some());
@@ -350,6 +350,96 @@ mod recovery_tests {
             assert!(!h.dropping());
             assert_eq!(h.lsm.borrow().get(&b)?.is_some(), sibling);
         }
+        Ok(())
+    }
+
+    /// A sibling joins between pages. It may own the object (and its index) in only one
+    /// epoch, or own no range at all. Unrouted rows still belong to the removed home group.
+    #[test]
+    fn drop_pages_follow_accepted_siblings_in_both_epochs() -> io::Result<()> {
+        use crate::node::machine::ObjMachine;
+
+        for (old, new) in [(1, 0), (0, 1), (0, 0)] {
+            let lsm = fixture(13).lsm;
+            let mut h = Host::new(5, vec![0], lsm.clone(), move |g| {
+                ObjMachine::new(lsm.clone(), g, Default::default())
+            })?;
+            h.nonce = 0;
+            let epoch = |e, g| coord::Epoch { e, ranges: vec![(0, g)] };
+            let remote = vec![6, 7, 8];
+            h.config(0, state(1, &[vec![5, 6, 7], remote.clone()], vec![epoch(1, old)]))?;
+            let object = data_key(0, b"dwidgets/ns/name");
+            let index = data_key(0, b"rwidgets/1");
+            let home = data_key(0, b"m");
+            let usage = data_key(0, b"u\0\0\0\x01tenant");
+            h.lsm.borrow_mut().write(vec![
+                Mutation::Put(data_key(0, b"a"), vec![0; PAGE_BYTES]),
+                Mutation::Put(object.clone(), vec![1]),
+                Mutation::Put(index.clone(), [&[crate::obj::NO_SHARD][..], &object].concat()),
+                Mutation::Put(home.clone(), vec![2]),
+                Mutation::Put(usage.clone(), vec![3]),
+            ])?;
+            let away = state(2, &[remote.clone(), remote], vec![epoch(1, old)]);
+            h.config(0, away.clone())?;
+            h.flush()?;
+            assert!(h.lsm.borrow().get(&object)?.is_some());
+
+            let mut joined = away.clone();
+            joined.version = 3;
+            joined.groups[1].prev = vec![5, 6, 7];
+            joined.topo.push(epoch(2, new));
+            h.config(0, joined)?;
+            h.config(0, away)?; // stale: the sibling still holds its rows
+            for _ in 0..6 {
+                h.flush()?;
+            }
+            assert!(!h.dropping());
+            let l = h.lsm.borrow();
+            for k in [object, index] {
+                assert_eq!(l.get(&k)?.is_some(), old == 1 || new == 1, "{old} -> {new}: {k:?}");
+            }
+            assert_eq!(l.get(&usage)?, Some(vec![3]));
+            assert_eq!(l.get(&home)?, None);
+            assert_eq!(l.get(&key(b'm', 0, &[]))?, None);
+            assert!(l.get(&key(b'm', 1, &[]))?.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn readd_during_drop_cancels_remaining_pages_after_barrier() -> io::Result<()> {
+        let disk = SimDisk::new(14);
+        let mut h = open_disk(&disk)?;
+        let (gone, first, last) = (data_key(0, b"a"), data_key(0, b"b"), data_key(0, b"c"));
+        let seal = key(b'e', 0, &[]);
+        deliver(&mut h, state(1, &[vec![5, 6, 7]], vec![]));
+        h.lsm.borrow_mut().write(vec![
+            Mutation::Put(gone.clone(), vec![1]),
+            Mutation::Put(first.clone(), vec![2; PAGE_BYTES]),
+            Mutation::Put(last.clone(), vec![3]),
+            Mutation::Put(seal.clone(), vec![4]),
+        ])?;
+        h.flush()?;
+        // The drop scan won't see this row. Its unlogged delete must survive a crash.
+        h.lsm.borrow_mut().write_split(vec![], &[], vec![Mutation::Delete(gone.clone())])?;
+        deliver(&mut h, state(2, &[vec![6, 7, 8]], vec![]));
+        assert!(h.lsm.borrow().get(&first)?.is_some());
+        h.flush()?;
+        assert!(h.dropping());
+        assert!(h.lsm.borrow().get(&first)?.is_none());
+        let cut = disk.clone_state();
+        cut.crash();
+        assert_eq!(open_disk(&cut)?.lsm.borrow().get(&gone)?, None);
+
+        let mut back = state(3, &[vec![5, 6, 7]], vec![]);
+        back.groups[0].new = vec![5];
+        deliver(&mut h, back);
+        assert!(!h.dropping());
+        h.flush()?;
+        let l = h.lsm.borrow();
+        assert_eq!(l.get(&last)?, Some(vec![3]));
+        assert_eq!(l.get(&seal)?, None);
+        assert!(l.get(&key(b's', 0, &[]))?.is_some());
         Ok(())
     }
 

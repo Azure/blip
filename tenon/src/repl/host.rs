@@ -389,8 +389,8 @@ pub struct Host<M: Machine> {
     /// Latest applied index per group in each not-yet-installed memtable, by freeze number.
     /// Tag at write time: a different cell can freeze and install between any two host calls.
     pend: BTreeMap<u64, BTreeMap<u32, usize>>,
-    /// Removed replicas whose keys `flush` deletes (home, state that removed them).
-    pub(crate) drops: Vec<(u32, u32, ClusterState)>,
+    /// Removed replicas (group, home) waiting for the barrier in `flush`.
+    drops: Vec<(u32, u32)>,
     /// Drops past their barrier, deleting a few pages per sync (`drop_pages`).
     dropping: VecDeque<Dropping>,
     /// Barriers run by `flush`, and the number some caller waits for.
@@ -453,12 +453,10 @@ const PAGE_BYTES: usize = 1 << 20;
 /// Pages of a removed replica's deletes per sync: a large drop must not stall the core.
 const DROP_PAGES: usize = if cfg!(test) { 1 } else { 4 };
 
-/// A removed replica's deletes in progress: the state that removed it, and the next range
-/// (`at`: home data, then its `a`/`e`/`m`/`s`/`x` keys) from `lo`.
+/// A removed replica's next range (`at`: home data, then its `a`/`e`/`m`/`s`/`x` keys) from `lo`.
 struct Dropping {
     g: u32,
     h: u32,
-    st: ClusterState,
     at: usize,
     lo: Vec<u8>,
 }
@@ -938,8 +936,8 @@ impl<M: Apply> Host<M> {
             for s in self.groups.values_mut() {
                 s.bar = s.snap.is_some();
             }
-            for (g, h, st) in std::mem::take(&mut self.drops) {
-                self.drop_rows(g, h, st)?;
+            for (g, h) in std::mem::take(&mut self.drops) {
+                self.drop_rows(g, h)?;
             }
         }
         self.drop_pages(DROP_PAGES)?;
@@ -1008,7 +1006,7 @@ impl<M: Apply> Host<M> {
     /// Starts deleting a removed replica's keys. The deletes cover what is visible now, unlogged
     /// rows included, so they start after a barrier (`flush`): replayed after a crash, they must
     /// not meet older rows (whose unlogged deletes were lost) that no replica re-applies.
-    fn drop_rows(&mut self, g: u32, h: u32, st: ClusterState) -> io::Result<()> {
+    fn drop_rows(&mut self, g: u32, h: u32) -> io::Result<()> {
         if self.groups.contains_key(&g) || self.stored.contains_key(&g) {
             return Ok(()); // re-added meanwhile
         }
@@ -1020,7 +1018,7 @@ impl<M: Apply> Host<M> {
             self.lsm.borrow_mut().write(vec![mark, Mutation::Delete(k(b'a'))])?;
         }
         let lo = data_key(h, &[]);
-        self.dropping.push_back(Dropping { g, h, st, at: 0, lo });
+        self.dropping.push_back(Dropping { g, h, at: 0, lo });
         Ok(())
     }
 
@@ -1029,47 +1027,47 @@ impl<M: Apply> Host<M> {
     /// retries. Home rows owned by no remaining local replica of h (a sibling's stay: its lagging
     /// writes before a Seal may still merge onto them).
     fn drop_pages(&mut self, mut pages: usize) -> io::Result<()> {
+        const TAGS: &[u8] = b"aemsx";
         while pages > 0 {
+            let Some(d) = self.dropping.front_mut() else { break };
+            let (g, h) = (d.g, d.h);
             // A state applied since may have re-added the replica: its keys are its own again.
-            if self
-                .dropping
-                .front()
-                .is_some_and(|d| self.groups.contains_key(&d.g) || self.stored.contains_key(&d.g))
-            {
+            if self.groups.contains_key(&g) || self.stored.contains_key(&g) {
                 self.dropping.pop_front();
                 continue;
             }
-            let Some(d) = self.dropping.front_mut() else {
-                break;
-            };
-            let (g, h, st) = (d.g, d.h, &d.st);
-            let local: Vec<u32> = (0..st.groups.len() as u32)
-                .filter(|&x| {
-                    st.groups[x as usize].home == h && has(&st.groups[x as usize], self.id)
-                })
-                .collect();
-            // Ownership in every epoch of a move in progress: a local losing sibling (e.g. a
-            // merge-back source) owns its rows only in the old epoch, and until it applies its
-            // Seal its pre-Seal writes still merge onto them.
-            let views: Vec<ClusterState> = (1..=st.topo.len().max(1))
-                .map(|n| {
-                    let mut v = st.clone();
-                    v.topo.truncate(n);
-                    v
-                })
-                .collect();
+            // A sibling can join between pages. Always use the latest accepted configuration.
+            let st = self.state.as_ref().expect("drop without a configuration");
+            let mut local = vec![];
+            if d.at == 0 {
+                for (x, gr) in st.groups.iter().enumerate() {
+                    if gr.home == h && has(gr, self.id) {
+                        local.push(x as u32);
+                    }
+                }
+            }
             let kept = |k: &[u8], v: &[u8]| {
-                (local.iter()).any(|&x| views.iter().any(|s| M::owns(s, x, k, v)))
+                if local.is_empty() {
+                    return false;
+                }
+                // Machine::owns covers the newest epoch (including the no-topology case).
+                // A losing sibling can still merge pre-Seal writes onto rows it owned only
+                // in the old epoch. Only routed rows change owners across epochs.
+                local.iter().any(|&x| M::owns(st, x, k, v))
+                    || st.topo.iter().rev().skip(1).any(|e| {
+                        crate::node::core::row_owner(&e.ranges, k, v)
+                            .is_some_and(|x| local.contains(&x))
+                    })
             };
-            let rs = [b'a', b'e', b'm', b's', b'x'].map(|t| (key(t, g, &[]), key(t, g + 1, &[])));
-            let ranges: Vec<_> =
-                std::iter::once((data_key(h, &[]), data_key(h + 1, &[]))).chain(rs).collect();
-            while pages > 0 && d.at < ranges.len() {
+            while pages > 0 {
                 pages -= 1;
-                let hi = &ranges[d.at].1;
+                let hi = match d.at {
+                    0 => data_key(h + 1, &[]),
+                    n => key(TAGS[n - 1], g + 1, &[]),
+                };
                 let (mut batch, mut next) = (vec![], None);
                 let (mut rows, mut bytes) = (0, 0);
-                self.lsm.borrow().scan_while(&d.lo, hi, |k, v| {
+                self.lsm.borrow().scan_while(&d.lo, &hi, |k, v| {
                     rows += 1;
                     bytes += k.len() + v.len();
                     // Resume after the last row examined, even if the whole page was kept.
@@ -1084,14 +1082,14 @@ impl<M: Apply> Host<M> {
                 self.lsm.borrow_mut().write(batch)?;
                 if let Some(lo) = next {
                     d.lo = lo;
-                } else {
+                } else if let Some(&tag) = TAGS.get(d.at) {
                     d.at += 1;
-                    d.lo = ranges.get(d.at).map_or(vec![], |r| r.0.clone());
+                    d.lo = key(tag, g, &[]);
+                } else {
+                    self.dropping.pop_front();
+                    self.touched.insert(g);
+                    break;
                 }
-            }
-            if d.at == ranges.len() {
-                self.dropping.pop_front();
-                self.touched.insert(g);
             }
         }
         Ok(())
@@ -1255,16 +1253,6 @@ impl<M: Apply> Host<M> {
         // Reservation-only broadcasts still update the live state, but need no floor record: only
         // a change to the configuration this node could act on needs a durable version fence.
         let meaningful = self.state.as_ref().is_none_or(|p| changes_floor(p, &st));
-        // A drop in progress continues under the new state: a local sibling added since keeps
-        // its rows, and a re-added replica's drop is cancelled (its snapshot replaces the rows).
-        if meaningful {
-            for d in &mut self.drops {
-                d.2 = st.clone();
-            }
-            for d in &mut self.dropping {
-                d.st = st.clone();
-            }
-        }
         if st.version > self.floor && meaningful && !bug(30) {
             self.floor = st.version;
             let k = key(b'v', u32::MAX, &[]);
@@ -1285,7 +1273,7 @@ impl<M: Apply> Host<M> {
                 self.stored_alive.remove(&g);
                 if (self.groups.remove(&g).is_some() | self.stored.remove(&g).is_some()) && !bug(13)
                 {
-                    self.drops.push((g, gr.home, st.clone()));
+                    self.drops.push((g, gr.home));
                     for applied in self.pend.values_mut() {
                         applied.remove(&g);
                     }
