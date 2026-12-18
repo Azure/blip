@@ -354,115 +354,37 @@ case "$suite" in
     ;;
 
   clientgo|ctrlrt)
+    # shellcheck source=SCRIPTDIR/scripts/go-node.sh
+    source "$ROOT/scripts/go-node.sh"
     echo "== building $suite test =="
     (cd "$ROOT/tests/$suite" && "$GO" build -o "$ROOT/target/$suite-e2e" .)
 
     tmp="$(mktemp -d)"
-    port="$(tenon_ports 1)"
-    pid=""
-    log="$tmp/node.log"
+    addr="127.0.0.1:$(tenon_ports 1)"
     cleanup() {
       rc=$?
       if [ "$rc" -ne 0 ]; then
         echo "--- tenon node log (tail) ---"
-        tail -n 60 "$log" 2>/dev/null || true
+        tail -n 60 "$tmp/node.log" 2>/dev/null || true
       fi
-      if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; fi
-      if [ -f "$tmp/pid" ]; then kill "$(cat "$tmp/pid")" 2>/dev/null || true; fi
-      wait 2>/dev/null || true
+      if [[ -s $tmp/pid ]]; then go_node_stop "$tmp"; fi
       rm -rf "$tmp"
       exit "$rc"
     }
     trap cleanup EXIT
 
-    echo "== generating certs on 127.0.0.1:$port =="
+    echo "== generating certs on $addr =="
     tenon_certs "$tmp"
-    tenon_kubeconfig "$tmp" "127.0.0.1:$port" "$tmp/kubeconfig"
-
-    curl_health() {
-      curl -sf --max-time 5 --connect-timeout 2 --cacert "$tmp/ca.crt" \
-        --cert "$tmp/client.crt" --key "$tmp/client.key" \
-        "https://127.0.0.1:$port/healthz" >/dev/null 2>&1
-    }
-
-    start_tenon() { # $1 = data dir, $2 = retention, $3 = bookmark interval
-      "$TENON_BIN" node --listen "127.0.0.1:$port" --cert "$tmp/server.crt" --key "$tmp/server.key" \
-        --client-ca "$tmp/ca.crt" --data "$1" --tombstone-retention "$2" --bookmark-interval "$3" \
-        >>"$log" 2>&1 &
-      echo $! >"$tmp/pid"
-      for _ in $(seq 1 600); do
-        if curl_health; then return 0; fi
-        if ! kill -0 "$(cat "$tmp/pid")" 2>/dev/null; then
-          echo "tenon node exited during startup" >&2
-          return 1
-        fi
-        sleep 0.1
-      done
-      echo "tenon did not become healthy" >&2
-      return 1
-    }
-
-    stop_tenon() {
-      local p
-      p="$(cat "$tmp/pid" 2>/dev/null || true)"
-      [ -n "$p" ] || return 0
-      kill "$p" 2>/dev/null || true
-      for _ in $(seq 1 100); do
-        kill -0 "$p" 2>/dev/null || break
-        sleep 0.05
-      done
-      wait "$p" 2>/dev/null || true
-      rm -f "$tmp/pid"
-    }
-
-    # The Go program runs this while its informer is live: kill the node, wait for it to be gone, and
-    # start it again on the same port/data dir.
-    cat >"$tmp/restart-tenon.sh" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-ROOT="$ROOT"
-BIN="$TENON_BIN"
-tmp="$tmp"
-port=$port
-log="$log"
-PID="\$(cat "\$tmp/pid")"
-kill "\$PID"
-for _ in \$(seq 1 400); do
-  kill -0 "\$PID" 2>/dev/null || break
-  sleep 0.05
-done
-# A node blocked in a long fsync may outlive SIGTERM. Kill it before the new node binds the
-# port, otherwise healthz is answered by the dying process and every later write goes to it.
-if kill -0 "\$PID" 2>/dev/null; then kill -9 "\$PID"; fi
-for _ in \$(seq 1 100); do
-  kill -0 "\$PID" 2>/dev/null || break
-  sleep 0.05
-done
-"\$BIN" node --listen "127.0.0.1:\$port" --cert "\$tmp/server.crt" --key "\$tmp/server.key" \\
-  --client-ca "\$tmp/ca.crt" --data "\$tmp/data" --tombstone-retention 1h --bookmark-interval 200ms \\
-  >>"\$log" 2>&1 &
-echo \$! >"\$tmp/pid"
-for _ in \$(seq 1 600); do
-  if curl -sf --max-time 5 --connect-timeout 2 --cacert "\$tmp/ca.crt" \\
-      --cert "\$tmp/client.crt" --key "\$tmp/client.key" \\
-      "https://127.0.0.1:\$port/healthz" >/dev/null 2>&1; then exit 0; fi
-  if ! kill -0 "\$(cat "\$tmp/pid")" 2>/dev/null; then
-    echo "restarted tenon node exited" >&2
-    exit 1
-  fi
-  sleep 0.1
-done
-echo "tenon did not come back after restart" >&2
-exit 1
-EOF
-    chmod +x "$tmp/restart-tenon.sh"
+    tenon_kubeconfig "$tmp" "$addr" "$tmp/kubeconfig"
+    # Both drivers pass this command to bash -c.
+    printf -v restart 'bash %q %q %q %q' "$ROOT/scripts/go-node.sh" "$TENON_BIN" "$tmp" "$addr"
 
     if [ "$suite" = ctrlrt ]; then
-      start_tenon "$tmp/data" 1h 200ms
+      go_node_start "$tmp" "$addr"
       extra=()
       if [ -n "${CTRLRT_DEBUG:-}" ]; then extra=(--tenon-debug); fi
       "$ROOT/target/ctrlrt-e2e" --tenon-kubeconfig "$tmp/kubeconfig" \
-        --tenon-restart-cmd "$tmp/restart-tenon.sh" --tenon-timeout "${CTRLRT_TIMEOUT:-150s}" "${extra[@]}"
+        --tenon-restart-cmd "$restart" --tenon-timeout "${CTRLRT_TIMEOUT:-150s}" "${extra[@]}"
       echo 'controller-runtime e2e: PASSED'
       exit 0
     fi
@@ -496,19 +418,19 @@ EOF
       # phase 1: discovery, CRUD, watches, informers, restart (long retention). client-go v0.37
       # defaults WatchListClient to true; force the classic reflector path here so both list+watch
       # and watch-list are covered.
-      start_tenon "$tmp/data" 1h 200ms
-      phase_env "$mode" false main --restart-cmd "$tmp/restart-tenon.sh" "${extra[@]}"
-      stop_tenon
+      go_node_start "$tmp" "$addr"
+      phase_env "$mode" false main --restart-cmd "$restart" "${extra[@]}"
+      go_node_stop "$tmp"
 
       # phase 2: watch-list (same data dir, fresh node)
-      start_tenon "$tmp/data" 1h 200ms
+      go_node_start "$tmp" "$addr"
       phase_env "$mode" true watchlist "${extra[@]}"
-      stop_tenon
+      go_node_stop "$tmp"
 
       # phase 3: 410 Gone + reflector relist (tiny retention, fresh data dir, classic path)
-      start_tenon "$tmp/data-small" 500ms 100ms
+      go_node_start "$tmp" "$addr" data-small 500ms 100ms
       phase_env "$mode" false expired "${extra[@]}"
-      stop_tenon
+      go_node_stop "$tmp"
       end=$(date +%s%N)
       echo "== $mode wire mode wall time: $(( (end - start) / 1000000 ))ms =="
     }
