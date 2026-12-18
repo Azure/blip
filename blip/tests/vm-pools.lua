@@ -688,6 +688,8 @@ assert(queries.snapshots == 1 and expected["ns/base"] == "1", "clone must pin th
 do
   local c, v = db.claims["ns/warm"], assert(db.volumes["ns/warm-root"])
   local vm = db.vms["ns/"..c.status.virtualMachine]
+  assert(c.metadata.annotations["compute.tenon.io/claim-disks"] ==
+    '{1={"name"="root","snapshot"="base","volume"="warm-root"}}')
   assert(not vm.spec.disks and v.metadata.annotations["compute.tenon.io/claim-uid"] == c.metadata.uid)
   reset()
   reconcile("ns/warm")
@@ -865,13 +867,20 @@ do
   pool(1)
   local k = "ns/guard"
   create("claims", {metadata={namespace="ns", name="guard"}, spec={pool="p", disks={
-    {name="root", sizeGiB=1}, {name="a-b", sizeGiB=2, save="next"}}}})
+    {name="root", sizeGiB=1, readOnly=false}, {name="a-b", sizeGiB=2, save="next"}}}})
   reconcile(k)
   reconcile(k)
   local c = db.claims[k]
   local vm = db.vms["ns/"..c.status.virtualMachine]
   local data = assert(db.volumes["ns/guard.disk-a-b-v.vol"])
   assert(vm.spec.disks[1].volume == data.metadata.name)
+  -- Persist the original order, not the root-last plug order. An upgraded
+  -- controller and lineage GC must recognize these exact v2 bindings.
+  assert(c.metadata.annotations["compute.tenon.io/claim-disks"] ==
+    '{1={"name"="root","readOnly"=false,"sizeGiB"=1,"volume"="guard-root"},' ..
+    '2={"name"="a-b","save"="next","sizeGiB"=2,"volume"="guard.disk-a-b-v.vol"}}')
+  assert(data.metadata.annotations["compute.tenon.io/claim-identity"] ==
+    ('{1="ns/guard",2=%q,3="p",4=%q,5="guard.disk-a-b-v.vol"}'):format(c.metadata.uid, c.status.node))
   for _, fault in ipairs({{c, "volume-names", "v1"}, {c, "volume-names"}, {c, "claim-interface-uid"},
       {c, "claim-attached"}, {c, "claim-attached-2"}, {vm, "claim-identity"}, {data, "claim-identity"}}) do
     local a, field = fault[1].metadata.annotations, "compute.tenon.io/" .. fault[2]

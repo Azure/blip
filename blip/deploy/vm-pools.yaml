@@ -730,9 +730,19 @@ spec:
         and (vm.metadata.annotations or {})[TEMPLATE] == template
     end
 
-    local function check(disks)
-      local seen, saves = {}, {}
-      for _, d in ipairs(disks) do
+    -- Build only the fields persisted in claim-disks. The encoding, including
+    -- disk order and explicit false values, is shared with older bindings and GC.
+    local function check(b, finalized)
+      local c, a = b.claim, b.annotations
+      local m, spec = c.metadata, c.spec or {}
+      if not m.uid or m.uid == "" or #m.name > 63 then return "invalid claim UID or name" end
+      local pool = spec.pool
+      if not pool or pool == "" or #pool > 63 or (a[POOL] or labels(c)[POOL] or pool) ~= pool then
+        return "claim pool must be a valid, immutable label"
+      end
+      b.pkey = b.ns .. "/" .. pool
+      local seen, saves = {}, b.saves
+      for i, d in ipairs(spec.disks or {}) do
         local n = d.name or ""
         if not n:match("^[a-z0-9-]+$") or #n > 20 or seen[n] then
           return "disk names must be unique, and at most 20 lowercase letters, digits or -"
@@ -743,16 +753,30 @@ spec:
         if (d.snapshot == nil) == (d.sizeGiB == nil) then
           return "disk " .. n .. " needs exactly one of snapshot and sizeGiB"
         end
+        b.disks[i] = {name = n, volume = naming.volume(m.name, n), sizeGiB = d.sizeGiB,
+          snapshot = d.snapshot, readOnly = d.readOnly, save = d.save}
       end
       if not seen.root then return "spec needs a disk named root" end
-      return nil, saves
+      if (finalized or a[NAMES]) and a[NAMES] ~= "v2" then return "unknown volume naming version" end
+      if a[VM] or a[VMUID] or a[IFUID] or a[DISKS] or a[NODE] or a[ATTACHED] then
+        if not a[VM] or not a[VMUID] or not a[IFUID] or not a[NODE] or not a[NAMES] or a[DISKS] ~= encode(b.disks) then
+          return "restore the original claim binding and disks"
+        end
+      end
+      if not m.deletionTimestamp and next(saves) then
+        for _, d in ipairs(b.disks) do
+          local writer = saves[d.snapshot]
+          if writer then
+            return "disk " .. writer .. " cannot save to input snapshot " .. d.snapshot .. "; choose another save name"
+          end
+        end
+      end
     end
 
     -- The hosts to keep a saved Snapshot on: the VM's, then those that hold the disk's own
     -- Snapshot, then any by name.
-    local function placement(pool, hosts, node, ns, source, found)
-      local l, others = node and {[HOSTS .. node] = "true"} or {}, {}
-      local sn = source and found[ns .. "/" .. source]
+    local function placement(pool, hosts, node, sn)
+      local l, others = {[HOSTS .. node] = "true"}, {}
       local held = sn and locality(sn, hosts) or {}
       for hk, h in pairs(hosts) do
         if hk ~= node and pool and selected(pool, h) and (h.status or {}).ready then
@@ -958,17 +982,17 @@ spec:
       wants[ck] = nil
     end
 
-    local function report(c, phase, message, vk, node, address, watch_host, guest)
-      local ck = key(c)
-      track(ck, watch_host and node or nil)
+    local function report(b, phase, message)
+      local ck, guest = b.key, phase == "Ready" and b.vm.status
+      track(ck, b.watch_host and b.node or nil)
       -- Count an unbound claim outside the VM FIFOs once per pool, even if it
       -- needs several Snapshots. Pool keys cannot collide with Snapshot keys.
-      if phase == "Pending" and not vk and not waits[ck] then
-        depend(ck, PREFIX .. c.metadata.namespace .. "/" .. c.spec.pool)
+      if phase == "Pending" and not b.vk and not waits[ck] then
+        depend(ck, PREFIX .. b.pkey)
       end
       patch("claims", ck, {status = {phase = phase, message = message,
         userspace = guest and guest.userspace or false, init = guest and guest.init or null,
-        virtualMachine = vk and name(vk) or "", node = node or "", address = address or ""}})
+        virtualMachine = b.vk and name(b.vk) or "", node = b.node or "", address = b.address or ""}})
     end
 
     -- Within the winning host, drain old parks before refills. Tenon's creationTimestamp
@@ -1133,37 +1157,27 @@ spec:
       end
     end
 
-    -- The Snapshots these disks start from, without repeats.
-    local function sources(disks)
-      local out, seen = {}, {}
-      for _, d in ipairs(disks) do
-        if d.snapshot and not seen[d.snapshot] then
-          seen[d.snapshot] = true
-          out[#out + 1] = d.snapshot
-        end
-      end
-      return out
-    end
-
     -- Fold uncached sources into the binding reads. Always return those rows,
     -- even if a watch invalidated a Snapshot while the batch was in flight.
-    local function snapshots(ns, disks, cloning, r)
-      local srcs = sources(disks)
-      local snaps, slot = {}, {}
-      for _, sn in ipairs(srcs) do
-        local k = ns .. "/" .. sn
-        snaps[sn] = memo(k)
-        if not snaps[sn] then
-          snaps[sn] = token(k)
-          r[#r + 1] = cloning and {"get", "snapshots", k} or {"peek", "get", "snapshots", k}
-          slot[sn] = #r
+    local function snapshots(b, cloning, r)
+      local ns, snaps, slot = b.ns, {}, {}
+      for _, d in ipairs(b.disks) do
+        local sn = d.snapshot
+        if sn and not snaps[sn] then
+          local k = ns .. "/" .. sn
+          snaps[sn] = memo(k)
+          if not snaps[sn] then
+            snaps[sn] = token(k)
+            r[#r + 1] = cloning and {"get", "snapshots", k} or {"peek", "get", "snapshots", k}
+            slot[sn] = #r
+          end
         end
       end
       -- At most 16 disks, their sources, one index and the two local guards.
       local v = {reads(table.unpack(r))}
-      for _, sn in ipairs(srcs) do
+      for sn, observed in pairs(snaps) do
         local k, i = ns .. "/" .. sn, slot[sn]
-        if snaps[sn] ~= (snap_ok[k] or snap_reads[k]) then
+        if observed ~= (snap_ok[k] or snap_reads[k]) then
           -- A different source's read may have yielded even on a cache hit.
           if cloning and i then return nil, v end -- the get pins the old version, even absence
           snaps[sn] = memo(k)
@@ -1175,13 +1189,6 @@ spec:
         if cloning and not i then expect("snapshots", k, snaps[sn].rv) end
       end
       return snaps, v
-    end
-
-    -- Claim labels are at most 63 bytes and serials 20: at most 95 of Tenon's 253 bytes.
-    local function disk_names(c)
-      local disks, prefix = copy(c.spec.disks), c.metadata.name
-      for _, d in ipairs(disks) do d.volume = naming.volume(prefix, d.name) end
-      return disks
     end
 
     local function plugs(disks)
@@ -1200,22 +1207,22 @@ spec:
       return encode({k, uid, pool, node, resource})
     end
 
-    local function belongs(o, c, node)
-      local a, l = o.metadata.annotations or {}, labels(o)
-      return node and node ~= "" and o.metadata.namespace == c.metadata.namespace
-        and l[CLAIM] == c.metadata.name and l[POOL] == c.spec.pool and l[NODE] == node
-        and a[OWNER] == c.metadata.uid
-        and a[IDENTITY] == identity(key(c), c.metadata.uid, c.spec.pool, node, o.metadata.name)
+    local function owner(b, resource)
+      local c = b.claim
+      return {[OWNER] = c.metadata.uid, [IDENTITY] = identity(b.key, c.metadata.uid, c.spec.pool, b.node, resource)}
     end
 
-    -- The read-ahead cursor isn't part of disk identity. Strip it from a shallow copy.
-    local function disk_id(disks)
-      local fixed = {}
-      for i, d in ipairs(disks) do
-        fixed[i] = {name = d.name, volume = d.volume, sizeGiB = d.sizeGiB, snapshot = d.snapshot,
-          readOnly = d.readOnly, save = d.save}
-      end
-      return encode(fixed)
+    local function owned(o, k)
+      local a, l = o.metadata.annotations or {}, labels(o)
+      return a[OWNER] and a[OWNER] ~= "" and l[POOL] and l[NODE]
+        and a[IDENTITY] == identity(k, a[OWNER], l[POOL], l[NODE], o.metadata.name)
+    end
+
+    local function belongs(o, b, node)
+      local c, l = b.claim, labels(o)
+      return node and node ~= "" and o.metadata.namespace == b.ns
+        and l[CLAIM] == c.metadata.name and l[POOL] == c.spec.pool and l[NODE] == node
+        and (o.metadata.annotations or {})[OWNER] == c.metadata.uid and owned(o, b.key)
     end
 
     -- Keep the assignment through finalization, but let the Volume's lifetime
@@ -1226,15 +1233,15 @@ spec:
     end
 
     -- Only create missing Volumes. A different node is a conflict, never a move.
-    local function volumes(k, ns, cname, pname, node, disks, vols, snaps, uid, blip)
+    local function volumes(b, blip)
+      local c, ns, node = b.claim, b.ns, b.node
       local waiting
-      for i, d in ipairs(disks) do
-        if not vols[i] then
-          local spec
+      for i, d in ipairs(b.disks) do
+        if not b.vols[i] then
+          local sn, spec = b.snaps[d.snapshot]
           if d.sizeGiB then
             spec = {sizeGiB = d.sizeGiB}
           else
-            local sn = snaps[d.snapshot]
             -- Request cold copies after binding. Shared Snapshot edits would
             -- otherwise make unrelated claims contend in the bind transaction.
             if sn and not sn.requested[node] then
@@ -1244,19 +1251,18 @@ spec:
               spec = {snapshot = d.snapshot, encrypted = sn.encrypted, integrity = sn.integrity}
             else
               waiting = waiting or "waiting for snapshot " .. d.snapshot .. " on host " .. node
-              want(k, ns .. "/" .. d.snapshot)
+              want(b.key, ns .. "/" .. d.snapshot)
             end
           end
           if spec then
-            local a = {[OWNER] = uid, [IDENTITY] = identity(k, uid, pname, node, d.volume)}
-            if d.snapshot then
-              local sn = snaps[d.snapshot]
+            local a = owner(b, d.volume)
+            if sn then
               a[ORIGIN], a[POLICY] = sn.uid, sn.policy
               if sn.width then a[WIDTH] = tostring(sn.width) end
             end
             create("volumes", {apiVersion = VERSION, kind = "Volume", metadata = {name = d.volume,
               namespace = ns, annotations = a, finalizers = blip and {BLIP} or nil,
-              labels = {[NODE] = node, [POOL] = pname, [CLAIM] = cname}}, spec = spec})
+              labels = {[NODE] = node, [POOL] = c.spec.pool, [CLAIM] = c.metadata.name}}, spec = spec})
           end
         end
       end
@@ -1275,26 +1281,26 @@ spec:
     -- A bind transfers an already charged park without resizing it. Pin the
     -- current policy and the eligible host/session and capacity checked by room.
     -- The VM and tap versions below fence the slot independently of its peers.
-    local function sandbox(k, c, t, node, ns, disks, objects)
-      local p, h = objects.guard.pool, objects.guard.host
+    local function sandbox(b, t)
+      local k, ns, node = b.key, b.ns, t.node
+      local p, h = b.guard.pool, b.guard.host
       if not p or p.metadata.deletionTimestamp
           or t.config ~= encode({uid = p.metadata.uid, spec = p.spec})
           or t.room < 0 or host_changed(t.host, fingerprint(h)) then
         unwait(k)
         queue(PREFIX .. t.pkey)
         queue(k, POLL)
-        report(c, "Pending", "waiting for local capacity")
+        report(b, "Pending", "waiting for local capacity")
         return false
       end
-      for _, d in ipairs(disks) do
-        local restore = (c.metadata.annotations or {})[ATTEMPT] == c.metadata.name
-          and d.snapshot and d.snapshot:match("^save%-%x+$")
+      for _, d in ipairs(b.disks) do
+        local restore = b.attempt and d.snapshot and d.snapshot:match("^save%-%x+$")
         if d.name == "root" and d.snapshot ~= t.image and not restore then
           unwait(k)
-          report(c, "Failed", "root must use sandbox image " .. t.image)
+          report(b, "Failed", "root must use sandbox image " .. t.image)
           return false
         end
-        local sn = objects.snaps[d.snapshot]
+        local sn = b.snaps[d.snapshot]
         if sn and (not sn.rv or not (sn.remote or sn.ready[node])) then
           if sn.rv and not sn.requested[node] then
             local sk = ns .. "/" .. d.snapshot
@@ -1303,7 +1309,7 @@ spec:
           end
           unwait(k)
           want(k, ns .. "/" .. d.snapshot)
-          report(c, "Pending", "waiting for snapshot " .. d.snapshot)
+          report(b, "Pending", "waiting for snapshot " .. d.snapshot)
           return false
         end
       end
@@ -1311,27 +1317,28 @@ spec:
     end
 
     -- Bind to a parked VM and create warm disks in the same commit.
-    function bind(k, c, pk, ns, cname, disks, okey, objects)
-      local attempt = (c.metadata.annotations or {})[ATTEMPT] == cname and c.metadata.uid
+    function bind(b)
+      local k, c, ns = b.key, b.claim, b.ns
+      local pk, cname, attempt = PREFIX .. b.pkey, c.metadata.name, b.attempt
       -- Failed tells the scheduler to close this attempt. Never bind it on a later refill,
       -- even after a reset. The claim get fences this decision against a racing bind.
       if attempt and (c.status or {}).phase == "Failed" then return unwait(k) end
       -- An offer can arrive after withdrawal, even with missing input images.
       -- Only reject unbound offers. The scheduler closes and fences the attempt.
-      local node = attempt and plans[okey] and plans[okey].draining
+      local node = attempt and plans[b.pkey] and plans[b.pkey].draining
       if node then
         local h = get("hosts", node)
         if h and draining(h) then
           unwait(k)
-          return report(c, "Failed", "sandbox host is draining")
+          return report(b, "Failed", "sandbox host is draining")
         end
       end
-      local snaps = objects.snaps
+      local snaps = b.snaps
       if not snaps then return queue(k) end
       -- A claim cannot bind before every Snapshot it starts from exists; else it would take a VM
       -- out of the pool and only then wait for the Snapshot there.
       local missing, by_disk, striped, profile = nil, {}, false, {}
-      for _, d in ipairs(disks) do
+      for _, d in ipairs(b.disks) do
         if d.snapshot then
           local sn = snaps[d.snapshot]
           by_disk[d.name] = sn
@@ -1343,20 +1350,19 @@ spec:
           end
         end
       end
-      if missing then unwait(k); return report(c, "Pending", "waiting for snapshot " .. missing) end
+      if missing then unwait(k); return report(b, "Pending", "waiting for snapshot " .. missing) end
       local class = striped and 2 or 1
       local w = waits[k]
       if w and (w.pk ~= pk or w.class ~= class or attempt and w.uid ~= attempt) then unwait(k) end
-      local cached = current_plan(okey)
-      local guard = objects.guard
-      if guard and (guard.plan ~= cached or guard.rev ~= revision(okey)) then return queue(k) end
+      local cached, guard = current_plan(b.pkey), b.guard
+      if guard and (guard.plan ~= cached or guard.rev ~= revision(b.pkey)) then return queue(k) end
       if not cached or now() - cached.checked > CACHE_AGE then
         queue(pk)
         wait(k, pk, class, attempt)
-        return report(c, "Pending", "waiting for pool " .. c.spec.pool)
+        return report(b, "Pending", "waiting for pool " .. c.spec.pool)
       end
       -- Replay can reveal an older owner while the disk or Snapshot reads yield.
-      if not objects.indexed and (secondary[k] or cached.claimed[cname]) then return queue(k) end
+      if not b.indexed and (secondary[k] or cached.claimed[cname]) then return queue(k) end
       -- Credits are per scheduler. Require a local capacity check since this offer began
       -- waiting. A host with zero room can still serve a parked or booting VM.
       if attempt and cached.image and cached.room and
@@ -1366,10 +1372,10 @@ spec:
           queue(pk)
         elseif now() - since >= OFFER_GRACE then
           unwait(k)
-          return report(c, "Failed", "no local sandbox capacity")
+          return report(b, "Failed", "no local sandbox capacity")
         end
         wait(k, pk, class, attempt)
-        return report(c, "Pending", "waiting for local capacity")
+        return report(b, "Pending", "waiting for local capacity")
       end
       local pool, blocked, ordinary_only = waiters[pk]
       if pool and cached.available > 0 and (not striped or cached.striped_free > 0) then
@@ -1394,12 +1400,12 @@ spec:
           wait(k, pk, class, attempt)
           waits[k].blocked = blocked
         end
-        return report(c, "Pending", "waiting for a parked VM")
+        return report(b, "Pending", "waiting for a parked VM")
       end
       local node = candidate.node
       if cached.image then
         if not guard or node ~= cached.node then return queue(k) end
-        if not sandbox(k, c, cached, node, ns, disks, objects) then return end
+        if not sandbox(b, cached) then return end
       end
       -- Never pop a VM from a host whose readiness is still unknown.
       if checking[node] then return await_host(k, node) end
@@ -1414,14 +1420,14 @@ spec:
       expect("ifaces", best, cached.ifaces[best].rv)
       -- The Snapshot a disk starts from may be a memo older than the event that would have
       -- forgotten it: condition the bind on the version a read found.
-      local b = {[VM] = name(best), [VMUID] = entry.uid, [NODE] = node, [DISKS] = disk_id(disks),
+      local a = {[VM] = name(best), [VMUID] = entry.uid, [NODE] = node, [DISKS] = encode(b.disks),
         [IFUID] = cached.ifaces[best].uid}
-      if cached.sandboxStriping then b[STRIPING] = "true" end
+      if cached.sandboxStriping then a[STRIPING] = "true" end
       local warm = true
-      for i, d in ipairs(disks) do
+      for i, d in ipairs(b.disks) do
         local sn = by_disk[d.name]
         local rv = sn and sn.rv
-        if sn then b[ORIGIN .. "-" .. i] = sn.uid end
+        if sn then a[ORIGIN .. "-" .. i] = sn.uid end
         if rv then expect("snapshots", ns .. "/" .. d.snapshot, rv) end
         -- Keep shared copy requests out of the bind transaction.
         if sn and (not rv or rv == "" or not sn.requested[node] or not (sn.ready[node] or sn.remote)) then
@@ -1430,37 +1436,37 @@ spec:
       end
       unwait(k)
       polls[k] = nil
-      local hold = {vm = best, pkey = okey, uid = entry.uid}
+      local hold = {vm = best, pkey = b.pkey, uid = entry.uid}
       reserved[best], holds[k] = hold, hold
-      patch("claims", k, {metadata = {annotations = b}})
-      patch("vms", best, {metadata = {labels = {[CLAIM] = cname}, annotations = {[OWNER] = c.metadata.uid,
-        [IDENTITY] = identity(k, c.metadata.uid, c.spec.pool, node, name(best))}}})
+      b.vk, b.node = best, node
+      patch("claims", k, {metadata = {annotations = a}})
+      patch("vms", best, {metadata = {labels = {[CLAIM] = cname}, annotations = owner(b, a[VM])}})
       -- resources rejected occupied names; create guards against a concurrent winner.
-      if warm then volumes(k, ns, cname, c.spec.pool, node, disks, {}, snaps, c.metadata.uid, entry.blip) end
+      if warm then volumes(b, entry.blip) end
       -- The pool parks a VM in its place; the VM's change queues this claim to report on it.
       cached.last_bind = now()
       queue(pk, refill_delay(pk, cached))
       later(k)
-      report(c, "Pending", "", best, node)
+      report(b, "Pending", "")
     end
 
     -- Makes the Volumes a bound claim is missing and reports whether its VM has them all.
-    function bound(k, c, ns, cname, disks, vm, vols, iface)
-      local node = labels(vm)[NODE]
-      if not node then return report(c, "Failed", "its VM has no node label", key(vm)) end
+    function bound(b)
+      local k, c, node = b.key, b.claim, b.node
+      local disks, vm, vols, iface = b.disks, b.vm, b.vols, b.iface
       -- Immutable fields only hold for one interface lifetime. Check the actual
       -- VM wiring and tap before handing over disks or advertising its address.
-      iface_claim[key(vm)] = k
-      if iface and c.metadata.annotations[IFUID] ~= iface.metadata.uid then
-        return report(c, "Failed", "bound network interface was replaced", key(vm), node)
+      iface_claim[b.vk] = k
+      if iface and b.annotations[IFUID] ~= iface.metadata.uid then
+        return report(b, "Failed", "bound network interface was replaced")
       end
       if not wired(vm) or not iface or iface.metadata.deletionTimestamp
           or ((iface.spec or {}).type or "tap") ~= "tap"
           or (iface.status or {}).phase ~= "Ready" or not ip((iface.spec or {}).ip) then
         later(k)
-        return report(c, "Pending", "waiting for the bound network interface", key(vm), node)
+        return report(b, "Pending", "waiting for the bound network interface")
       end
-      local address = iface.spec.ip
+      b.address = iface.spec.ip
       local vs, plugged = vm.status or {}, {}
       for _, v in ipairs(vs.volumes or {}) do plugged[v] = true end
       local ready = vs.phase == "Running" and not vm.metadata.deletionTimestamp
@@ -1471,27 +1477,25 @@ spec:
         if not v then
           missing = true
         elseif st.phase == "Failed" then
-          return report(c, "Failed", st.message or ("volume " .. v.metadata.name .. " failed"),
-            key(vm), node, address)
+          return report(b, "Failed", st.message or ("volume " .. v.metadata.name .. " failed"))
         end
         ready = ready and plugged[d.volume] and (st.phase == "Ready" or st.phase == "Copying")
       end
       local waiting
-      local attached = next((vm.spec or {}).disks or {})
       if missing then
-        if attached then
-          return report(c, "Failed", "attached volume is missing", key(vm), node, address)
+        if b.attached then
+          return report(b, "Failed", "attached volume is missing")
         end
-        local snaps = snapshots(ns, disks, true, {})
-        if not snaps then return queue(k) end
+        b.snaps = snapshots(b, true, {})
+        if not b.snaps then return queue(k) end
         for i, d in ipairs(disks) do
-          local sn, uid = snaps[d.snapshot], (c.metadata.annotations or {})[ORIGIN .. "-" .. i]
+          local sn, uid = b.snaps[d.snapshot], b.annotations[ORIGIN .. "-" .. i]
           if not vols[i] and sn and sn.uid ~= uid then
-            return report(c, "Failed", "snapshot " .. d.snapshot .. " was replaced", key(vm), node, address)
+            return report(b, "Failed", "snapshot " .. d.snapshot .. " was replaced")
           end
         end
-        waiting = volumes(k, ns, cname, c.spec.pool, node, disks, vols, snaps, c.metadata.uid)
-      elseif not attached then
+        waiting = volumes(b)
+      elseif not b.attached then
         -- Pin the server-assigned UIDs atomically with the VM disk list.
         local a = {[ATTACHED] = "uids"}
         for i = 1, #disks do
@@ -1499,10 +1503,10 @@ spec:
           expect("volumes", key(v), v.metadata.resourceVersion)
           a[ATTACHED .. "-" .. i] = v.metadata.uid
         end
-        patch("vms", key(vm), {spec = {disks = plugs(disks), init = c.spec.init or null}})
+        patch("vms", b.vk, {spec = {disks = plugs(disks), init = c.spec.init or null}})
         patch("claims", k, {metadata = {annotations = a}})
       end
-      local watch_host = ready
+      b.watch_host = ready
       if ready then
         -- Reuse the fenced placement observation, including for large bursts.
         -- Bound claims can replay before the first pool list after a reset.
@@ -1523,18 +1527,17 @@ spec:
         polls[k] = nil
         -- A quick refill and release can leave both published counts unchanged.
         -- The scheduler carries an unmatched debit through one newer inventory.
-        if (c.status or {}).phase ~= "Ready" and (c.metadata.annotations or {})[ATTEMPT] == cname then
-          local pkey = ns .. "/" .. c.spec.pool
-          local t = plans[pkey]
+        if (c.status or {}).phase ~= "Ready" and b.attempt then
+          local t = plans[b.pkey]
           if t and t.image then
             t.renew = {after = now(), left = 2}
-            queue(PREFIX .. pkey, 1)
+            queue(PREFIX .. b.pkey, 1)
           end
         end
-        report(c, "Ready", "", key(vm), node, address, true, vs)
+        report(b, "Ready", "")
       else
         later(k)
-        report(c, "Pending", waiting or vs.message or "", key(vm), node, address, watch_host)
+        report(b, "Pending", waiting or vs.message or "")
       end
     end
 
@@ -1568,11 +1571,11 @@ spec:
 
     -- Append the binding reads to the caller's batch. Status is never an ownership input.
     -- Only an unexpected child of an unbound claim needs the claim index.
-    local function resources(c, disks, r)
-      local a, ns = c.metadata.annotations or {}, c.metadata.namespace
+    local function resources(b, r)
+      local c, a, ns, disks = b.claim, b.annotations, b.ns, b.disks
       local releasing = c.metadata.deletionTimestamp
-      local cached = current_plan(ns .. "/" .. c.spec.pool)
-      local indexed = not a[VM] and (secondary[key(c)] or cached and cached.claimed[c.metadata.name])
+      local cached = current_plan(b.pkey)
+      local indexed = not a[VM] and (secondary[b.key] or cached and cached.claimed[c.metadata.name])
       local vk = a[VM] and ns .. "/" .. a[VM]
       -- A sandbox inventory has exactly one eligible host. Read its policy and
       -- session transactionally alongside the disk probes, then pick a free VM
@@ -1598,9 +1601,9 @@ spec:
           r[iface_at] = {"get", "ifaces", vk}
         end
       end
-      local v, snaps
+      local v
       if vk or releasing then v = {reads(table.unpack(r))}
-      else snaps, v = snapshots(ns, disks, false, r) end
+      else b.snaps, v = snapshots(b, false, r) end
       if guard then guard.pool, guard.host = v[1], v[2] end
       if indexed and #v[vm_at] > 0 then return nil, "conflicting claim VM" end
       local vm, node = vk and v[vm_at], a[NODE]
@@ -1612,7 +1615,7 @@ spec:
         for _, plug in ipairs(vm and (vm.spec or {}).disks or {}) do
           for _, d in ipairs(disks) do
             if plug.volume == d.volume then
-              later(key(c)) -- The replacement's events may wake a different claim.
+              later(b.key) -- The replacement's events may wake a different claim.
               return nil, "replacement VM still references volume " .. d.volume
             end
           end
@@ -1623,7 +1626,7 @@ spec:
       local attached = a[ATTACHED] == "uids"
       if a[ATTACHED] and not attached then return nil, "invalid volume attachment" end
       if vm then
-        if not belongs(vm, c, node) or (vm.metadata.deletionTimestamp and not releasing) then
+        if not belongs(vm, b, node) or (vm.metadata.deletionTimestamp and not releasing) then
           return nil, "conflicting VM ownership"
         end
         local actual = (vm.spec or {}).disks or {}
@@ -1639,7 +1642,7 @@ spec:
         local vol = v[start + i]
         if vol then
           local spec = vol.spec or {}
-          if belongs(vol, c, node) and vol.metadata.uid and not vol.metadata.deletionTimestamp
+          if belongs(vol, b, node) and vol.metadata.uid and not vol.metadata.deletionTimestamp
             and spec.snapshot == d.snapshot and spec.sizeGiB == d.sizeGiB then
             vols[i] = vol
           elseif not releasing or (vm and attached) or (vol.metadata.annotations or {})[OWNER] == c.metadata.uid then
@@ -1666,219 +1669,156 @@ spec:
       end
       local iface = iface_at and v[iface_at]
       if iface and (labels(iface)[NODE] ~= node or labels(iface)[POOL] ~= c.spec.pool) then iface = nil end
-      return {vm = vm, node = node, vols = vols, iface = iface, extra = releasing and v, indexed = indexed, attached = attached,
-        guard = guard, snaps = snaps}
+      b.vm, b.vk, b.node, b.iface = vm, vm and vk, node, iface
+      b.vols, b.attached, b.indexed, b.guard = vols, attached, indexed, guard
+      return v
     end
 
     -- A claim: bind it to a parked VM and report on it, or stop and remove it when deleting.
     function claim(k)
       -- Ignore obsolete controller keys restored from a previous script.
       if k:match(":") then return end
-      local ns, cname = k:match("^(.-)/(.*)$")
       local c = get("claims", k)
       if not c or c.metadata.deletionTimestamp then track(k, nil) end
       if not c then return forget(k) end
       if not c.metadata.deletionTimestamp and secondary[k] == false then secondary[k] = nil end
       unwant(k)
-      local spec, status, a = c.spec or {}, c.status or {}, c.metadata.annotations or {}
-      local pname = spec.pool
       unreserve(k)
+      -- One reconcile's binding and its checked resources; only disks are encoded.
+      local m, a = c.metadata, c.metadata.annotations or {}
+      local b = {claim = c, key = k, ns = m.namespace, annotations = a, disks = {}, saves = {},
+        attempt = a[ATTEMPT] == m.name and m.uid}
       local function fail(msg)
         unwait(k)
-        return report(c, "Failed", msg, a[VM], a[NODE], status.address)
+        b.vk, b.node, b.address = a[VM], a[NODE], (c.status or {}).address
+        return report(b, "Failed", msg)
       end
-      if not c.metadata.uid or c.metadata.uid == "" or #cname > 63 then return fail("invalid claim UID or name") end
-      if not pname or pname == "" or #pname > 63 or (a[POOL] or labels(c)[POOL] or pname) ~= pname then
-        return fail("claim pool must be a valid, immutable label")
-      end
-      local err, saves = check(spec.disks or {})
+      local finalized = has(m.finalizers, FINALIZER)
+      local err = check(b, finalized)
       if err then return fail(err) end
-      local pk, okey = PREFIX .. ns .. "/" .. pname, ns .. "/" .. pname
-      local finalized = has(c.metadata.finalizers, FINALIZER)
-      if (finalized or a[NAMES]) and a[NAMES] ~= "v2" then return fail("unknown volume naming version") end
-      local disks = disk_names(c)
-      if a[VM] or a[VMUID] or a[IFUID] or a[DISKS] or a[NODE] or a[ATTACHED] then
-        if not a[VM] or not a[VMUID] or not a[IFUID] or not a[NODE] or not a[NAMES] or a[DISKS] ~= disk_id(disks) then
-          return fail("restore the original claim binding and disks")
-        end
-      end
-      pools[pk] = true
-      if c.metadata.deletionTimestamp then
-        if a[VM] and iface_claim[ns .. "/" .. a[VM]] == k then iface_claim[ns .. "/" .. a[VM]] = nil end
+      pools[PREFIX .. b.pkey] = true
+      if m.deletionTimestamp then
+        local vk = a[VM] and b.ns .. "/" .. a[VM]
+        if iface_claim[vk] == k then iface_claim[vk] = nil end
         unwait(k)
-        if finalized then return release(k, c, pk, okey, ns, disks) end
+        if finalized then return release(b) end
         return
       end
-      if next(saves) then
-        for _, d in ipairs(disks) do
-          local writer = saves[d.snapshot]
-          if writer then
-            return fail("disk " .. writer .. " cannot save to input snapshot " .. d.snapshot .. "; choose another save name")
-          end
-        end
-      end
-      local objects, conflict = resources(c, disks, {})
+      local _, conflict = resources(b, {})
       if conflict then later(k); return fail(conflict) end
       if not finalized then
-        local f = copy(c.metadata.finalizers or {})
+        local pname, f = c.spec.pool, copy(m.finalizers or {})
         f[#f + 1] = FINALIZER
         patch("claims", k, {metadata = {finalizers = f, labels = {[POOL] = pname},
           annotations = {[POOL] = pname, [NAMES] = "v2"}}})
       end
-      if objects.vm then
+      if b.vm then
         unwait(k)
-        return bound(k, c, ns, cname, disks, objects.vm, objects.vols, objects.iface)
+        return bound(b)
       end
-      bind(k, c, pk, ns, cname, disks, okey, objects)
+      bind(b)
     end
 
-    -- A deleted claim: retire its VM, save its disks, then release Volumes and finalizer.
-    function release(k, c, pk, okey, ns, disks)
-      local pool = plans[okey] and plans[okey].pool
-      local r = {}
-      if not pool then r[#r + 1] = {"peek", "get", "pools", okey} end
-      local names, seen, saves = {}, {}, {}
-      for _, d in ipairs(disks) do
-        if d.save and d.snapshot and not seen[d.snapshot] then
-          seen[d.snapshot] = true
-          names[#names + 1] = d.snapshot
+    -- Pin outputs with the attached Volumes. Host and parent locality are hints:
+    -- unrelated heartbeats and hydration must not conflict with the stop.
+    local function release_inputs(b)
+      local pool = plans[b.pkey] and plans[b.pkey].pool
+      local r, slots, hosts = {}, {}
+      if not pool then r[1] = {"peek", "get", "pools", b.pkey} end
+      local function include(sn)
+        if not sn or slots[sn] then return end
+        local sk = b.ns .. "/" .. sn
+        r[#r + 1] = b.saves[sn] and {"get", "snapshots", sk} or {"peek", "get", "snapshots", sk}
+        slots[sn] = #r
+      end
+      for _, d in ipairs(b.disks) do
+        if d.save then include(d.snapshot); include(d.save) end
+      end
+      if next(b.saves) and (not pool or (pool.spec.copies or 1) > 1) then
+        hosts = #r + 1
+        r[hosts] = {"peek", "list", "hosts", "all"}
+      end
+      local v, conflict = resources(b, r)
+      if conflict then return conflict end
+      pool = pool or v[1]
+      if pool and not pool.metadata.deletionTimestamp then b.pool = pool end
+      b.found, b.hosts = {}, {}
+      for sn, i in pairs(slots) do b.found[sn] = v[i] end
+      for _, h in ipairs(v[hosts] or {}) do b.hosts[h.metadata.name] = h end
+    end
+
+    -- Pin the request atomically with the stop. Retries survive status writes;
+    -- restarting the VM requires a new request and a matching acknowledgment.
+    local function stopped(b)
+      local vm, stop = b.vm, b.annotations[STOP]
+      if vm.metadata.deletionTimestamp then return false end -- wait for finalization
+      local spec, st = vm.spec or {}, vm.status or {}
+      if spec.running == false and stop and stop ~= "" and spec.stopToken == stop then
+        return st.phase == "Stopped" and st.stoppedToken == stop
+      end
+      stop = b.claim.metadata.uid .. ":" .. vm.metadata.uid .. ":" .. vm.metadata.resourceVersion
+      if stop == st.stoppedToken then stop = stop .. ":new" end
+      local grace = b.pool and b.pool.spec.gracePeriodSeconds
+      if next(b.saves) and (grace == nil or grace == 0) then grace = SAVE_GRACE end
+      patch("claims", b.key, {metadata = {annotations = {[STOP] = stop}}})
+      patch("vms", b.vk, {spec = {running = false, stopToken = stop, gracePeriodSeconds = grace}})
+      return false
+    end
+
+    -- resources verified the Volume's owner, node, attachment and source UID.
+    local function capture(b, d, vol)
+      local vs = vol.status or {}
+      if vs.phase ~= "Ready" and not (vs.phase == "Copying" and vs.demand) then
+        later(b.key)
+        return "Releasing", "waiting for volume " .. d.volume
+      end
+      local sn, a, uid = b.found[d.save], vol.metadata.annotations, vol.metadata.uid
+      want(b.key, b.ns .. "/" .. d.save)
+      local mode, width = d.snapshot and a[POLICY] or "None", tonumber(a[WIDTH])
+      if d.snapshot and (not a[ORIGIN] or not a[POLICY] or
+          (mode ~= "None" and mode ~= "Hydrate" and mode ~= "OnDemand")) then
+        return "Failed", "missing or invalid source policy for " .. d.volume
+      end
+      -- The bind pins the pool policy even for a blank disk or unstriped seed.
+      if b.annotations[STRIPING] == "true" then mode, width = "OnDemand", nil end
+      if not sn then
+        local targets, striping
+        if mode == "None" then
+          local parent = b.found[d.snapshot]
+          if parent and parent.metadata.uid ~= a[ORIGIN] then parent = nil end
+          targets = placement(b.pool, b.hosts, b.node, parent)
+        else
+          -- Let snapshot-stripes assign storage labels without requesting full readers.
+          striping = {cachePolicy = mode, width = width}
         end
-        if d.save then
-          saves[d.save] = true
-          if not seen[d.save] then
-            seen[d.save] = true
-            names[#names + 1] = d.save
-          end
-        end
+        -- Only Blip can publish origin after capture.
+        create("snapshots", {apiVersion = VERSION, kind = "Snapshot", metadata = {name = d.save,
+          namespace = b.ns, labels = targets, annotations = {[SOURCE] = uid,
+            [ORIGIN] = a[ORIGIN], ["compute.tenon.io/save-parent"] = d.snapshot}},
+          spec = {volume = d.volume, striping = striping}, status = {volumeSource = {node = b.node, uid = uid}}})
+        return "Releasing", "saving snapshot " .. d.save
       end
-      -- Placement and progress are hints; unrelated hydration and host heartbeats must not
-      -- conflict with stopping the VM. Throwaway claims need neither read.
-      for _, sn in ipairs(names) do
-        local sk = ns .. "/" .. sn
-        r[#r + 1] = saves[sn] and {"get", "snapshots", sk} or {"peek", "get", "snapshots", sk}
+      local st = sn.status or {}
+      local source = st.volumeSource
+      if (sn.spec or {}).volume ~= d.volume or sn.metadata.deletionTimestamp
+          or (sn.metadata.annotations or {})[SOURCE] ~= uid
+          or source and (source.node ~= b.node or source.uid ~= uid)
+          or policy(sn.spec) ~= mode or (sn.spec.striping or {}).width ~= width then
+        return "Releasing", "snapshot " .. d.save .. " is taken"
       end
-      local hosts = next(saves) and (not pool or (pool.spec.copies or 1) > 1)
-      if hosts then
-        r[#r + 1] = {"peek", "list", "hosts", "all"}
-      end
-      local objects, conflict = resources(c, disks, r)
-      if conflict then return report(c, "Failed", conflict) end
-      local v, vm, vols, node = objects.extra, objects.vm, objects.vols, objects.node
-      local n = 1
-      if not pool then
-        pool = v[1]
-        if pool and pool.metadata.deletionTimestamp then pool = nil end
-        n = 2
-      end
-      local vk, found = vm and key(vm), {}
-      for i, sn in ipairs(names) do found[ns .. "/" .. sn] = v[n + i - 1] end
-      local hmap = {}
-      for _, h in ipairs(hosts and v[n + #names] or {}) do hmap[h.metadata.name] = h end
-      if vm then
-        local spec, st = vm.spec or {}, vm.status or {}
-        local stop = (c.metadata.annotations or {})[STOP]
-        if vm.metadata.deletionTimestamp then
-          -- The agent finalizes instead of publishing status. Wait for disappearance.
-          later(k)
-          return report(c, "Releasing", "stopping the VM", vk, node)
-        end
-        if spec.running ~= false or not stop or stop == "" or spec.stopToken ~= stop then
-          -- Pin the request atomically with the stop. Use the pre-stop version only
-          -- when issuing it: retries survive status writes, a restart needs a new ack.
-          stop = c.metadata.uid .. ":" .. vm.metadata.uid .. ":" .. vm.metadata.resourceVersion
-          if stop == st.stoppedToken then stop = stop .. ":new" end
-          -- A disk saved on delete needs the guest to flush, so a pool whose grace is 0, which
-          -- kills at once, gives this VM a short positive grace instead. The patch also carries a
-          -- changed pool grace to the VM.
-          local grace = pool and pool.spec.gracePeriodSeconds
-          if next(saves) and (grace == nil or grace == 0) then grace = SAVE_GRACE end
-          patch("claims", k, {metadata = {annotations = {[STOP] = stop}}})
-          patch("vms", vk, {spec = {running = false, stopToken = stop, gracePeriodSeconds = grace}})
-          later(k)
-          return report(c, "Releasing", "stopping the VM", vk, node)
-        end
-        if st.phase ~= "Stopped" or st.stoppedToken ~= stop then
-          later(k)
-          return report(c, "Releasing", "stopping the VM", vk, node)
-        end
-        -- A stop ack can be followed by a running=true patch. Wait for finalization
-        -- before the first save so the guest cannot write after the disk is frozen.
-        if objects.attached and next(saves) then
-          dirty(plans[okey], vk)
-          delete("vms", vk)
-          later(k)
-          return report(c, "Releasing", "waiting for VM removal", vk, node)
-        end
-      end
-      for i, d in ipairs(objects.attached and disks or {}) do
-        local vol = vols[i]
-        local phase = vol and (vol.status or {}).phase
-        if d.save and vol and phase ~= "Ready" and not (phase == "Copying" and vol.status.demand) then
-          later(k)
-          return report(c, "Releasing", "waiting for volume " .. vol.metadata.name, vk, node)
-        elseif d.save and (phase == "Ready" or phase == "Copying") then
-          local at = labels(vol)[NODE]
-          if not at then
-            return report(c, "Failed", "volume " .. vol.metadata.name .. " has no node label", vk, node)
-          end
-          local sn = found[ns .. "/" .. d.save]
-          local st = sn and sn.status or {}
-          local source = st.volumeSource
-          want(k, ns .. "/" .. d.save)
-          local a = vol.metadata.annotations
-          local mode = d.snapshot and a[POLICY] or "None"
-          local width = tonumber(a[WIDTH])
-          if d.snapshot and (not a[ORIGIN] or not a[POLICY] or
-              (mode ~= "None" and mode ~= "Hydrate" and mode ~= "OnDemand")) then
-            return report(c, "Failed", "missing or invalid source policy for " .. d.volume, vk, node)
-          end
-          -- The bind pins the pool policy even for a blank disk or unstriped seed.
-          if c.metadata.annotations[STRIPING] == "true" then mode, width = "OnDemand", nil end
-          if not sn then
-            local parent = d.snapshot and found[ns .. "/" .. d.snapshot]
-            local striping = mode ~= "None" and {cachePolicy = mode, width = width} or nil
-            -- Let snapshot-stripes assign storage labels. Explicit labels would also ask each
-            -- storage host to hydrate a full reader, even for an on-demand disk.
-            local targets
-            if not striping then
-              local original = parent and parent.metadata.uid == a[ORIGIN] and d.snapshot
-              targets = placement(pool, hmap, at, ns, original, found)
-            end
-            -- The release batch conditions this create on the attached Volume.
-            -- Pin its identity now; only Blip can publish origin after capture.
-            create("snapshots", {apiVersion = VERSION, kind = "Snapshot", metadata = {name = d.save,
-              namespace = ns, labels = targets, annotations = {[SOURCE] = vol.metadata.uid,
-                [ORIGIN] = a[ORIGIN], ["compute.tenon.io/save-parent"] = d.snapshot}},
-              spec = {volume = vol.metadata.name, striping = striping},
-              status = {volumeSource = {node = at, uid = vol.metadata.uid}}})
-          elseif (sn.spec or {}).volume ~= vol.metadata.name or sn.metadata.deletionTimestamp
-              or (sn.metadata.annotations or {})[SOURCE] ~= vol.metadata.uid
-              or source and (source.node ~= at or source.uid ~= vol.metadata.uid)
-              or policy(sn.spec) ~= mode
-              or (sn.spec.striping or {}).width ~= width then
-            later(k)
-            return report(c, "Releasing", "snapshot " .. d.save .. " is taken", vk, node)
-          end
-          -- A striped origin may only ever reach Stored. Keep the Volume until distribution
-          -- finishes, including while an on-demand clone is being materialized for the save.
-          local striped = mode ~= "None"
-          if not (striped and (st.striping or {}).phase == "Ready" or not striped and ((st.hosts or {})[at] or {}).phase == "Ready") then
-            return report(c, "Releasing", "saving snapshot " .. d.save, vk, node)
-          end
-          -- Only completed claim saves participate in automatic retention. A
-          -- replacement carrying the old annotations must not inherit ownership.
-          local pin = sn.metadata.annotations[SAVE_UID]
-          if pin and pin ~= sn.metadata.uid then return report(c, "Failed", "saved snapshot was replaced", vk, node) end
-          if not pin then patch("snapshots", key(sn), {metadata = {annotations = {[SAVE_UID] = sn.metadata.uid}}}) end
-        end
-      end
-      if vk then
-        dirty(plans[okey], vk)
-        delete("vms", vk)
-      end
-      for i = 1, #disks do
-        if vols[i] then delete("volumes", key(vols[i])) end
-      end
+      -- A striped origin may only reach Stored. Wait for the whole distribution.
+      local progress = mode == "None" and ((st.hosts or {})[b.node] or {}) or st.striping
+      if not progress or progress.phase ~= "Ready" then return "Releasing", "saving snapshot " .. d.save end
+      -- Only completed claim saves participate in automatic retention. A
+      -- replacement carrying the old annotations must not inherit ownership.
+      local pin = sn.metadata.annotations[SAVE_UID]
+      if pin and pin ~= sn.metadata.uid then return "Failed", "saved snapshot was replaced" end
+      if not pin then patch("snapshots", key(sn), {metadata = {annotations = {[SAVE_UID] = sn.metadata.uid}}}) end
+    end
+
+    local function cleanup(b)
+      local k, c = b.key, b.claim
+      for _, vol in pairs(b.vols) do delete("volumes", key(vol)) end
       local rest = {}
       for _, f in ipairs(c.metadata.finalizers or {}) do
         if f ~= FINALIZER then rest[#rest + 1] = f end
@@ -1886,9 +1826,36 @@ spec:
       patch("claims", k, {metadata = {finalizers = #rest > 0 and rest or null}})
       -- The next absence after a normal release needs no orphan lookup.
       secondary[k] = false
-      unwait(k)
       polls[k] = nil
-      queue(pk)
+      queue(PREFIX .. b.pkey)
+    end
+
+    function release(b)
+      local conflict = release_inputs(b)
+      if conflict then return report(b, "Failed", conflict) end
+      local saving = b.attached and next(b.saves)
+      if b.vm then
+        if not stopped(b) then
+          later(b.key)
+          return report(b, "Releasing", "stopping the VM")
+        end
+        dirty(plans[b.pkey], b.vk)
+        delete("vms", b.vk)
+        -- A restart can follow a stop ack. Wait for removal before the first freeze.
+        if saving then
+          later(b.key)
+          return report(b, "Releasing", "waiting for VM removal")
+        end
+      end
+      if saving then
+        for i, d in ipairs(b.disks) do
+          if d.save then
+            local phase, message = capture(b, d, b.vols[i])
+            if phase then return report(b, phase, message) end
+          end
+        end
+      end
+      cleanup(b)
     end
 
     -- The absent claim get conditions cleanup against recreation. A handed-off
@@ -1903,12 +1870,11 @@ spec:
       local vms, vols = reads({"list", "vms", "claim", ns, cname}, {"list", "volumes", "claim", ns, cname})
       local function remove(w, objects)
         for _, v in ipairs(objects) do
-          local a, l = v.metadata.annotations or {}, labels(v)
-          if a[OWNER] and a[OWNER] ~= "" and l[POOL] and l[NODE] and not v.metadata.deletionTimestamp
-            and a[IDENTITY] == identity(k, a[OWNER], l[POOL], l[NODE], v.metadata.name) then
-            if w == "vms" then dirty(plans[ns .. "/" .. l[POOL]], key(v)) end
+          if not v.metadata.deletionTimestamp and owned(v, k) then
+            local pkey = ns .. "/" .. labels(v)[POOL]
+            if w == "vms" then dirty(plans[pkey], key(v)) end
             delete(w, key(v))
-            queue(PREFIX .. ns .. "/" .. l[POOL])
+            queue(PREFIX .. pkey)
           end
         end
       end
