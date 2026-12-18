@@ -128,7 +128,7 @@ def assets(args):
             raise ValueError(f'pass --{name} PATH or put {name} on PATH')
         paths[name] = Path(path).resolve()
     if not paths['initramfs']:
-        if args.skip_build:
+        if getattr(args, 'skip_build', False):
             paths['initramfs'] = Path(__file__).with_name('.local') / 'guest.cpio'
         else:
             built = subprocess.check_output([REPO / 'blip/shim/build.sh', '--vsock'], text=True)

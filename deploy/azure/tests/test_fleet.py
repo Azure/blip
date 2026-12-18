@@ -102,11 +102,11 @@ class FleetTest(unittest.TestCase):
         temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         tenant = 'fbfacfea-8ea1-466d-b438-0a8bc30fdac4'
         sub = '82585e4c-afaf-47a5-a0b1-ea305c626209'
-        path = temp / '.deploy.env'
+        path = temp / 'test.conf'
         example = (cli.REPO / '.deploy.env.example').read_text()
         path.write_text(example.replace('replace-with-tenant-uuid', tenant).replace('replace-with-subscription-uuid', sub))
         self.enterContext(patch.object(cli, 'REPO', temp))
-        self.enterContext(patch.object(sys, 'argv', ['tenon-azure', 'bootstrap']))
+        self.enterContext(patch.object(sys, 'argv', ['tenon-azure', 'bootstrap', '--config', str(path)]))
         self.enterContext(patch.object(cloud, 'CLI', None))
         self.enterContext(patch.object(cli.os, 'umask'))
         account = self.enterContext(patch.object(cli.subprocess, 'check_output', return_value=json.dumps({'id': sub, 'tenantId': tenant})))
@@ -241,6 +241,16 @@ class FleetTest(unittest.TestCase):
                        '--mortise-cidr', '10.42.0.0/16']]:
             with self.assertRaises(ValueError):
                 self.parse(*flags)
+
+    def test_build_uses_shim_output_and_workspace_mortise_binary(self):
+        args = self.parse('--blip-replicas', '3', '--guest-kernel', __file__, '--cloud-hypervisor', __file__)
+        with patch.object(fleet.subprocess, 'check_output', return_value=__file__ + '\n') as build:
+            self.assertEqual(fleet.assets(args)['initramfs'], Path(__file__))
+            build.assert_called_once_with([fleet.REPO / 'blip/shim/build.sh', '--vsock'], text=True)
+        with patch.dict(fleet.os.environ, CARGO_TARGET_DIR=''), patch.object(fleet.subprocess, 'run') as build, \
+                patch.object(fleet, 'rootfs'):
+            fleet.image(dict(args.fleet, vault='demo', server_ca='ca'), None, Mock())
+            self.assertEqual(build.call_args.kwargs['env']['MORTISE_BIN'], str(fleet.REPO / 'target/release/mortise'))
 
     def test_private_images_resume_after_partial_export(self):
         args = self.parse('--blip-replicas', '3', '--guest-kernel', __file__, '--guest-initramfs', __file__,
