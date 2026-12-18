@@ -2,6 +2,7 @@ mod authn {
     //! End-to-end authn: OIDC bearer tokens against a local HTTPS issuer, and front-proxy headers.
     //! Requires `openssl` and `curl` (like ./smoke.sh kubectl).
 
+    use crate::ChildGuard;
     use crate::port as free_port;
     use crate::tls::{ca, cert_with, dir, sh};
     use ring::rand::SystemRandom;
@@ -12,7 +13,7 @@ mod authn {
     use serde_json::{Value, json};
     use std::io::{BufRead, BufReader};
     use std::path::Path;
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Command, Stdio};
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -111,12 +112,12 @@ mod authn {
         format!("{msg}.{}", enc(sig.as_ref()))
     }
 
-    async fn start_node(d: &Path) -> (Child, u16) {
+    async fn start_node(d: &Path) -> (ChildGuard, u16) {
         let port = free_port();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_tenon"));
         cmd.args(["node", "--listen", &format!("127.0.0.1:{port}")]);
         cmd.args(["--cert", "server.crt", "--key", "server.key", "--client-ca", "ca.crt"]);
-        let child = cmd.current_dir(d).stderr(Stdio::null()).spawn().unwrap();
+        let child = ChildGuard(cmd.current_dir(d).stderr(Stdio::null()).spawn().unwrap());
         for _ in 0..100 {
             if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
                 break;
@@ -165,12 +166,6 @@ mod authn {
         json!({"issuerURL":iss, "clientID":"tenon", "caBundle":std::fs::read_to_string(d.join("ca.crt")).unwrap()})
     }
 
-    fn stop_node(mut child: Child, d: &Path) {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = std::fs::remove_dir_all(d);
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn oidc_tolerates_missing_close_notify() {
         let d = &dir("authn-noce");
@@ -193,7 +188,7 @@ mod authn {
             &format!("{base}/version"),
             &["-H", &format!("Authorization: Bearer {token}")],
         );
-        stop_node(child, d);
+        drop(child);
         assert_eq!(code, "200", "discovery failed when the issuer omitted close_notify");
     }
 
@@ -306,7 +301,7 @@ mod authn {
         assert_eq!(watch(&token("bob", "dev", 3), false), 401);
         assert_eq!(watch(&alice, true), 410);
         let revoked = get(&ns);
-        stop_node(child, d);
+        drop(child);
         assert_eq!(revoked, "401");
     }
 
@@ -348,7 +343,7 @@ mod authn {
             tokio::time::sleep(Duration::from_millis(50)).await;
             up = get();
         }
-        stop_node(child, d);
+        drop(child);
         assert_eq!(up, "200", "JWKS fetch never recovered");
     }
 
@@ -458,7 +453,7 @@ mod authn {
             }
         }
         let elapsed = t0.elapsed();
-        stop_node(child, d);
+        drop(child);
         // Hyper's idle HTTP/1 header timeout is 10s; the cert must close the connection first.
         assert!(
             closed
@@ -566,7 +561,7 @@ mod authn {
         let t = std::time::Instant::now();
         let closed = std::io::Read::read(&mut idle, &mut [0u8; 1]).is_ok_and(|n| n == 0);
         let idle_secs = t.elapsed().as_secs();
-        stop_node(child, d);
+        drop(child);
 
         assert_eq!(cs, "200", "valid bearer token");
         assert_eq!(cr, "401", "expired bearer token");
@@ -607,9 +602,7 @@ mod authn {
 
     #[test]
     fn front_proxy_identity_reserved_prefix() {
-        let dir = std::env::temp_dir().join(format!("tenon-rh-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let d = dir.as_path();
+        let d = &dir("authn-rh");
         ca(d, "rhca");
         let proxy = tenon::authn::Proxy::new(&json!({"spec":{"frontProxy":{
             "caBundle":std::fs::read_to_string(d.join("rhca.crt")).unwrap(),"allowedNames":["front-proxy"]}}})).unwrap();
@@ -686,7 +679,6 @@ mod authn {
             (id.user.as_str(), &id.groups),
             ("k8s:system:serviceaccount:ns:sa", &vec!["k8s:system:serviceaccounts".to_string()])
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -795,7 +787,6 @@ mod net {
             vec![(1, Bytes::from_static(b"one->three")), (2, Bytes::from_static(b"two->three")),]
         );
         assert!(quiet(&mut n[0].1, Duration::from_millis(200)).await);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A fast path sees only authenticated frames, in peer order. A connection established before
@@ -838,7 +829,6 @@ mod net {
         let (id, f) =
             tokio::time::timeout(Duration::from_secs(5), direct.recv()).await.unwrap().unwrap();
         assert_eq!((id, f.len()), (1, big.len()));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -912,7 +902,6 @@ mod net {
         }
         assert!(quiet(&mut r2, Duration::from_millis(200)).await);
         assert!(tokio::time::timeout(Duration::from_millis(200), direct.recv()).await.is_err());
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Dropping the raw receiver stops the reader before the fast path: new frames must not be
@@ -943,7 +932,6 @@ mod net {
             tokio::time::timeout(Duration::from_secs(1), seen.recv()).await.is_err(),
             "intercept ran after the raw receiver was dropped"
         );
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -967,7 +955,6 @@ mod net {
         // The old connection's FIN was noticed while idle: the first send goes on a fresh one.
         assert!(n1.send(2, Bytes::from_static(b"after")));
         assert_eq!(recv(&mut r2).await.unwrap(), (1, Bytes::from_static(b"after")));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A burst of cold dials can exceed the listener's handshake slots. The receiver
@@ -996,7 +983,6 @@ mod net {
         .unwrap();
         drop(held);
         assert_eq!(recv(&mut r2).await.unwrap(), (1, Bytes::from_static(b"queued")));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A reconnect must not throw away frames that were queued while the peer was unreachable:
@@ -1020,7 +1006,6 @@ mod net {
             let (from, f) = recv(&mut r2).await.unwrap();
             assert_eq!((from, &f[..]), (1, &vec![i; 1024][..]));
         }
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1047,7 +1032,6 @@ mod net {
             let (a, b) = tokio::join!(quiet(&mut r1, timeout), quiet(&mut r2, timeout));
             assert!(a && b, "{name}");
         }
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1094,7 +1078,6 @@ mod net {
             }
         }
         assert_eq!(got.unwrap(), (1, Bytes::from_static(b"small")));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A node started with another node's certificate must not join as that node.
@@ -1148,7 +1131,6 @@ mod net {
             n1.send(2, Bytes::from_static(b"to 2"));
         }
         assert!(quiet(&mut r5, Duration::from_secs(1)).await);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// `set_peers` follows the cluster state: it adds and removes node peers, never dials itself,
@@ -1186,7 +1168,6 @@ mod net {
         assert!(!n1.send(2, Bytes::from_static(b"gone")), "removed peer kept");
         assert!(n1.send(3, Bytes::from_static(b"new")));
         assert_eq!(recv(&mut r3).await.unwrap(), (1, Bytes::from_static(b"new")));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// An unchanged peer address in a repeated `set_peers` must not replace (and so drain) that
@@ -1207,7 +1188,6 @@ mod net {
         }
         let (_n2, mut r2) = start_retry(&d, 2, "n2", p2, &[(1, p1)]).await;
         assert_eq!(recv(&mut r2).await.unwrap(), (1, Bytes::from_static(b"queued")));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A one-core node with its 4096 peer reads in flight answers the next one 429 at once
@@ -1256,7 +1236,6 @@ mod net {
             f => panic!("{f:?}"),
         }
         store.shutdown().await;
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A peer `Read` takes the Store's fast path end to end: the Net reader captures the installed
@@ -1291,7 +1270,6 @@ mod net {
         }
         assert!(quiet(&mut r2, Duration::from_millis(100)).await);
         store.shutdown().await;
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// `shutdown` stops the node even while another `Store` clone is held; dropping that clone
@@ -1441,6 +1419,5 @@ mod net {
         store.shutdown().await;
         drop(store);
         drop((coord, from_node));
-        let _ = std::fs::remove_dir_all(&d);
     }
 }

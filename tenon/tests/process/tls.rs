@@ -1,11 +1,29 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use tempfile::TempDir;
 
-pub fn dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("tenon-test-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+// Watchers and writers move clones into threads. Keep their certificates and logs
+// alive until the last user finishes, even when the test unwinds before joining.
+#[derive(Clone)]
+pub struct TestDir(Arc<TempDir>);
+
+impl std::ops::Deref for TestDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl AsRef<Path> for TestDir {
+    fn as_ref(&self) -> &Path {
+        self
+    }
+}
+
+pub fn dir(tag: &str) -> TestDir {
+    TestDir(Arc::new(TempDir::with_prefix(format!("tenon-test-{tag}-")).unwrap()))
 }
 
 pub fn sh(dir: &Path, script: &str) {

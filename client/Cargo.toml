@@ -25,4 +25,5 @@ toml = { version = "0.9", default-features = false, features = ["parse", "serde"
 
 [dev-dependencies]
 hyper = { workspace = true, features = ["server"] }
+tempfile.workspace = true
 tokio = { workspace = true, features = ["process", "rt-multi-thread", "test-util"] }

@@ -1,12 +1,13 @@
 //! Against a real server: set TENON_BIN to a `tenon` binary (skipped otherwise).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use tenon_client::*;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc};
@@ -43,13 +44,15 @@ fn obj(api_version: &str, kind: &str, ns: &str, name: &str, spec: Value) -> Obj 
     }
 }
 
-struct Server(Child, PathBuf);
+struct Server {
+    child: Child,
+    dir: TempDir,
+}
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-        let _ = std::fs::remove_dir_all(&self.1);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -63,11 +66,10 @@ fn sh(dir: &Path, script: &str) {
     assert!(ok.success(), "{script}");
 }
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("tenon-client-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn cert_dir(tag: &str) -> TempDir {
+    let dir = TempDir::with_prefix(format!("tenon-client-{tag}-")).unwrap();
+    certs(dir.path());
+    dir
 }
 
 /// A CA, a server certificate for `localhost`, and an admin client certificate.
@@ -109,8 +111,8 @@ fn local_client(
     connections: usize,
     listeners: &[&TcpListener],
 ) -> (Client, tokio_rustls::TlsAcceptor) {
-    let d = temp_dir(tag);
-    certs(&d);
+    let dir = cert_dir(tag);
+    let d = dir.path();
     let client = Client::new(&Config {
         servers: listeners
             .iter()
@@ -122,9 +124,7 @@ fn local_client(
         ..Default::default()
     })
     .unwrap();
-    let acceptor = acceptor(&d);
-    std::fs::remove_dir_all(d).unwrap();
-    (client, acceptor)
+    (client, acceptor(d))
 }
 
 async fn serve_live(mut conn: h2::server::Connection<TlsStream<TcpStream>, Bytes>) {
@@ -349,8 +349,9 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn start(bin: &str, d: &Path, args: &[&str]) -> Server {
-    Server(spawn(bin, d, args), d.to_path_buf())
+fn start(bin: &str, dir: TempDir, args: &[&str]) -> Server {
+    let child = spawn(bin, dir.path(), args);
+    Server { child, dir }
 }
 
 fn spawn(bin: &str, d: &Path, args: &[&str]) -> Child {
@@ -372,12 +373,11 @@ fn server(tag: &str) -> Option<(Server, Client)> {
 
 fn server_with_cells(tag: &str, cells: u32) -> Option<(Server, Client)> {
     let bin = std::env::var("TENON_BIN").ok()?;
-    let d = temp_dir(tag);
-    certs(&d);
+    let dir = cert_dir(tag);
     let addr = format!("127.0.0.1:{}", free_port());
     let srv = start(
         &bin,
-        &d,
+        dir,
         &[
             "node",
             "--listen",
@@ -394,6 +394,7 @@ fn server_with_cells(tag: &str, cells: u32) -> Option<(Server, Client)> {
             &cells.to_string(),
         ],
     );
+    let d = srv.dir.path();
     let pem = |f: &str| std::fs::read_to_string(d.join(f)).unwrap();
     let toml = format!(
         "# Nothing listens on the first two: their connections move to the third.\n\
@@ -475,8 +476,8 @@ async fn cell_server(
     Client,
     mpsc::UnboundedReceiver<(String, hyper::Uri, h2::SendStream<Bytes>)>,
 ) {
-    let d = temp_dir(tag);
-    certs(&d);
+    let dir = cert_dir(tag);
+    let d = dir.path();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = Client::new(&Config {
         fleet: true,
@@ -487,8 +488,7 @@ async fn cell_server(
         ..Default::default()
     })
     .unwrap();
-    let accept = acceptor(&d);
-    std::fs::remove_dir_all(d).unwrap();
+    let accept = acceptor(d);
     let (requests, incoming) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         let tls = accept
@@ -745,7 +745,7 @@ async fn direct_tenant_mtls_shares_objects_with_delegated_requests() {
     let Some((srv, admin)) = server("direct") else {
         return;
     };
-    let d = srv.1.join("customer");
+    let d = srv.dir.path().join("customer");
     std::fs::create_dir(&d).unwrap();
     certs(&d);
     let spec = json!({"clientCA": std::fs::read_to_string(d.join("ca.crt")).unwrap()});
@@ -775,7 +775,7 @@ async fn direct_tenant_mtls_shares_objects_with_delegated_requests() {
     }
     let created = widgets.create("ns", &widget("one", "red")).await.unwrap();
 
-    let mut cfg = Config::load(&srv.1.join("client.toml").to_string_lossy()).unwrap();
+    let mut cfg = Config::load(&srv.dir.path().join("client.toml").to_string_lossy()).unwrap();
     cfg.cert = d.join("admin.crt").display().to_string();
     cfg.key = d.join("admin.key").display().to_string();
     let direct = Client::new(&cfg).unwrap().tenant(&uid);
@@ -811,7 +811,7 @@ async fn fleet_informer_routes_duplicate_names_and_forgets_removed_tenants() {
         return;
     };
     ready(&admin).await;
-    let mut cfg = Config::load(&srv.1.join("client.toml").to_string_lossy()).unwrap();
+    let mut cfg = Config::load(&srv.dir.path().join("client.toml").to_string_lossy()).unwrap();
     cfg.fleet = true;
     let client = Client::new(&cfg).unwrap();
     let tenants = Api::<Obj>::new(&client, "tenon.io/v1", "tenontenants");
@@ -905,9 +905,9 @@ async fn fleet_informer_routes_duplicate_names_and_forgets_removed_tenants() {
 
 #[tokio::test]
 async fn slow_gets_share_hedges_but_can_still_retry_a_rejection() {
-    let d = temp_dir("hedges");
-    certs(&d);
-    let accept = acceptor(&d);
+    let dir = cert_dir("hedges");
+    let d = dir.path();
+    let accept = acceptor(d);
     let mut servers = Vec::new();
     let (tx, mut rx) = mpsc::unbounded_channel();
     for id in 0..2 {
@@ -935,7 +935,6 @@ async fn slow_gets_share_hedges_but_can_still_retry_a_rejection() {
         ..Default::default()
     })
     .unwrap();
-    std::fs::remove_dir_all(d).unwrap();
     let get = |path: &'static str| {
         let c = c.tenant("test-uid");
         tokio::spawn(async move { c.call::<Value>(Method::GET, path, "", Bytes::new()).await })
@@ -1008,9 +1007,9 @@ async fn rejected_patch_reroutes_once_before_backoff_and_slow_get_hedges() {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let d = temp_dir("reroute");
-    certs(&d);
-    let accept = acceptor(&d);
+    let dir = cert_dir("reroute");
+    let d = dir.path();
+    let accept = acceptor(d);
     let mut servers = Vec::new();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -1067,7 +1066,6 @@ async fn rejected_patch_reroutes_once_before_backoff_and_slow_get_hedges() {
         ..Default::default()
     })
     .unwrap();
-    std::fs::remove_dir_all(d).unwrap();
     c.warm_connections().await.unwrap();
     for (retries, wait_ms) in [(1, 0), (3, 25)] {
         c.call::<Value>(
@@ -1110,9 +1108,9 @@ async fn rejected_patch_reroutes_once_before_backoff_and_slow_get_hedges() {
 /// generic 503 proves it didn't commit. Never issue another request in either case.
 #[tokio::test]
 async fn ambiguous_writes_are_not_replayed() {
-    let d = temp_dir("ambiguous");
-    certs(&d);
-    let accept = acceptor(&d);
+    let dir = cert_dir("ambiguous");
+    let d = dir.path();
+    let accept = acceptor(d);
     for (status, body) in [
         (None, ""),
         (None, "reset"),
@@ -1181,7 +1179,6 @@ async fn ambiguous_writes_are_not_replayed() {
         );
         assert_eq!(c.retry_stats().retries, 0);
     }
-    std::fs::remove_dir_all(d).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1189,8 +1186,7 @@ async fn restart_under_writes() {
     let Ok(bin) = std::env::var("TENON_BIN") else {
         return;
     };
-    let d = temp_dir("restart");
-    certs(&d);
+    let dir = cert_dir("restart");
     let addr = format!("127.0.0.1:{}", free_port());
     let args = [
         "node",
@@ -1209,7 +1205,8 @@ async fn restart_under_writes() {
         "--cores",
         "1",
     ];
-    let mut srv = start(&bin, &d, &args);
+    let mut srv = start(&bin, dir, &args);
+    let d = srv.dir.path();
     let cfg = Config {
         servers: vec![addr.clone()],
         server_name: "localhost".into(),
@@ -1259,10 +1256,10 @@ async fn restart_under_writes() {
                     .unwrap();
             }));
         }
-        sh(&d, &format!("kill -TERM {}", srv.0.id()));
+        sh(d, &format!("kill -TERM {}", srv.child.id()));
         let exit = timeout(Duration::from_secs(15), async {
             loop {
-                if let Some(exit) = srv.0.try_wait().unwrap() {
+                if let Some(exit) = srv.child.try_wait().unwrap() {
                     break exit;
                 }
                 sleep(Duration::from_millis(10)).await;
@@ -1271,7 +1268,7 @@ async fn restart_under_writes() {
         .await
         .unwrap();
         assert!(exit.success());
-        srv.0 = spawn(&bin, &d, &args);
+        srv.child = spawn(&bin, d, &args);
         for t in tasks {
             t.await.unwrap();
         }

@@ -38,6 +38,7 @@ webpki-roots = "1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # examples/loadgen.rs speaks HTTP/2 directly over a tokio-rustls stream.
 hyper = { workspace = true, features = ["client"] }

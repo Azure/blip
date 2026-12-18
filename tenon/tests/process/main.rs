@@ -1,5 +1,15 @@
 mod tls;
 
+// Declare after the test directory so even a panic reaps the child before removing its data.
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Give every child in this test binary a distinct port, even before it binds.
 /// Stay below Linux's default ephemeral range so outgoing connections don't take it.
 fn port() -> u16 {
@@ -491,8 +501,6 @@ mod cluster {
         assert_eq!(page.next, 6);
         assert_eq!(page.records[0].headers, json!({"writer":1}));
         assert!(page.records[0].payload.is_empty());
-        drop(procs);
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
@@ -569,8 +577,6 @@ mod cluster {
         let page = call("GET", &format!("{read}&after=2"), "", 200);
         assert_eq!(page["earliest"], 3);
         assert_eq!(page["records"][0]["position"], 3);
-        drop(procs);
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
@@ -668,8 +674,6 @@ mod cluster {
             }
             call(1, scope, "GET", NS, Value::Null, 403);
         }
-        drop(procs);
-        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -708,8 +712,6 @@ mod cluster {
         killer.join().unwrap();
         assert!(b > 0, "no bookmarks");
         eprintln!("bookmarks {b}, relists after failover: {relists}");
-        drop(procs);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Transactions sent to every node, most forwarded to their groups' leaders (`Frame::Txn`), most
@@ -755,8 +757,6 @@ mod cluster {
                 }
             }
         }
-        drop(procs);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// `curl` until a reply other than unavailability or a type not known yet (a lost write's
@@ -821,8 +821,6 @@ mod cluster {
             let (code, b) = settled(&d, ap[i % 3], "POST", &gadgets("other"), &body(i, "other"));
             assert_eq!(code, 201, "unique value 10.0.0.{i} still held: {b}");
         }
-        drop(procs);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Declared indexes across nodes: writes sent to every node, mostly forwarded to their keys'
@@ -893,8 +891,6 @@ mod cluster {
                 assert_eq!((code, got), (200, owned(o)), ":{p} {b}");
             }
         }
-        drop(procs);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// All nodes can stop after their coordinator and return on the same disks.
@@ -920,8 +916,6 @@ mod cluster {
                 assert!(names.iter().any(|n| n == name), "missing {name} on {p}");
             }
         }
-        drop(procs);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn terminate(children: &mut [Child]) {
@@ -1051,7 +1045,6 @@ mod cluster {
             status
         });
         drop(procs);
-        std::fs::remove_dir_all(d).unwrap();
         assert_eq!(handoff, 200, "leadership moved only after the old API stopped");
     }
 
@@ -1160,7 +1153,6 @@ mod cluster {
         for listener in old {
             assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// Restart one node at a new address, then every node on its data, leaving the cluster idle: lists and
@@ -1202,8 +1194,6 @@ mod cluster {
         }
         create(&d, ap[2], "after-restart");
         assert!(list(&d, ap[0]).0.iter().any(|n| n == "after-restart"));
-        drop(procs);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// `tenon admin node...` against node port `p` as `who`; (success, stdout).
@@ -1299,8 +1289,6 @@ mod cluster {
         procs.0[3] = spawn(&d, &args[3]);
         wait_maintenance(&d, ap[0], true);
         verdict(true);
-        drop(procs);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1340,8 +1328,6 @@ mod cluster {
         wait_maintenance(&d, ap[0], true);
         assert_eq!(post("4", remove).0, 200);
         assert_eq!(post("3", r#"{"Remove":3}"#).0, 409);
-        drop(procs);
-        let _ = std::fs::remove_dir_all(d);
     }
 
     /// A 4th node joins with only --coordinator, gets replicas and serves; node 3 is removed;
@@ -1417,7 +1403,6 @@ mod cluster {
         // Ids are never reused: re-adding the removed node 3 is refused (its tombstone stays dead).
         let (ok, out) = admin(&d, a4, "admin", &["add", "3=127.0.0.1:1"]);
         assert!(!ok && out.contains("409") && out.contains("never reused"), "{out}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// One ordinal certificate covers the initial join (1004), disk loss (2004) and regrowth (3004).
@@ -1558,7 +1543,6 @@ mod cluster {
             s["nodes"]["3004"]["addr"] == format!("localhost:{p8}")
         });
         reads(a4, "after generation restart");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Real forwarding, disk and TLS during 3 -> 6 -> 3. One writer per object;
@@ -1626,7 +1610,6 @@ mod cluster {
             }
             wait_maintenance(&d, ap[0], true);
         });
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Every replica moves to nodes 4-6 (added by snapshot), then nodes 1-3 are removed and
@@ -1672,7 +1655,6 @@ mod cluster {
             let (names, _) = list(&d, p);
             assert!(missing(&want, &names).is_empty(), "{:?}", missing(&want, &names));
         }
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// `tenon admin split|ranges...` via node port `p`.
@@ -1766,8 +1748,6 @@ mod cluster {
         until(&d, ap[0], "split pruned", pruned);
         std::thread::sleep(Duration::from_secs(3));
         assert_eq!(state()["groups"].as_array().unwrap().len(), n + 1);
-        drop(procs);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A request routed by a topology epoch that a core has not
@@ -1829,8 +1809,6 @@ mod cluster {
         assert!(ok.load(std::sync::atomic::Ordering::Relaxed), "no GET succeeded");
         let (listed, _) = list(&d, ap[0]);
         assert!(missing(&names, &listed).is_empty(), "{:?}", missing(&names, &listed));
-        drop(procs);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A LIST that spans an epoch change used to keep its per-group cursor across the new topology
@@ -1895,8 +1873,6 @@ mod cluster {
         }
         let bad = bad.lock().unwrap();
         assert!(bad.is_empty(), "LIST skipped or repeated keys: {bad:?}");
-        drop(procs);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Every page of a list through node port `p` at `limit`: (names, page count). Each page but
@@ -1973,8 +1949,6 @@ mod cluster {
         after.sort();
         full.sort();
         assert_eq!(after, full, "list after the split");
-        drop(procs);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// With no spare node, removing a dead node keeps it in `members`, but the
@@ -2038,7 +2012,6 @@ mod cluster {
         until(&d, ap[0], "live leaders", |s| {
             s["groups"].as_array().unwrap().iter().all(|g| g["leader"] != 4)
         });
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A peer certificate names its own process: `--id 2` with node 1's cert (node or coordinator)
@@ -2119,7 +2092,6 @@ mod cluster {
             .unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && err.contains("tenon:coordinator:10"), "{err}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// The same CA on both ports would let any client with a `tenon:node:N` certificate act as a
@@ -2144,7 +2116,6 @@ mod cluster {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{out:?}");
         assert!(err.contains("--peer-ca and --client-ca must be different CAs"), "{err}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -2153,6 +2124,7 @@ mod coordinator {
     //! Covers initial state, grants, `kill -9` failover to a higher epoch, restart from disk and the
     //! SIGTERM handoff.
 
+    use crate::ChildGuard;
     use crate::port as free_port;
     use crate::tls::*;
 
@@ -2160,7 +2132,7 @@ mod coordinator {
     use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::path::Path;
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     use tenon::net::{Auth, Net, Role, Tls};
     use tenon::repl::coord::{ClusterState, Msg, NO_OWNER};
@@ -2182,7 +2154,7 @@ mod coordinator {
         health: u16,
         coords: &[(u32, u16)],
         nodes: &[(u32, u16)],
-    ) -> Child {
+    ) -> ChildGuard {
         let mut c = Command::new(env!("CARGO_BIN_EXE_tenon"));
         c.arg("coordinator")
             .arg("--ordinal")
@@ -2207,7 +2179,8 @@ mod coordinator {
         for &(nid, np) in nodes {
             c.arg("--node").arg(format!("{nid}=127.0.0.1:{np}"));
         }
-        c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
+        c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        ChildGuard(c.spawn().unwrap())
     }
 
     async fn fake_node(d: &Path, port: u16, coords: &[(u32, u16)]) -> (Net, Rx) {
@@ -2341,7 +2314,7 @@ mod coordinator {
         let coords: Vec<(u32, u16)> = COORDS.iter().copied().zip(cp.iter().copied()).collect();
         let nodes = [(NODE, np)];
         let health: HashMap<_, _> = COORDS.map(|id| (id, free_port())).into();
-        let mut kids: HashMap<u32, Child> = coords
+        let mut kids: HashMap<_, _> = coords
             .iter()
             .map(|&(id, port)| (id, spawn(&d, id, port, health[&id], &coords, &nodes)))
             .collect();
@@ -2383,8 +2356,9 @@ mod coordinator {
         let old_max = prev;
 
         // (c) SIGKILL the sequencer; a survivor takes over at a higher epoch and above old revs.
-        kids.get_mut(&owner).unwrap().kill().unwrap();
-        kids.get_mut(&owner).unwrap().wait().unwrap();
+        let k = &mut kids.get_mut(&owner).unwrap().0;
+        k.kill().unwrap();
+        k.wait().unwrap();
         let alive: Vec<u32> = ids.iter().copied().filter(|&i| i != owner).collect();
         let t0 = Instant::now();
         let g = next(&net, &mut rx, &alive, 1000, old_ep + 1, &mut seen).await;
@@ -2406,14 +2380,14 @@ mod coordinator {
         crate::readiness::wait_health(health[&owner], 200, "restarted voter").await;
         assert!(v1 > v0);
         for (id, k) in kids.iter_mut() {
-            assert!(k.try_wait().unwrap().is_none(), "coordinator {id} exited");
+            assert!(k.0.try_wait().unwrap().is_none(), "coordinator {id} exited");
         }
 
         // (e) SIGTERM the sequencer: it steps down and exits; a survivor takes over at once (no
         // lease wait).
         let owner = wait_state(&net, &mut rx, &ids, |s| s.seq.owner != NO_OWNER).await.seq.owner;
         let ep = wait_state(&net, &mut rx, &[owner], |s| s.seq.owner == owner).await.seq.ep;
-        let k = kids.get_mut(&owner).unwrap();
+        let k = &mut kids.get_mut(&owner).unwrap().0;
         let t0 = Instant::now();
         let term = Command::new("kill").args(["-TERM", &k.id().to_string()]).status();
         assert!(term.unwrap().success());
@@ -2438,11 +2412,6 @@ mod coordinator {
             s0.version,
             rejoin.version
         );
-        for (_, k) in kids.iter_mut() {
-            k.kill().ok();
-            k.wait().ok();
-        }
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2532,12 +2501,13 @@ mod readiness {
     //! the real `tenon node` binary talks mTLS to an in-process fake coordinator (`Net`) and the
     //! readiness endpoint is read over plain loopback HTTP.
 
+    use crate::ChildGuard;
     use crate::port;
     use crate::tls;
     use std::collections::HashMap;
     use std::net::SocketAddr;
-    use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -2554,26 +2524,10 @@ mod readiness {
         d.join(name).to_str().unwrap().to_string()
     }
 
-    struct Temp(PathBuf);
-
-    impl Temp {
-        fn new(tag: &str) -> Self {
-            Self(tls::dir(tag))
-        }
-    }
-
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    struct Kill(Option<Child>);
-
-    impl Kill {
+    impl ChildGuard {
         fn spawn(d: &Path, args: &[String], tag: &str) -> Self {
             let stderr = std::fs::File::create(d.join(format!("{tag}.log"))).unwrap();
-            Self(Some(
+            Self(
                 Command::new(env!("CARGO_BIN_EXE_tenon"))
                     .args(args)
                     .current_dir(d)
@@ -2582,11 +2536,11 @@ mod readiness {
                     .stderr(Stdio::from(stderr))
                     .spawn()
                     .unwrap(),
-            ))
+            )
         }
 
         fn pid(&self) -> u32 {
-            self.0.as_ref().unwrap().id()
+            self.0.id()
         }
 
         fn term(&self) {
@@ -2596,17 +2550,7 @@ mod readiness {
         }
 
         fn alive(&mut self, what: &str) {
-            let c = self.0.as_mut().unwrap();
-            assert!(c.try_wait().unwrap().is_none(), "{what}: node exited");
-        }
-    }
-
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            if let Some(mut c) = self.0.take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
+            assert!(self.0.try_wait().unwrap().is_none(), "{what}: node exited");
         }
     }
 
@@ -2824,10 +2768,10 @@ mod readiness {
 
     #[test]
     fn healthy_dev_node_reports_ready_and_serves_api() {
-        let d = Temp::new("api-readiness-dev");
-        certs(&d.0);
+        let d = tls::dir("api-readiness-dev");
+        certs(&d);
         let (api, health) = (port(), port());
-        let mut child = Kill::spawn(&d.0, &dev_args(api, health), "dev");
+        let mut child = ChildGuard::spawn(&d, &dev_args(api, health), "dev");
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let code = std::net::TcpStream::connect(("127.0.0.1", health)).is_ok();
@@ -2855,7 +2799,7 @@ mod readiness {
             assert!(Instant::now() < deadline, "dev node never reported ready");
             std::thread::sleep(Duration::from_millis(50));
         }
-        curl_version(&d.0, api);
+        curl_version(&d, api);
     }
 
     const PER_IP: usize = 256;
@@ -2877,10 +2821,10 @@ mod readiness {
     /// One source cannot take every API slot, and closing a connection returns its slot.
     #[test]
     fn per_source_ip_connection_cap() {
-        let d = Temp::new("api-per-ip-conns");
-        certs(&d.0);
+        let d = tls::dir("api-per-ip-conns");
+        certs(&d);
         let (api, health) = (port(), port());
-        let _child = Kill::spawn(&d.0, &dev_args(api, health), "per-ip");
+        let _child = ChildGuard::spawn(&d, &dev_args(api, health), "per-ip");
         wait_for("node not ready", || health_code(health, "/readyz") == 200);
         let cap = PER_IP.min(max_conns());
         let mut held: Vec<_> =
@@ -2904,13 +2848,13 @@ mod readiness {
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn listed_but_metadata_blocked_is_not_ready() {
-        let d = Temp::new("api-readiness-blocked");
-        certs(&d.0);
+        let d = tls::dir("api-readiness-blocked");
+        certs(&d);
         let (api, peer, health) = (port(), port(), port());
-        let (coord, net, mut rx) = fake(&d.0, peer).await;
+        let (coord, net, mut rx) = fake(&d, peer).await;
         let mut args = node_args(api, peer, coord, health);
         args.extend(["--data", "data", "--shutdown-mode", "restart"].map(String::from));
-        let mut child = Kill::spawn(&d.0, &args, "blocked");
+        let mut child = ChildGuard::spawn(&d, &args, "blocked");
         // The health listener is running before Api::start; the old serving() result is false,
         // so every path (including /livez) is 503 meanwhile.
         wait_health(health, 503, "blocked node before state").await;
@@ -2964,7 +2908,7 @@ mod readiness {
         // Neither the metadata scan nor a coordinator release can complete here.
         child.term();
         let deadline = Instant::now() + Duration::from_secs(10);
-        let c = child.0.as_mut().unwrap();
+        let c = &mut child.0;
         while c.try_wait().unwrap().is_none() {
             assert!(Instant::now() < deadline, "SIGTERM stuck during cache startup");
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2974,19 +2918,19 @@ mod readiness {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn readiness_waits_for_new_peer_address() {
-        let d = Temp::new("api-readiness-move");
-        certs(&d.0);
+        let d = tls::dir("api-readiness-move");
+        certs(&d);
         let (api, peer, health) = (port(), port(), port());
-        let (coord, net, mut rx) = fake(&d.0, peer).await;
+        let (coord, net, mut rx) = fake(&d, peer).await;
         let addr = format!("127.0.0.1:{peer}");
         let mut args = node_args(api, peer, coord, health);
         args.extend(["--peer-advertise".into(), addr.clone()]);
-        let _child = Kill::spawn(&d.0, &args, "move");
+        let _child = ChildGuard::spawn(&d, &args, "move");
         let mut state = local_state();
         state.nodes.get_mut(&NODE).unwrap().nonce = first_heartbeat(&mut rx, &net).await;
         assert!(net.send(NODE, repl::encode(&coord::Msg::State(state.clone()))));
         // Serve epoch requests until the API is up, withholding the address change.
-        let dir = d.0.clone();
+        let dir = d.clone();
         tokio::select! {
             r = tokio::task::spawn_blocking(move || curl_version(&dir, api)) => r.unwrap(),
             _ = frame_until(&mut rx, &net, |_| false) => unreachable!(),
@@ -3000,17 +2944,17 @@ mod readiness {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn drain_gates_ready_after_successful_init() {
-        let d = Temp::new("api-readiness-drain");
-        certs(&d.0);
+        let d = tls::dir("api-readiness-drain");
+        certs(&d);
         let (api, peer, health) = (port(), port(), port());
-        let (coord, net, mut rx) = fake(&d.0, peer).await;
-        let mut child = Kill::spawn(&d.0, &node_args(api, peer, coord, health), "drain");
+        let (coord, net, mut rx) = fake(&d, peer).await;
+        let mut child = ChildGuard::spawn(&d, &node_args(api, peer, coord, health), "drain");
         let nonce = first_heartbeat(&mut rx, &net).await;
         let mut state = local_state();
         state.nodes.get_mut(&NODE).unwrap().nonce = nonce;
         assert!(net.send(NODE, repl::encode(&coord::Msg::State(state))));
         wait_ready(&mut rx, &net, health, 200, "drain node after init").await;
-        curl_version(&d.0, api);
+        curl_version(&d, api);
         let livez = tokio::time::timeout(Duration::from_secs(2), get(health, "/livez"))
             .await
             .unwrap()
@@ -3214,13 +3158,13 @@ mod readiness {
     /// `/livez` and the API keep serving for the delay, then the node drains and exits.
     #[test]
     fn shutdown_delay_fails_ready_but_keeps_serving() {
-        let d = Temp::new("api-readiness-shutdown-delay");
-        certs(&d.0);
+        let d = tls::dir("api-readiness-shutdown-delay");
+        certs(&d);
         let (api, health) = (port(), port());
         let mut args = dev_args(api, health);
         args.push("--shutdown-delay-duration".into());
         args.push("5s".into());
-        let mut child = Kill::spawn(&d.0, &args, "shutdown-delay");
+        let mut child = ChildGuard::spawn(&d, &args, "shutdown-delay");
         let deadline = Instant::now() + Duration::from_secs(30);
         while health_code(health, "/readyz") != 200 {
             child.alive("node before shutdown");
@@ -3235,15 +3179,15 @@ mod readiness {
             std::thread::sleep(Duration::from_millis(20));
         }
         // Both listeners fail readiness, but the serving-only paths stay up during the delay.
-        assert_eq!(api_code(&d.0, api, "/readyz"), 503, "API /readyz");
-        assert_eq!(api_code(&d.0, api, "/livez"), 200, "API /livez");
+        assert_eq!(api_code(&d, api, "/readyz"), 503, "API /readyz");
+        assert_eq!(api_code(&d, api, "/livez"), 200, "API /livez");
         assert_eq!(health_code(health, "/livez"), 200, "health /livez");
         assert_eq!(health_code(health, "/healthz"), 200, "health /healthz");
         child.alive("node during shutdown delay");
 
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            let c = child.0.as_mut().unwrap();
+            let c = &mut child.0;
             if let Some(status) = c.try_wait().unwrap() {
                 assert!(status.success(), "node exited with {status}");
                 break;
