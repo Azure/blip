@@ -28,6 +28,7 @@ use crate::{cache, host, nvme, pool, run};
 pub(crate) const CHUNK: u64 = 4 << 20;
 pub(crate) const REPLICA: &str = "blip.tenon.io/stripe-uid";
 const BRIDGE: &str = "blip.tenon.io/stripes";
+const COPY_WORKERS: usize = 8;
 
 #[cfg(test)]
 #[path = "../tests/stripe/dst.rs"]
@@ -160,6 +161,12 @@ fn complete(have: &[u8], slot: usize, width: usize) -> bool {
 
 fn owners(chunk: usize, width: usize) -> [usize; 2] {
     [chunk % width, (chunk + 1) % width]
+}
+
+// A repair only needs the other owner of each of its two columns. A full
+// cache fill or kernel demand reader can use every slot.
+fn supplies(i: usize, slot: Option<usize>, width: usize) -> bool {
+    slot.is_none_or(|s| (i + 1) % width == s || (s + 1) % width == i)
 }
 
 fn io(e: std::io::Error) -> String {
@@ -508,6 +515,8 @@ impl Transfer {
 struct Cache {
     raw: File,
     marks: File,
+    // Marks at open. A copy visits each candidate once and consumes this
+    // cache; the next reconciliation reopens the durable completion file.
     have: Vec<u8>,
     transfer: Option<Transfer>,
 }
@@ -593,7 +602,7 @@ impl Cache {
         Ok(())
     }
 
-    fn publish(&mut self, chunks: &[usize]) -> Result<(), String> {
+    fn publish(&self, chunks: &[usize]) -> Result<(), String> {
         self.raw.sync_data().map_err(io)?;
         if let Some(t) = &self.transfer {
             t.0.sync_data().map_err(io)?;
@@ -602,9 +611,6 @@ impl Cache {
             self.marks.write_all_at(&[1], i as u64).map_err(io)?;
         }
         self.marks.sync_data().map_err(io)?;
-        for &i in chunks {
-            self.have[i] = 1;
-        }
         tenon_client::metrics::add(
             "blip_stripe_published_bytes_total",
             "",
@@ -612,129 +618,51 @@ impl Cache {
         );
         Ok(())
     }
-}
 
-struct Copy {
-    slot: Option<usize>, // None fills the consumer cache
-    width: usize,
-    seed: Option<(File, Vec<u64>)>,
-    remote_seed: Option<Peer>,
-    parent: Option<(Parent, Vec<u64>)>,
-    peers: Vec<Option<Peer>>,
-}
-
-enum Chunk {
-    Written,
-    Unavailable(String),
-}
-
-impl Copy {
-    fn mirrors(&self, i: usize) -> [Option<&Peer>; 2] {
-        owners(i, self.width).map(|s| self.peers[s].as_ref())
-    }
-
-    fn candidates(&self, count: usize) -> Box<dyn Iterator<Item = usize>> {
-        match self.slot {
-            Some(slot) => Box::new(slot_chunks(slot, self.width, count)),
-            None => Box::new(0..count),
-        }
-    }
-
-    fn needed(&self, have: &[u8], i: usize) -> bool {
-        have[i] == 0
-            && (self.seed.is_some()
-                || self.remote_seed.is_some()
-                || self.mirrors(i).iter().any(Option::is_some))
-    }
-
-    fn chunk(&self, dst: &Cache, i: usize) -> Result<Chunk, String> {
-        let pos = i as u64 * CHUNK;
-        if let Some((raw, map)) = &self.seed {
-            splice_runs(raw, pos, &dst.raw, pos, map[i], None).map_err(io)?;
-            return Ok(Chunk::Written);
-        }
-        match self.raw_chunk(i) {
-            Ok(data) => {
-                let (reused, received) = (data.reused, data.bits & !data.reused);
-                data.put(&dst.raw, i)?;
-                for (source, blocks) in
-                    [("source=\"local\"", reused), ("source=\"peer\"", received)]
-                {
-                    tenon_client::metrics::add(
-                        "blip_stripe_copied_bytes_total",
-                        source,
-                        u64::from(blocks.count_ones()) * snapshot::BLOCK,
-                    );
-                }
-                if let Some(t) = &dst.transfer {
-                    t.record(i, reused, received)?;
-                }
-                Ok(Chunk::Written)
-            }
-            Err(e) if self.remote_seed.is_none() => Ok(Chunk::Unavailable(e)),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn raw_chunk(&self, i: usize) -> Result<Staged, String> {
-        let Some(seed) = &self.remote_seed else {
-            let mirrors = self.mirrors(i);
-            let both = mirrors.iter().all(Option::is_some);
-            let timeout = Duration::from_secs(if both { 2 } else { 10 });
-            let sources = mirrors.into_iter().flatten().map(|p| (p, timeout));
-            return fetch_blocks(i, sources, u64::MAX);
-        };
-        let source = [(seed, Duration::from_secs(10))];
-        if let Some((p, map)) = &self.parent {
-            let same = p.same(i);
-            // Stage local data first. If the base fails, discard this
-            // private file and retry the ordinary whole seed chunk.
-            if same != 0
-                && let Ok(mut data) = stage_blocks(&p.disk, i, map[i] & same, None)
-            {
-                data.reused = data.bits;
-                if same != u64::MAX {
-                    let delta = fetch_blocks(i, source, !same)?;
-                    splice_runs(&delta.file, 0, &data.file, 0, delta.bits, None).map_err(io)?;
-                    data.bits |= delta.bits;
-                }
-                return Ok(data);
-            }
-        }
-        fetch_blocks(i, source, u64::MAX)
-    }
-
-    // Only background copies write the shard. Flush successful siblings even
-    // when another peer fails, so a retry can resume from the durable marks.
-    fn run(self, mut dst: Cache, job: &Job) -> Result<(), String> {
-        let mut done = dst.have.iter().filter(|&&v| v == 1).count();
+    // One bounded batch in flight, with one request and one reply per lane.
+    // The same workers serve every batch, and scope exit joins every writer
+    // before a replacement job can touch this disk, including on errors.
+    fn copy(
+        &self,
+        job: &Job,
+        mut chunks: impl Iterator<Item = usize>,
+        write: impl Fn(usize) -> Result<Chunk, String> + Sync,
+    ) -> Result<(), String> {
+        let mut done = self.have.iter().filter(|&&v| v == 1).count();
         let mut unavailable = None;
-        let mut candidates = self.candidates(dst.have.len());
-        let mut batch = Vec::with_capacity(8);
-        let mut ready = Vec::with_capacity(8);
-        while !job.stopped() {
-            job.percent
-                .store((done * 100 / dst.have.len()) as u64, Ordering::Relaxed);
-            batch.extend(
-                candidates
-                    .by_ref()
-                    .filter(|&i| self.needed(&dst.have, i))
-                    .take(8),
-            );
-            if batch.is_empty() {
-                break;
-            }
-            ready.clear();
-            let mut failure = None;
-            thread::scope(|scope| {
-                let copy = &self;
-                let dst = &dst;
-                let workers: Vec<_> = batch
-                    .drain(..)
-                    .map(|i| (i, scope.spawn(move || copy.chunk(dst, i))))
-                    .collect();
-                for (i, worker) in workers {
-                    match worker.join().unwrap() {
+        thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(COPY_WORKERS);
+            let mut batch = Vec::with_capacity(COPY_WORKERS);
+            let mut ready = Vec::with_capacity(COPY_WORKERS);
+            while !job.stopped() {
+                job.percent
+                    .store((done * 100 / self.have.len()) as u64, Ordering::Relaxed);
+                batch.extend(chunks.by_ref().take(COPY_WORKERS));
+                if batch.is_empty() {
+                    break;
+                }
+                while workers.len() < batch.len() {
+                    let (send, requests) = mpsc::sync_channel(1);
+                    let (reply, results) = mpsc::sync_channel(1);
+                    let write = &write;
+                    thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            for i in requests {
+                                if reply.send(write(i)).is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .map_err(io)?;
+                    workers.push((send, results));
+                }
+                for (&i, (send, _)) in batch.iter().zip(&workers) {
+                    send.send(i).map_err(|_| "stripe writer stopped")?;
+                }
+                ready.clear();
+                let mut failure = None;
+                for (i, (_, results)) in batch.drain(..).zip(&workers) {
+                    match results.recv().map_err(|_| "stripe writer stopped")? {
                         Ok(Chunk::Written) => ready.push(i),
                         Ok(Chunk::Unavailable(e)) => {
                             unavailable.get_or_insert(e);
@@ -744,17 +672,124 @@ impl Copy {
                         }
                     }
                 }
-            });
-            if !ready.is_empty() {
-                dst.publish(&ready)?;
-                done += ready.len();
+                // Flush successful siblings even if another peer failed.
+                if !ready.is_empty() {
+                    self.publish(&ready)?;
+                    done += ready.len();
+                }
+                if let Some(e) = failure {
+                    return Err(e);
+                }
             }
-            if let Some(e) = failure {
-                return Err(e);
-            }
-        }
-        unavailable.map_or(Ok(()), Err)
+            unavailable.map_or(Ok(()), Err)
+        })
     }
+}
+
+struct Copy {
+    slot: Option<usize>, // None fills the consumer cache
+    width: usize,
+    source: CopySource,
+}
+
+enum CopySource {
+    Local(File, Vec<u64>),
+    Seed {
+        peer: Peer,
+        parent: Option<Box<(Parent, Vec<u64>)>>,
+    },
+    Ring(Vec<Option<Peer>>),
+}
+
+enum Chunk {
+    Written,
+    Unavailable(String),
+}
+
+impl Copy {
+    fn needed<'a>(&'a self, have: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+        let slot = self
+            .slot
+            .into_iter()
+            .flat_map(|s| slot_chunks(s, self.width, have.len()));
+        let all = if self.slot.is_none() { have.len() } else { 0 };
+        slot.chain(0..all).filter(|&i| {
+            have[i] == 0
+                && match &self.source {
+                    CopySource::Ring(peers) => mirrors(peers, i).iter().any(Option::is_some),
+                    _ => true,
+                }
+        })
+    }
+
+    fn chunk(&self, dst: &Cache, i: usize) -> Result<Chunk, String> {
+        let data = match &self.source {
+            CopySource::Local(raw, map) => {
+                let pos = i as u64 * CHUNK;
+                splice_runs(raw, pos, &dst.raw, pos, map[i], None).map_err(io)?;
+                return Ok(Chunk::Written);
+            }
+            CopySource::Seed { peer, parent } => seed_chunk(peer, parent.as_deref(), i)?,
+            CopySource::Ring(peers) => match mirror_chunk(peers, i) {
+                Ok(data) => data,
+                Err(e) => return Ok(Chunk::Unavailable(e)),
+            },
+        };
+        let (reused, received) = (data.reused, data.bits & !data.reused);
+        data.put(&dst.raw, i)?;
+        for (source, blocks) in [("source=\"local\"", reused), ("source=\"peer\"", received)] {
+            tenon_client::metrics::add(
+                "blip_stripe_copied_bytes_total",
+                source,
+                u64::from(blocks.count_ones()) * snapshot::BLOCK,
+            );
+        }
+        if let Some(t) = &dst.transfer {
+            t.record(i, reused, received)?;
+        }
+        Ok(Chunk::Written)
+    }
+
+    fn run(self, dst: Cache, job: &Job) -> Result<(), String> {
+        dst.copy(job, self.needed(&dst.have), |i| self.chunk(&dst, i))
+    }
+}
+
+fn mirrors(peers: &[Option<Peer>], i: usize) -> [Option<&Peer>; 2] {
+    owners(i, peers.len()).map(|s| peers[s].as_ref())
+}
+
+fn mirror_chunk(peers: &[Option<Peer>], i: usize) -> Result<Staged, String> {
+    let mirrors = mirrors(peers, i);
+    let both = mirrors.iter().all(Option::is_some);
+    let timeout = Duration::from_secs(if both { 2 } else { 10 });
+    let sources = mirrors.into_iter().flatten().map(|p| (p, timeout));
+    fetch_blocks(i, sources, u64::MAX)
+}
+
+fn seed_chunk(
+    seed: &Peer,
+    parent: Option<&(Parent, Vec<u64>)>,
+    i: usize,
+) -> Result<Staged, String> {
+    let source = [(seed, Duration::from_secs(10))];
+    if let Some((p, map)) = parent {
+        let same = p.same(i);
+        // Stage local data first. If the base fails, discard this
+        // private file and retry the ordinary whole seed chunk.
+        if same != 0
+            && let Ok(mut data) = stage_blocks(&p.disk, i, map[i] & same, None)
+        {
+            data.reused = data.bits;
+            if same != u64::MAX {
+                let delta = fetch_blocks(i, source, !same)?;
+                splice_runs(&delta.file, 0, &data.file, 0, delta.bits, None).map_err(io)?;
+                data.bits |= delta.bits;
+            }
+            return Ok(data);
+        }
+    }
+    fetch_blocks(i, source, u64::MAX)
 }
 
 // Seeds and completed slots are exported in their immutable stored format.
@@ -1764,14 +1799,6 @@ impl Snapshots {
                         && h.metadata.deletion_timestamp.is_empty()
                 })
         };
-        let mut sources: Vec<_> = slots
-            .iter()
-            .filter(|p| online(p))
-            .map(|p| p.node.as_str())
-            .collect();
-        if !durable {
-            sources = vec![origin];
-        }
         let track = !durable && origin != node && !s.spec.volume.is_empty() && job.is_none();
         let mut transfer = None;
         let (d, existing) = if let Some(d) = thin.checked(&name)? {
@@ -1796,6 +1823,16 @@ impl Snapshots {
             let pools = self.pools();
             let Some(pool) = thin.pick(&pools) else {
                 return Ok(status);
+            };
+            let sources = if durable {
+                slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, p)| (read || supplies(*i, index, width)) && online(p))
+                    .map(|(_, p)| p.node.as_str())
+                    .collect()
+            } else {
+                vec![origin]
             };
             let Some(key) = self.stripe_key(s, &sources)? else {
                 return Ok(status);
@@ -1956,10 +1993,13 @@ impl Snapshots {
         let seed = (!durable && origin != node)
             .then(|| self.source(s, shared, origin, "seed"))
             .flatten();
+        let backfill = missing.is_some() || (!full && (warm || (read && !s.on_demand())));
         let peers: Vec<_> = slots
             .iter()
-            .map(|p| {
-                if !durable || !available(p) {
+            .enumerate()
+            .map(|(i, p)| {
+                let needed = remote_read || (backfill && supplies(i, missing, width));
+                if !durable || !needed || !available(p) {
                     return None;
                 }
                 let mut src = self.source(s, shared, &p.node, "shard")?;
@@ -1973,7 +2013,6 @@ impl Snapshots {
             &seed,
             &peers,
         );
-        let backfill = missing.is_some() || (!full && (warm || (read && !s.on_demand())));
         if let Some(j) = job
             && cancel_worker(j, generation, backfill, mounted, entry)
         {
@@ -2048,46 +2087,53 @@ impl Snapshots {
         );
         entry["copied"] = copied.into();
         if let Some(dst) = cache.take().filter(|_| backfill) {
-            let mut keep = vec![];
+            let keep: Vec<_> = seed
+                .iter()
+                .chain(peers.iter().flatten())
+                .map(|p| p.id.clone())
+                .collect();
             let owner = Arc::new(());
-            let mut remote = |src: Source| {
-                keep.push(src.id.clone());
-                src.reader(thin.clone(), node.clone(), count, &owner)
+            let remote = |src: Source| src.reader(thin.clone(), node.clone(), count, &owner);
+            let source = if durable {
+                CopySource::Ring(
+                    peers
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, peer)| peer.filter(|_| supplies(i, missing, width)).map(remote))
+                        .collect(),
+                )
+            } else if let Some(seed) = &local_seed {
+                thin.activate(&raw(&seed_id), &seed_name)?;
+                let map = snapshot::map(thin, &seed_id, seed, "stripe", None)?;
+                CopySource::Local(
+                    File::open(path(&raw(&seed_id))).map_err(io)?,
+                    allocated(&map.to_string_lossy(), count)?,
+                )
+            } else {
+                let peer = remote(seed.ok_or("no route to source")?);
+                // Cross-pool saves (or interrupted copies made before the
+                // parent became available) can still avoid remote reads.
+                let parent = if let Some(p) = Parent::reusable(thin, s, node, &d)
+                    && dst
+                        .have
+                        .iter()
+                        .enumerate()
+                        .any(|(i, &b)| b == 0 && (p.have[i] == 1 || p.partial.contains_key(&i)))
+                    && let Ok(xml) = snapshot::metadata_xml(&p.dev, None)
+                    && let Ok(map) = shard_mask(&xml, p.dev.id, count)
+                {
+                    Some(Box::new((p, map)))
+                } else {
+                    None
+                };
+                CopySource::Seed { peer, parent }
             };
-            let mut copy = Copy {
+            let copy = Copy {
                 slot: missing,
                 width,
-                seed: None,
-                remote_seed: None,
-                parent: None,
-                peers: peers.into_iter().map(|p| p.map(&mut remote)).collect(),
+                source,
             };
-            if !durable {
-                if let Some(seed) = &local_seed {
-                    thin.activate(&raw(&seed_id), &seed_name)?;
-                    let map = snapshot::map(thin, &seed_id, seed, "stripe", None)?;
-                    copy.seed = Some((
-                        File::open(path(&raw(&seed_id))).map_err(io)?,
-                        allocated(&map.to_string_lossy(), count)?,
-                    ));
-                } else {
-                    copy.remote_seed = Some(remote(seed.ok_or("no route to source")?));
-                    // Cross-pool saves (or interrupted copies made before the
-                    // parent became available) can still avoid remote reads.
-                    if let Some(p) = Parent::reusable(thin, s, node, &d)
-                        && dst
-                            .have
-                            .iter()
-                            .enumerate()
-                            .any(|(i, &b)| b == 0 && (p.have[i] == 1 || p.partial.contains_key(&i)))
-                        && let Ok(xml) = snapshot::metadata_xml(&p.dev, None)
-                        && let Ok(map) = shard_mask(&xml, p.dev.id, count)
-                    {
-                        copy.parent = Some((p, map));
-                    }
-                }
-            }
-            if !copy.candidates(count).any(|i| copy.needed(&dst.have, i)) {
+            if copy.needed(&dst.have).next().is_none() {
                 return Ok(status);
             }
             nvme::disconnect_stripes(shared, node, &keep);

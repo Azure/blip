@@ -28,6 +28,29 @@ impl Parent {
     }
 }
 
+impl Copy {
+    fn peers_mut(&mut self) -> &mut [Option<Peer>] {
+        let CopySource::Ring(peers) = &mut self.source else {
+            panic!("expected ring copy")
+        };
+        peers
+    }
+
+    fn raw_chunk(&self, i: usize) -> Result<Staged, String> {
+        let CopySource::Ring(peers) = &self.source else {
+            panic!("expected ring copy")
+        };
+        mirror_chunk(peers, i)
+    }
+
+    fn reuse(&mut self, p: Parent, map: Vec<u64>) {
+        let CopySource::Seed { parent, .. } = &mut self.source else {
+            panic!("expected seed copy")
+        };
+        *parent = Some(Box::new((p, map)));
+    }
+}
+
 #[test]
 fn interrupted_sparse_repair_cannot_publish_a_failed_wipe() {
     let dir = tempfile::tempdir().unwrap();
@@ -48,7 +71,7 @@ fn interrupted_sparse_repair_cannot_publish_a_failed_wipe() {
     let mut dst = open();
     dst.raw = File::open(&disk).unwrap(); // read-only: the wipe must fail
     assert!(dst.clear_unmarked(&allocated).is_err());
-    let mut dst = open();
+    let dst = open();
     assert_eq!(dst.have, [1, 0]);
     dst.clear_unmarked(&allocated).unwrap();
     // The replacement peer has a hole covering the entire second chunk.
@@ -72,7 +95,7 @@ fn failed_flush_cannot_publish_or_recover_a_slot() {
     let thin = Thin::open("/proc".into()).unwrap();
     assert!(Cache::open(&thin, name, "/dev/null", 2).is_err());
     let thin = Thin::open(dir.path().into()).unwrap();
-    let mut cache = Cache::open(&thin, "shard", "/dev/null", 2).unwrap();
+    let cache = Cache::open(&thin, "shard", "/dev/null", 2).unwrap();
     assert!(cache.publish(&[1]).is_err()); // /dev/null rejects fdatasync
     assert_eq!(cache.have, [1, 0]);
     assert_eq!(fs::read(format!("{name}.ready")).unwrap(), [1, 0]);
@@ -558,27 +581,37 @@ impl Sim {
             });
             tx
         };
-        let peers = slots
-            .iter()
-            .map(|p| {
-                if !seed && p.node != node && p.stored(&st["hosts"][&p.node]) {
-                    Some(peer(Some(
-                        File::open(self.dir.path().join(&p.node)).unwrap(),
-                    )))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let source = || source.map(|f| f.try_clone().unwrap());
-        let local = seed && full && st["origin"] == node;
+        let source = if seed && full && st["origin"] == node {
+            CopySource::Local(source.unwrap().try_clone().unwrap(), vec![u64::MAX; chunks])
+        } else if seed {
+            CopySource::Seed {
+                peer: peer(source.map(|f| f.try_clone().unwrap())),
+                parent: None,
+            }
+        } else {
+            CopySource::Ring(
+                slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        if supplies(i, slot, slots.len())
+                            && p.node != node
+                            && p.stored(&st["hosts"][&p.node])
+                        {
+                            Some(peer(Some(
+                                File::open(self.dir.path().join(&p.node)).unwrap(),
+                            )))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+            )
+        };
         Copy {
             slot,
             width: slots.len(),
-            seed: local.then(|| (source().unwrap(), vec![u64::MAX; chunks])),
-            remote_seed: (seed && !local).then(|| peer(source())),
-            parent: None,
-            peers,
+            source,
         }
     }
 
@@ -753,7 +786,7 @@ fn fabric_save(volume: &str) -> mlua::Result<()> {
         let mut map = vec![1; CHUNKS];
         map[0] = u64::MAX;
         let mut copy = sim.worker(n, Some(i), false, Some(&seed));
-        copy.parent = Some((local, map));
+        copy.reuse(local, map);
         let mut cache = sim.cache(n);
         cache.transfer = Some(Transfer::open(&thin, n, true).unwrap());
         copy.run(cache, &Job::default()).unwrap();
@@ -855,7 +888,7 @@ fn wide_ring_repair_and_inherited_placement() {
         // Only the mirror can serve these second-turn chunks, including
         // the one whose mirror index is above 63 on the widest ring.
         let mut reader = s.worker("reader", None, false, None);
-        reader.peers[last - 2] = None;
+        reader.peers_mut()[last - 2] = None;
         for j in [chunk - 2, chunk] {
             let mut byte = [0];
             reader
@@ -973,9 +1006,12 @@ fn concurrent_backfills_keep_durable_shards_across_peer_changes() {
     s.snapshot["status"]["hosts"]["a"]["phase"] = "Hydrating".into();
 
     let generation = |slots: &[Slot], copy: &Copy| {
+        let CopySource::Ring(readers) = &copy.source else {
+            panic!("expected ring copy")
+        };
         let peers: Vec<_> = slots
             .iter()
-            .zip(&copy.peers)
+            .zip(readers)
             .map(|(p, peer)| {
                 peer.as_ref().map(|_| Source {
                     id: subsystem(&export_id("snap", &p.node, "shard"), p.generation),
@@ -993,11 +1029,11 @@ fn concurrent_backfills_keep_durable_shards_across_peer_changes() {
         for (i, p) in owners.iter().enumerate() {
             let mut copy = s.worker(&p.node, None, false, None);
             if round == 0 {
-                copy.peers[3] = None;
+                copy.peers_mut()[3] = None;
             }
             let mut job = Job::default();
             job.generation = generation(&slots, &copy);
-            let mut dst = s.cache(&p.node);
+            let dst = s.cache(&p.node);
             let chunk = (i + 1) % 4 + round * 4;
             assert_eq!(dst.have[chunk], 0);
             copy.raw_chunk(chunk).unwrap().put(&dst.raw, chunk).unwrap();
@@ -1111,7 +1147,7 @@ fn delayed_reader_cannot_reconnect_to_a_different_slot() {
     let map: Vec<_> = s.cache("a").have.into_iter().map(u64::from).collect();
     assert_eq!(map[0], 0);
     let (tx, rx) = mpsc::sync_channel::<(usize, Reply)>(1);
-    stale.peers[0] = Some(tx);
+    stale.peers_mut()[0] = Some(tx);
     let peer = thread::spawn(move || {
         let (chunk, reply) = rx.recv().unwrap();
         reply
@@ -1214,10 +1250,10 @@ fn incremental_save() {
         let copy = Copy {
             slot: Some(slot),
             width: 3,
-            seed: None,
-            remote_seed: Some(tx),
-            parent: Some((local, vec![1; CHUNKS])),
-            peers: vec![],
+            source: CopySource::Seed {
+                peer: tx,
+                parent: Some(Box::new((local, vec![1; CHUNKS]))),
+            },
         };
         // Interrupt with old sectors in both a reusable chunk and the
         // discarded tail. A previously published chunk must survive recovery.
@@ -1357,7 +1393,7 @@ fn save_from_repaired_ring(mut s: Sim) {
             if n == "d" {
                 p.disk = tempfile::tempfile().unwrap();
             }
-            copy.parent = Some((p, vec![1; CHUNKS]));
+            copy.reuse(p, vec![1; CHUNKS]);
         }
         copy.run(child.cache(n), &Job::default()).unwrap();
         assert!(complete(&child.cache(n).have, i, 3));
@@ -1439,17 +1475,6 @@ fn replace_during_distribution_only_from_a_complete_seed() {
     s.tick("Ready");
 }
 
-fn partial_copy(slot: Option<usize>, peer: Peer) -> Copy {
-    Copy {
-        slot,
-        width: 4,
-        seed: None,
-        remote_seed: None,
-        parent: None,
-        peers: vec![None, None, Some(peer), None],
-    }
-}
-
 #[test]
 fn short_sparse_seed_only_commits_complete_siblings() {
     let dir = tempfile::tempdir().unwrap();
@@ -1462,9 +1487,11 @@ fn short_sparse_seed_only_commits_complete_siblings() {
     seed.write_all_at(&[8], CHUNK).unwrap();
     seed.set_len(2 * CHUNK - 1).unwrap();
     let run = || {
-        let (tx, _) = mpsc::sync_channel(1);
-        let mut copy = partial_copy(None, tx);
-        copy.seed = Some((seed.try_clone().unwrap(), vec![1, 1 | (1 << 63), 0]));
+        let copy = Copy {
+            slot: None,
+            width: 4,
+            source: CopySource::Local(seed.try_clone().unwrap(), vec![1, 1 | (1 << 63), 0]),
+        };
         copy.run(cache(), &Job::default())
     };
     assert!(run().is_err());
@@ -1482,6 +1509,59 @@ fn short_sparse_seed_only_commits_complete_siblings() {
 }
 
 #[test]
+fn copy_reuses_workers_across_batches_and_resumes_only_failed_chunks() {
+    let mut sim = Sim::new();
+    sim.chunks = COPY_WORKERS * 64 + 3;
+    sim.join("dst", 10);
+    let dst = sim.cache("dst");
+    let threads = std::sync::Mutex::new(HashSet::new());
+    let job = Job::default();
+    let bad = COPY_WORKERS + 1;
+    let write = |i: usize| {
+        threads.lock().unwrap().insert(thread::current().id());
+        if i == bad {
+            return Ok(Chunk::Unavailable("lost mirror".into()));
+        }
+        dst.raw.write_all_at(&[7], i as u64 * CHUNK).unwrap();
+        Ok(Chunk::Written)
+    };
+    assert_eq!(
+        dst.copy(&job, 0..sim.chunks, write).unwrap_err(),
+        "lost mirror"
+    );
+    assert_eq!(threads.into_inner().unwrap().len(), COPY_WORKERS);
+    let retry = sim.cache("dst");
+    let copy = Copy {
+        width: 3,
+        slot: None,
+        source: CopySource::Local(tempfile::tempfile().unwrap(), vec![0; sim.chunks]),
+    };
+    assert_eq!(copy.needed(&retry.have).collect::<Vec<_>>(), [bad]);
+    copy.run(retry, &job).unwrap();
+    assert_eq!(job.percent.load(Ordering::Relaxed), 100);
+    assert_eq!(sim.cache("dst").have, vec![1; sim.chunks]);
+}
+
+#[test]
+fn cancellation_drains_only_the_inflight_batch() {
+    let mut sim = Sim::new();
+    sim.join("dst", 10);
+    let dst = sim.cache("dst");
+    let job = Job::default();
+    dst.copy(&job, 0..sim.chunks, |i| {
+        if i == COPY_WORKERS {
+            job.cancel();
+        }
+        dst.raw.write_all_at(&[7], i as u64 * CHUNK).unwrap();
+        Ok(Chunk::Written)
+    })
+    .unwrap();
+    let marks = sim.cache("dst").have;
+    assert_eq!(marks[..2 * COPY_WORKERS], [1; 2 * COPY_WORKERS]);
+    assert!(marks[2 * COPY_WORKERS..].iter().all(|&m| m == 0));
+}
+
+#[test]
 fn partial_repair_keeps_reachable_half() {
     let mut sim = Sim::new();
     sim.join("a", 10);
@@ -1492,9 +1572,13 @@ fn partial_repair_keeps_reachable_half() {
             reply.send(Ok(single_block(i as u8))).unwrap();
         }
     });
-    partial_copy(Some(1), tx)
-        .run(sim.cache("a"), &Job::default())
-        .unwrap();
+    Copy {
+        slot: Some(1),
+        width: 4,
+        source: CopySource::Ring(vec![None, None, Some(tx), None]),
+    }
+    .run(sim.cache("a"), &Job::default())
+    .unwrap();
     peer.join().unwrap();
     let have = sim.cache("a").have;
     assert!(!complete(&have, 1, 4));

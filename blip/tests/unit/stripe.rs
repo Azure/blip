@@ -289,10 +289,10 @@ fn non_owner_save_reads_only_changed_blocks_on_both_mirrors() {
         let copy = Copy {
             slot: Some(slot),
             width: 3,
-            seed: None,
-            remote_seed: Some(tx),
-            parent: Some((local, a.clone())),
-            peers: vec![],
+            source: CopySource::Seed {
+                peer: tx,
+                parent: Some(Box::new((local, a.clone()))),
+            },
         };
         thread::scope(|scope| {
             scope.spawn(|| copy.run(dst, &Job::default()).unwrap());
