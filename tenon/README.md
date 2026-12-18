@@ -274,6 +274,12 @@ Compare `GET /tenon/admin/stats` samples from one process as `system:masters`,
 or send `SIGUSR2` to log a sample. Check `cells` for [load and watch lag](SCHEDULING.md#diagnosing-overload).
 For hot keys, try [client affinity](../client/README.md#frequently-accessed-keys).
 
+`GET /tenon/admin/capacity` returns a smaller per-node JSON sample for autoscaling.
+It requires `system:masters` or `get` on `nodecapacity`. Compare running reads and
+writes with their limits, and available disk bytes with the reserved bytes. Use
+changes in `shared_queue` and `tenon_disk_sample_errors_total` between samples
+from the same process to detect queue saturation and disk sampling failures.
+
 ## Replica placement
 
 Run three coordinators on separate machines. Bring up all voters together and
