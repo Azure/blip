@@ -1618,7 +1618,7 @@ pub mod machine {
             chain: 0,
             since: 0,
         };
-        Outcome { record, object: None, mutations: vec![] }
+        Outcome { record, object: None }
     }
 
     pub const LOCKED: &str = "the object is locked by a transaction in progress";
@@ -2140,10 +2140,10 @@ pub mod machine {
                     // The exclusive lock fixes the old object; stamp at the longest possible
                     // resourceVersion. Include the full old object for a delete, even though
                     // its Prepare can be just a few bytes (Plan::Delete(None)).
-                    let mut out = obj::stamp(op.key(), cur, u64::MAX, p.clone()).map_err(at)?;
+                    let (out, f) = effect(op.key(), k, cur, u64::MAX, p.clone()).map_err(at)?;
                     charges.plan(w, s, cur, &out.record);
-                    if !out.mutations.is_empty() {
-                        effects.effect(&effect(k, cur, &mut out), true)?;
+                    if let Some(f) = f {
+                        effects.effect(&f, true)?;
                         // Optional CBOR `chain` field (a later stamp may merge) and a
                         // possible change of the bincode length prefix of `new`.
                         effects.take(16)?;
@@ -2162,10 +2162,9 @@ pub mod machine {
                     self.free(&l, h, vk, me, 1 + c.2 as u8, std::slice::from_ref(c))?;
                     self.change(&l, h, (&mut vals, &mut muts), c, true).map_err(at)?;
                 }
-                let mut out = obj::stamp(op.key(), cur, rev + w as u64, p).map_err(at)?;
-                if !out.mutations.is_empty() {
+                let (out, f) = effect(op.key(), k, cur, rev + w as u64, p).map_err(at)?;
+                if let Some(f) = f {
                     charges.plan(w, s, cur, &out.record);
-                    let f = effect(k, cur, &mut out);
                     effects.effect(&f, false)?;
                     fx.push(f);
                     recs.push(out.record.clone());
@@ -2283,10 +2282,9 @@ pub mod machine {
                             obj::parse_data_key(k).ok_or_else(|| ApiError::internal("bad key"))?;
                         let st = self.stored(&l, h, k)?;
                         let cur = self.overlay.get(&k[..]).or(st.as_ref());
-                        let mut out = obj::stamp(&key, cur, rev + outs.len() as u64, w)?;
-                        if !out.mutations.is_empty() {
+                        let (out, f) = effect(&key, k, cur, rev + outs.len() as u64, w)?;
+                        if let Some(f) = f {
                             charges.add(&key.tenant, cur, &out.record);
-                            let f = effect(k, cur, &mut out);
                             effects.effect(&f, true)?;
                             fx.push(f);
                             recs.push(out.record.clone());
@@ -2316,28 +2314,24 @@ pub mod machine {
         })
     }
 
-    /// `out`'s change of `key` (its mutations move into the effect), read on `cur`.
-    fn effect(key: &[u8], cur: Option<&Record>, out: &mut Outcome) -> Fx {
-        let mut new = None;
-        let muts = (std::mem::take(&mut out.mutations).into_iter())
-            .map(|m| match m {
-                // The record put is `Fx.new`: not logged twice.
-                Mutation::Put(k, v) if k == key => {
-                    new = Some(v);
-                    (3, k.into(), vec![].into())
-                }
-                Mutation::Put(k, v) => (0, k.into(), v.into()),
-                Mutation::Delete(k) => (1, k.into(), vec![].into()),
-                Mutation::Merge(k, v) => (2, k.into(), v.into()),
-            })
-            .collect();
-        Fx {
-            rev: out.record.rev,
-            key: key.to_vec(),
-            old: cur.map(|r| obj::encode_record(&slim(r, &out.record)).into()),
-            new: new.unwrap_or_else(|| obj::encode_record(&out.record)),
-            muts,
+    /// Stamp the reply and its log effect together. A repeated delete can keep
+    /// the current record, returning it without advancing the watch or overlay.
+    fn effect(
+        key: &obj::Key,
+        dk: &[u8],
+        cur: Option<&Record>,
+        rev: u64,
+        plan: Plan,
+    ) -> Result<(Outcome, Option<Fx>), ApiError> {
+        let keep = matches!(plan, Plan::Keep);
+        let mut out = obj::stamp(key, cur, rev, plan)?;
+        if keep {
+            return Ok((out, None));
         }
+        let muts = obj::effect_rows(key, dk, cur, &mut out.record);
+        let old = cur.map(|r| obj::encode_record(&slim(r, &out.record)).into());
+        let new = obj::encode_record(&out.record);
+        Ok((out, Some(Fx { rev, key: dk.to_vec(), old, new, muts })))
     }
 
     /// Recovery is per logical group. Even if siblings hold locks for the same

@@ -97,7 +97,7 @@ fn watch_effect_keeps_the_previous_wire_image() {
     use crate::node::machine::slim;
     let mut old = create(1).record;
     let live = create(2).record;
-    let deleted = tombstone(&key(), &old, 3).record;
+    let deleted = tombstone(&old, 3);
     for (metadata, expected) in [
         (
             json!({"name":"a", "namespace":"ns", "labels":{"z":"1","a/b":"2"}, "uid":"u"}),
@@ -129,20 +129,19 @@ fn orphan_cleanup_preserves_private_fleet_tombstone() {
     let mut gc = su();
     gc.ident.user = "system:tenon-tenant-controller".into();
     let delete = Op::Delete { key: key.clone(), uid: None, rv: None };
-    let out = evaluate(&delete, &gc, Some(&live), 2, "t").unwrap();
+    let mut out = evaluate(&delete, &gc, Some(&live), 2, "t").unwrap();
+    assert_eq!(out.object(), live.object().unwrap());
     // Both local and fleet index rows must point to the tenant's own data row.
-    let Mutation::Put(dk, data) = out.mutations.last().unwrap() else { panic!() };
-    assert_eq!(*dk, key.data());
-    let entry = index_entry(&out.record, dk);
+    let dk = key.data();
+    let rows = effect_rows(&key, &dk, Some(&live), &mut out.record);
+    let entry = ByteBuf::from(index_entry(&out.record, &dk));
     for typ in [key.storage_type(), scoped(&key.typ(), ALL_TENANTS)] {
         let row = type_index_key(&typ, 2);
-        let points_here =
-            |m: &Mutation| matches!(m, Mutation::Put(k, v) if k == &row && v == &entry);
-        assert!(out.mutations.iter().any(points_here));
+        assert!(rows.contains(&(0, row.into(), entry.clone())));
     }
-    let deleted = decode_record(data).unwrap();
-    assert!(deleted.is_tombstone());
-    assert_eq!(deleted.access, TenantAccess::PlatformOnly);
+    assert!(rows.contains(&(3, dk.into(), ByteBuf::new())));
+    assert!(out.record.is_tombstone());
+    assert_eq!(out.record.access, TenantAccess::PlatformOnly);
 }
 
 #[test]
@@ -198,8 +197,7 @@ fn merge_rejects_patch_with_mismatched_base_rev() {
 #[test]
 fn merge_keeps_base_when_patch_operand_is_stale() {
     let o = create(1);
-    let t = tombstone(&key(), &o.record, 5);
-    let base = encode_record(&t.record);
+    let base = encode_record(&tombstone(&o.record, 5));
     let stale = patch_record(4, 1);
     let out = merge(&key().data(), Some(&base), &[&encode_record(&stale)]);
     let r = decode_record(&out).unwrap();
@@ -212,9 +210,9 @@ fn merge_keeps_base_when_patch_operand_is_stale() {
 #[should_panic(expected = "merge patch has no full base object")]
 fn merge_newer_patch_onto_objectless_base_panics() {
     let o = create(1);
-    let t = tombstone(&key(), &o.record, 5);
+    let t = tombstone(&o.record, 5);
     let newer = patch_record(6, 1);
-    merge(&key().data(), Some(&encode_record(&t.record)), &[&encode_record(&newer)]);
+    merge(&key().data(), Some(&encode_record(&t)), &[&encode_record(&newer)]);
 }
 
 #[test]
@@ -375,41 +373,13 @@ fn full_record_decode_matches_serde() {
 }
 
 #[test]
-fn merge_keeps_create_rev_and_folds_chain() {
+fn merge_keeps_create_rev() {
     let o = create(1);
     let mut op = o.record.clone();
     op.rev = 2;
     op.create_rev = 99;
     let folded = merge(&key().data(), Some(&encode_record(&o.record)), &[&encode_record(&op)]);
     assert_eq!(decode_record(&folded).unwrap().create_rev, 1);
-    // The merge-chain counter advances by one per folded operand.
-    let mut base_obj = o.object().clone();
-    base_obj["spec"]["s"] = json!("x".repeat(MIN_PATCH_SIZE));
-    let old = Record {
-        access: Default::default(),
-        rev: 2,
-        create_rev: 1,
-        pairs: vec![],
-        data: Data::Full(Obj::new(base_obj.clone())),
-        chain: 0,
-        since: 0,
-    };
-    let mut next_obj = base_obj;
-    next_obj["spec"]["n"] = json!(3);
-    let mut new = Record {
-        access: Default::default(),
-        rev: 3,
-        create_rev: 1,
-        pairs: vec![],
-        data: Data::Full(Obj::new(next_obj)),
-        chain: 0,
-        since: 0,
-    };
-    match data_mutation(key().data(), Some(&old), &mut new) {
-        Mutation::Merge(_, op) => assert_eq!(decode_record(&op).unwrap().chain, 1),
-        Mutation::Put(..) => panic!("small update should fold"),
-        Mutation::Delete(_) => panic!("unexpected delete"),
-    }
 }
 
 #[test]
@@ -417,19 +387,22 @@ fn pending_updates_bound_merge_chains_like_replay() {
     let mut obj = create(1).object().clone();
     obj["spec"]["s"] = json!("x".repeat(MIN_PATCH_SIZE));
     let key = Key { tenant: "tenant".into(), ..key() };
+    let dk = key.data();
     let access = TenantAccess::PlatformOnly;
-    let mut pending = finish(&key, None, 1, 1, obj, access).unwrap().record;
+    let mut pending = finish(&key, None, 1, 1, obj, access).unwrap();
     let mut stored = encode_record(&pending);
     for i in 1..=MAX_CHAIN + 2 {
         let mut obj = pending.object().unwrap().clone();
         obj["spec"]["n"] = json!(i);
-        let out = finish(&key, Some(&pending), 1 + u64::from(i), 1, obj, access).unwrap();
-        stored = match out.mutations.last().unwrap() {
-            Mutation::Merge(k, op) if i != MAX_CHAIN + 1 => merge(k, Some(&stored), &[op]),
-            Mutation::Put(_, full) if i == MAX_CHAIN + 1 => full.clone(),
+        let mut new = finish(&key, Some(&pending), 1 + u64::from(i), 1, obj, access).unwrap();
+        let rows = effect_rows(&key, &dk, Some(&pending), &mut new);
+        assert_eq!(new.chain, i % (MAX_CHAIN + 1));
+        stored = match rows.last().unwrap() {
+            (2, k, op) if i != MAX_CHAIN + 1 => merge(k, Some(&stored), &[op]),
+            (3, _, v) if i == MAX_CHAIN + 1 && v.is_empty() => encode_record(&new),
             _ => panic!("unexpected data mutation at update {i}"),
         };
-        pending = out.record;
+        pending = new;
         assert!(stored == encode_record(&pending), "replay diverged at update {i}");
     }
 }

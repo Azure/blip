@@ -896,7 +896,7 @@ pub struct Record {
     #[serde(default)]
     pub pairs: Vec<String>,
     pub data: Data,
-    /// Merge operands folded since the last full write (`data_mutation` caps it).
+    /// Merge operands folded since the last full write (`merge_operand` caps it).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub chain: u32,
     /// Since this revision the key has had no labels but `pairs`, and none before the object was
@@ -1126,7 +1126,7 @@ fn decode_full(row: &[u8], keep_pairs: bool) -> Option<FullRecord<'_>> {
 
 /// Store merge hook: fold stored RFC 6902 patch operands onto the base record.
 /// A patch that cannot be folded is corruption: never fall back to the old value (that would hide
-/// a lost update). The leader verifies every patch it stores (`data_mutation`); anything that fails
+/// a lost update). The leader verifies every patch it stores (`merge_operand`); anything that fails
 /// here means the log/SST chain is damaged.
 pub fn merge(key: &[u8], base: Option<&[u8]>, operands: &[&[u8]]) -> Vec<u8> {
     let corrupt = |why: String| -> ! {
@@ -1265,13 +1265,12 @@ impl Op {
     }
 }
 
-/// The new record, the object returned to the client, and the KV writes that commit it.
+/// A write's reply, local or forwarded.
 #[derive(Debug)]
 pub struct Outcome {
     pub record: Record,
     /// The object returned when it is not the record's own (a delete's tombstone has none).
     pub object: Option<Value>,
-    pub mutations: Vec<Mutation>,
 }
 
 impl Outcome {
@@ -1499,8 +1498,7 @@ impl Ctx {
     }
 }
 
-/// Evaluate `op` against the current record. Pure: the caller applies `mutations` (and the index
-/// changes, which are only checked here).
+/// Evaluate a dry run, including index checks, without building log effects.
 pub fn evaluate(
     op: &Op,
     ctx: &Ctx,
@@ -1526,22 +1524,24 @@ pub enum Plan {
     Index(Vec<Chg>, bool),
 }
 
-/// `p` at `rev` on the current record `cur`: the new record and its mutations.
+/// The reply to `p` at `rev` on the current record `cur`.
 pub fn stamp(key: &Key, cur: Option<&Record>, rev: u64, p: Plan) -> Result<Outcome, ApiError> {
     let cur1 = || cur.ok_or_else(|| ApiError::internal("no record"));
-    match p {
-        Plan::Put(obj, cr, access) => finish(key, cur, rev, cr.unwrap_or(rev), obj, access),
-        Plan::Delete(obj) => {
-            let mut out = tombstone(key, cur1()?, rev);
-            if let Some(mut o) = obj {
+    let record = match p {
+        Plan::Put(obj, cr, access) => finish(key, cur, rev, cr.unwrap_or(rev), obj, access)?,
+        Plan::Delete(mut object) => {
+            let cur = cur1()?;
+            if let Some(o) = &mut object {
                 o["metadata"]["resourceVersion"] = json!(rev.to_string());
-                out.object = Some(o);
+            } else {
+                object = cur.object().cloned();
             }
-            Ok(out)
+            return Ok(Outcome { record: tombstone(cur, rev), object });
         }
-        Plan::Keep => Ok(Outcome { record: cur1()?.clone(), object: None, mutations: Vec::new() }),
-        Plan::Index(..) => Err(ApiError::internal("not a write")),
-    }
+        Plan::Keep => cur1()?.clone(),
+        Plan::Index(..) => return Err(ApiError::internal("not a write")),
+    };
+    Ok(Outcome { record, object: None })
 }
 
 /// Elements an array insert/remove at `path` shifts in `doc`; 0 for other paths.
@@ -1916,7 +1916,7 @@ fn prepare_update(mut obj: Value, key: &Key, old: &Value) -> Result<Value, ApiEr
     Ok(obj)
 }
 
-/// Stamp `rev`, validate, and produce the record plus its index and data mutations.
+/// Stamp `rev`, validate, and produce the full record.
 fn finish(
     key: &Key,
     old: Option<&Record>,
@@ -1924,7 +1924,7 @@ fn finish(
     create_rev: u64,
     mut obj: Value,
     access: TenantAccess,
-) -> Result<Outcome, ApiError> {
+) -> Result<Record, ApiError> {
     obj["metadata"]["resourceVersion"] = Value::String(rev.to_string());
     // serde_json parses at most 127 nested containers; deeper objects would not decode as records.
     if depth(&obj) > MAX_DEPTH {
@@ -1973,45 +1973,50 @@ fn finish(
         Some(_) => rev,
         None => 1,
     };
-    let mut record =
-        Record { access, rev, create_rev, pairs, data: Data::Full(stored), chain: 0, since };
-    let mutations = mutations(key, old, &mut record);
-    Ok(Outcome { record, object: None, mutations })
+    Ok(Record { access, rev, create_rev, pairs, data: Data::Full(stored), chain: 0, since })
 }
 
-fn tombstone(key: &Key, cur: &Record, rev: u64) -> Outcome {
-    let mut record =
-        Record { rev, pairs: cur.pairs.clone(), data: Data::Tombstone, chain: 0, ..*cur };
-    let mutations = mutations(key, Some(cur), &mut record);
-    Outcome { record, object: cur.object().cloned(), mutations }
+fn tombstone(cur: &Record, rev: u64) -> Record {
+    Record { rev, pairs: cur.pairs.clone(), data: Data::Tombstone, chain: 0, ..*cur }
 }
 
-/// Move the type and shard entries from `old.rev` to `new.rev`, then write the data row.
-/// Build the scoped type and data key once for all of them, including any fleet entries.
-fn mutations(key: &Key, old: Option<&Record>, new: &mut Record) -> Vec<Mutation> {
-    let typ = key.storage_type();
-    let dk = data_key(&typ, &key.ns, &key.name);
-    let mut out = Vec::with_capacity(5); // two deletes, two puts and the data row on update
+/// Move the type and shard entries, then write the data row in `Fx` format. Choose
+/// the operand before encoding `Fx.new` so the pending and replayed chains agree.
+pub(crate) fn effect_rows(
+    key: &Key,
+    dk: &[u8],
+    old: Option<&Record>,
+    new: &mut Record,
+) -> Vec<(u8, ByteBuf, ByteBuf)> {
+    let fleet = new.access.managed() && !key.tenant.is_empty();
+    let mut out = Vec::with_capacity(if fleet { 9 } else { 5 });
     let mut index = |typ: String| {
         if let Some(o) = old {
-            out.push(Mutation::Delete(type_index_key(&typ, o.rev)));
+            out.push((1, type_index_key(&typ, o.rev).into(), ByteBuf::new()));
         }
-        let v = index_entry(new, &dk);
+        let v = ByteBuf::from(index_entry(new, dk));
         if key.group != BUILTIN_GROUP {
             let at = |r: &Record| with_rev(shard_prefix(&typ, record_shard(r)), r.rev);
             // An object created again in another shard keeps its deletion among the old shard's rows
             // (until compacted): their watches must hear of it.
-            let moved = |o: &&Record| o.is_tombstone() && record_shard(o) != record_shard(new);
-            out.extend(old.filter(|o| !moved(o)).map(|o| Mutation::Delete(at(o))));
-            out.push(Mutation::Put(at(new), v.clone()));
+            if let Some(o) =
+                old.filter(|o| !o.is_tombstone() || record_shard(o) == record_shard(new))
+            {
+                out.push((1, at(o).into(), ByteBuf::new()));
+            }
+            out.push((0, at(new).into(), v.clone()));
         }
-        out.push(Mutation::Put(type_index_key(&typ, new.rev), v));
+        out.push((0, type_index_key(&typ, new.rev).into(), v));
     };
-    index(typ);
-    if new.access.managed() && !key.tenant.is_empty() {
+    index(key.storage_type());
+    if fleet {
         index(scoped(&key.typ(), ALL_TENANTS));
     }
-    out.push(data_mutation(dk, old, new));
+    let dk = ByteBuf::from(dk);
+    out.push(match merge_operand(old, new) {
+        Some(op) => (2, dk, op),
+        None => (3, dk, ByteBuf::new()), // put Fx.new without logging it twice
+    });
     out
 }
 
@@ -2021,31 +2026,28 @@ const MAX_CHAIN: u32 = 16;
 /// (measured at 8 KiB; at 64 KiB the merge operand wins): small updates are stored in full.
 const MIN_PATCH_SIZE: usize = 16 << 10;
 
-/// Store a small diff as a merge operand when it is much smaller than the object, else a Put.
-fn data_mutation(dk: Vec<u8>, old: Option<&Record>, new: &mut Record) -> Mutation {
-    // Bounded chains keep reads (which fold every operand) cheap between compactions.
-    if let (Some(old), Some(a), Some(b)) = (old, old.and_then(Record::object), new.object())
-        && old.chain < MAX_CHAIN
-        && new.raw().is_some_and(|o| o.raw().len() >= MIN_PATCH_SIZE)
-    {
-        let ops = json_patch::diff(a, b);
-        let diff_len = serde_json::to_vec(&ops).map_or(usize::MAX, |v| v.len());
-        let obj_len = new.raw().map_or(0, |o| o.raw().len());
-        // Verify now, while both the base and the evaluated object are in hand. A diff that does
-        // not reproduce the result must never be stored (merge would panic later on a read).
-        let reproduces = || {
-            let mut folded = a.clone();
-            json_patch::patch(&mut folded, &ops).is_ok() && &folded == b
-        };
-        if diff_len < obj_len / 4 && reproduces() {
-            // Pending writes use the evaluated record as their base before the LSM folds it.
-            new.chain = old.chain + 1;
-            let data = Data::Patch { base_rev: old.rev, ops };
-            let op = Record { data, pairs: new.pairs.clone(), ..*new };
-            return Mutation::Merge(dk, encode_record(&op));
-        }
+/// Use a verified diff only when it is much smaller than the full object.
+fn merge_operand(old: Option<&Record>, new: &mut Record) -> Option<ByteBuf> {
+    let old = old?;
+    let obj = new.raw()?;
+    if old.chain >= MAX_CHAIN || obj.raw().len() < MIN_PATCH_SIZE {
+        return None;
     }
-    Mutation::Put(dk, encode_record(new))
+    let (a, b) = (old.object()?, obj.get());
+    let ops = json_patch::diff(a, b);
+    if serde_json::to_vec(&ops).ok()?.len() >= obj.raw().len() / 4 {
+        return None;
+    }
+    // A diff that does not reproduce the result would panic later on a read.
+    let mut folded = a.clone();
+    json_patch::patch(&mut folded, &ops).ok()?;
+    if &folded != b {
+        return None;
+    }
+    new.chain = old.chain + 1;
+    let data = Data::Patch { base_rev: old.rev, ops };
+    let op = Record { data, pairs: new.pairs.clone(), ..*new };
+    Some(encode_record(&op).into())
 }
 
 pub fn label_pairs(obj: &Value) -> Vec<String> {

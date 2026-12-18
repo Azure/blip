@@ -2674,12 +2674,8 @@ fn renamed(e: ApiError, ix: &[Vec<usize>; 2]) -> ApiError {
 /// A forwarded write's or transaction's `Frame::Reply`: an object is sent only for a tombstone
 /// (else it is the record's own).
 fn reply(outs: Vec<Outcome>) -> Vec<u8> {
-    let o = |o: Outcome| {
-        let x = o.record.is_tombstone().then(|| o.object().clone());
-        (o.record, x)
-    };
     let mut b = vec![];
-    let v: Vec<_> = outs.into_iter().map(o).collect();
+    let v: Vec<_> = outs.into_iter().map(|o| (o.record, o.object)).collect();
     ciborium::ser::into_writer(&v, &mut b).expect("CBOR");
     b
 }
@@ -2690,8 +2686,7 @@ fn outcomes(f: Frame) -> Result<Vec<Outcome>, ApiError> {
     };
     let v: Vec<(Record, Option<_>)> =
         ciborium::de::from_reader(&result?[..]).map_err(|e| ApiError::internal(e.to_string()))?;
-    let o = |(record, object)| Outcome { record, object, mutations: vec![] };
-    Ok(v.into_iter().map(o).collect())
+    Ok(v.into_iter().map(|(record, object)| Outcome { record, object }).collect())
 }
 
 fn stopped() -> ApiError {

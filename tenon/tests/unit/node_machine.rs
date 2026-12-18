@@ -241,6 +241,40 @@ fn admission_counts_the_whole_encoded_batch_but_replay_has_no_admission_limit() 
 }
 
 #[test]
+fn repeated_delete_keeps_its_reply_slot_while_finalizing_logs_a_tombstone() {
+    let mut m = machine(MAX_EFFECT_BYTES);
+    let held = |name| {
+        let object = json!({"metadata":{"finalizers":["hold"]}});
+        write(Op::Create { key: key(name), object })
+    };
+    stage(&mut m, 1, Step::One, vec![held("a"), held("b")]);
+    stage(&mut m, 3, Step::One, vec![delete("a"), delete("b")]);
+    let patch = json!({"metadata":{"finalizers":[]}});
+    let release = write(Op::PatchMerge { key: key("b"), patch });
+    let items = vec![delete("a"), release];
+    let (data, outs) = m.eval(&MOp::Txn { step: Step::One, items }, 5);
+    let data = data.unwrap();
+    let (_, fx, _) = view(&data);
+    assert_eq!(fx.len(), 1);
+    assert_eq!(fx[0].rev, 6);
+    let old = obj::decode_record(fx[0].old.unwrap()).unwrap();
+    assert_eq!(old.object().unwrap()["metadata"]["finalizers"], json!(["hold"]));
+    m.apply(5, &data);
+    assert_eq!(m.overlay[&key("a").data()].rev, 3);
+    assert!(m.overlay[&key("b").data()].is_tombstone());
+
+    let result = outs.map(crate::node::reply);
+    let reply = crate::repl::host::Frame::Reply { id: 1, result };
+    let outs = crate::node::outcomes(reply).unwrap();
+    assert_eq!(outs.len(), 2);
+    assert_eq!(outs[0].object(), m.overlay[&key("a").data()].object().unwrap());
+    assert!(outs[1].record.is_tombstone());
+    let meta = &outs[1].object()["metadata"];
+    assert_eq!(meta["resourceVersion"], "6");
+    assert!(meta.get("finalizers").is_none());
+}
+
+#[test]
 fn finish_can_store_the_full_record_when_a_merge_would_exceed_the_bound() {
     let mut m = machine(24_000);
     stage(&mut m, 1, Step::One, vec![create("a", 20_000)]);
