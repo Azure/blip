@@ -64,13 +64,13 @@ end
 function recommend(pool, cp, o, history, recovered)
   local spec, prev = pool.spec, (pool.status or {}).autoscaling or {}
   local p, role, r = spec.autoscaling, spec.role, spec.replicas
-  local tuning, offset = settings[role], role == "mortise" and 3 or 0
+  local tuning = settings[role]
   local stamp, invalid = capacity_policy(pool, cp.spec)
   local target = p.targetUtilization or 0.70
   local rec = {policy = stamp, replicas = r, ready = false, tracking = false, reason = invalid or "Incomplete", since = o.at}
   o.target, o.provisioningP90Seconds = target, horizon(history.durations)
   o.demand, o.mean, o.trend, o.integral, o.forecast, o.runway = 0, 0, 0, 0, 0, -1
-  if invalid or o.coverage ~= 1 or o.ready ~= r or (pool.status or {}).phase ~= "Ready" then return rec end
+  if invalid or o.coverage ~= 1 or o.ready < r then return rec end
   local old, last = prev.recommendation or {}, prev.observation
   if old.policy ~= stamp then last = nil end
   if last and (last.coverage ~= 1 or last.ready ~= r or o.at - last.at > 35 or o.at <= last.at
@@ -79,13 +79,11 @@ function recommend(pool, cp, o, history, recovered)
   if not prev.observation and recovered and recovered.policy == stamp and recovered.observation
       and recovered.observation.coverage == 1 and recovered.reason ~= "Incomplete" and recovered.reason ~= "Stale"
       and o.at > recovered.at and o.at - recovered.at <= 35 then last = recovered.observation end
-  local active = not cp.spec.paused and not cp.status.targetRelease and cp.spec.release == cp.status.currentRelease
-      and (cp.status.phase == "Ready" or (cp.status.phase == "Check" or cp.status.phase == "Reconciling")
-        and not cp.status.recovery and not cp.status.parallel and not cp.status.pending)
-  local n = r + offset
+  local active = not cp.spec.paused and cp.status.phase ~= "Blocked"
+  local n = r
   local want = predict(o, last, n, target, active and r < p.maxReplicas and not p.observeOnly)
   local need, reason = pressure(role, o, last, n, want, target)
-  local desired = math.min(p.maxReplicas, math.max(p.minReplicas, need - offset))
+  local desired = math.min(p.maxReplicas, math.max(p.minReplicas, need))
   if r < p.minReplicas then reason = "BelowMinimum"
   elseif r > p.maxReplicas then
     if need >= n then rec.reason = "AboveMaximum"; return rec end
@@ -94,7 +92,9 @@ function recommend(pool, cp, o, history, recovered)
   elseif desired == r and need < n then reason = "AtMinimum" end
   rec.reason, rec.replicas = reason, math.min(r + tuning.step, math.max(r - 1, desired))
   if desired == r then return rec end
-  if not active then rec.reason = "RolloutBusy"; return rec end
+  if not active or desired < r and (pool.status.phase ~= "Ready" or cp.status.phase ~= "Ready") then
+    rec.reason = "RolloutBusy"; return rec
+  end
   if desired < r and not history.continuous then rec.reason = "HistoryGap"; return rec end
   local growing = desired > r
   if last and last == prev.observation and old.tracking and (old.replicas - r) * (desired - r) > 0 then

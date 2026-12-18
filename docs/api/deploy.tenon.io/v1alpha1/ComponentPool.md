@@ -2,14 +2,14 @@
 
 [API reference](../../README.md) · [Requests and metadata](../../requests.md)
 
-# AzureVMPool
+# ComponentPool
 
-Desired Azure capacity. One pool per role. Deleting a worker pool drains its slots. The Tenon pool is permanent.
+Desired capacity and replacement policy for one component.
 
-- **API version:** `azure.tenon.io/v1alpha1`
+- **API version:** `deploy.tenon.io/v1alpha1`
 - **Scope:** Cluster
-- **Collection:** `/apis/azure.tenon.io/v1alpha1/azurevmpools`
-- **Object:** `/apis/azure.tenon.io/v1alpha1/azurevmpools/{name}`
+- **Collection:** `/apis/deploy.tenon.io/v1alpha1/componentpools`
+- **Object:** `/apis/deploy.tenon.io/v1alpha1/componentpools/{name}`
 - **Access:** Platform only. Tenant credentials cannot access these objects.
 - **Immutable after creation:** `spec.role`
 
@@ -18,8 +18,8 @@ Desired Azure capacity. One pool per role. Deleting a worker pool drains its slo
 ## Example
 
 ```yaml
-apiVersion: azure.tenon.io/v1alpha1
-kind: AzureVMPool
+apiVersion: deploy.tenon.io/v1alpha1
+kind: ComponentPool
 metadata:
   name: tenon
 spec:
@@ -46,12 +46,15 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `role` | string | **Required.** Storage and API nodes, additional controller managers, or compute hosts. Allowed: `tenon`, `mortise`, `blip`. |
-| `replicas` | integer | **Required.** Desired VM count. Tenon includes the three permanent seeds and requires at least three. Range: 0–1,000. |
+| `role` | string | **Required.** Allowed: `tenon`, `mortise`, `blip`. |
+| `replicas` | integer | **Required.** Desired total serving instances Range: 0–1,000. |
+| `maxSurge` | integer | Range: 1–16. |
+| `maxUnavailable` | integer | Allowed: `0`. |
+| `minReadySeconds` | integer | Range: 2–600. |
 | [`autoscaling`](#specautoscaling) | object | Opt into Mortise capacity management. Remove to retain the current desired count under manual control. |
-| `osDisk` | string | Clean ephemeral OS and service storage on local NVMe. Omitted on legacy managed pools. Allowed: `LocalNVMe`. |
-| `size` | string | **Required.** Azure SKU. Changes roll through the pool one slot at a time. Maximum length: 64. Pattern: `^Standard_[A-Z][A-Za-z]*[0-9][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*$`. |
-| `zones` | string[] | Ordered distinct availability zones for workers. Defaults to 1, 2, 3. The three seeds stay in their original zones. Items: 1–3. Allowed items: `1`, `2`, `3`. |
+| `osDisk` | string | Clean ephemeral OS and service storage on local NVMe. Allowed: `LocalNVMe`. |
+| `size` | string | **Required.** Azure SKU. Changes trigger replacement subject to the pool surge limit. Maximum length: 64. Pattern: `^Standard_[A-Z][A-Za-z]*[0-9][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*$`. |
+| `zones` | string[] | Ordered availability zones. Tenon and Blip require all three failure domains. Items: 1–3. Allowed items: `1`, `2`, `3`. |
 
 ### `spec.autoscaling`
 
@@ -67,6 +70,8 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 | Field | Type | Description |
 | --- | --- | --- |
 | `phase` | string | Current pool reconciliation phase. |
+| `restore` | free-form object |  |
+| `declinedUID` | string |  |
 | `replicas` | integer | Number of owned slots. |
 | `readyReplicas` | integer | Slots through the recovery barrier. |
 | `updatedReplicas` | integer | Ready slots at the requested size, zone, storage and monitoring configuration. |

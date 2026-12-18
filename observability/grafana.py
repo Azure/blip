@@ -118,7 +118,7 @@ def verify(config, deployment, minutes, workload=False, local=False, kubeconfig=
         def items(resource):
             return json.loads(subprocess.check_output(['kubectl', '--kubeconfig', str(kubeconfig), 'get', resource,
                                                        '-o', 'json', '--request-timeout=30s']))['items']
-        pools = items('azurevmpools')
+        pools = items('componentpools')
         for field in ('desired', 'ready', 'updated'):
             expected = {p['spec']['role']: p['spec']['replicas'] if field == 'desired'
                         else p.get('status', {}).get(field + 'Replicas', 0) for p in pools}

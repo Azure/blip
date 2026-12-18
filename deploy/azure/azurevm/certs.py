@@ -11,9 +11,9 @@ from cryptography.hazmat.primitives.asymmetric import ec, padding
 
 
 CA_NAMES = {'server': 'Tenon API serving CA', 'peer': 'Tenon peer CA', 'client': 'Tenon API client CA',
-            'edge': 'Tenon extension CA', 'worker': 'Blip worker CA'}
+            'edge': 'Tenon extension CA', 'worker': 'Blip worker CA', 'service': 'Tenon service CA'}
 API_DNS = 'tenon-api.tenon.svc'
-# The three seeds have coordinator IDs 1..3. Node identities follow stable ordinals.
+# Voter IDs move independently of storage ordinals.
 PEER_CN = r'tenon:(?:coordinator:[1-3]|node:@(?:0|[1-9][0-9]{0,2}))'
 ENTRA_CN = r'entra:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 MORTISE_CN = r'mortise:mortise-(?:0|[1-9][0-9]{0,2}|100[0-2])'
@@ -25,9 +25,8 @@ def spki(key):
                                                    serialization.PublicFormat.SubjectPublicKeyInfo))
 
 
-def client(signer, root, cn, domain='client', previous=None):
-    key = (serialization.load_pem_private_key(previous['key'].encode(), None) if previous
-           else ec.generate_private_key(ec.SECP256R1()))
+def client(signer, root, cn, domain='client'):
+    key = ec.generate_private_key(ec.SECP256R1())
     csr = certs.CertificateSigningRequestBuilder().subject_name(certs.Name([])).sign(key, hashes.SHA256())
     return {
         'crt': issue(signer, root, domain, csr, [cn]).decode(),
@@ -36,28 +35,26 @@ def client(signer, root, cn, domain='client', previous=None):
     }
 
 
-def clients(signer, root, ordinal, controller_id, previous=None):
-    """Provision only the two service identities for this replica, never a CA key."""
-    previous = previous or {}
-    return {'azurevm': client(signer, root, 'entra:' + controller_id, previous=previous.get('azurevm')),
-            'mortise': client(signer, root, f'mortise:mortise-{ordinal}', previous=previous.get('mortise'))}
-
-
 def leaf_profile(domain, args):
-    if domain == 'server' and len(args) == 2:
+    if domain == 'server' and len(args) in (2, 5):
         names = [x509.GeneralName('dns_name', API_DNS), x509.GeneralName('dns_name', API_DNS + '.cluster.local')]
-        names += [x509.GeneralName('ip_address', str(ipaddress.ip_address(ip))) for ip in args]
+        names += [x509.GeneralName('ip_address', str(ipaddress.ip_address(ip))) for ip in args[:2]]
+        names += [x509.GeneralName('dns_name', host) for host in args[2:]]
         return API_DNS, ['server_auth'], names
     if domain in ('edge', 'worker') and len(args) == 2:
         names = [x509.GeneralName('ip_address', str(ipaddress.ip_address(ip))) for ip in args]
         return f'mortise-{domain}', ['server_auth'], names
     if len(args) == 1:
         cn = args[0]
+        if domain == 'service' and (cn == 'azurevm:executor' or re.fullmatch(MORTISE_CN, cn) or re.fullmatch(BLIP_CN, cn)):
+            return cn, ['client_auth'], []
         if domain == 'peer' and re.fullmatch(PEER_CN, cn):
             return cn, ['server_auth', 'client_auth'], [x509.GeneralName('dns_name', 'tenon')]
         if domain == 'client' and any(re.fullmatch(p, cn) for p in (MORTISE_CN, ENTRA_CN, BLIP_CN)):
             return cn, ['client_auth'], []
-        if (domain == 'edge' and cn == 'tenon') or (domain == 'worker' and re.fullmatch(BLIP_CN, cn)):
+        if domain == 'worker' and re.fullmatch(BLIP_CN, cn):
+            return cn, ['client_auth'], [x509.GeneralName('uniform_resource_identifier', 'urn:tenon:' + cn)]
+        if domain == 'edge' and cn == 'tenon':
             return cn, ['client_auth'], []
     raise ValueError(f'invalid {domain} certificate arguments')
 
@@ -79,7 +76,7 @@ def issue(vault, root, domain, csr=None, args=(), *, admin=False):
     if not ca:
         cn, usage, names = leaf_profile(domain, args)
         attrs = {'common_name': cn}
-        if domain == 'client' and re.fullmatch(MORTISE_CN, cn):
+        if domain in ('client', 'service') and re.fullmatch(MORTISE_CN, cn):
             # The base role and the installed Controllers bind the same group.
             attrs['organization_name'] = 'mortise'
         subject = x509.Name.build(attrs)
@@ -93,11 +90,7 @@ def issue(vault, root, domain, csr=None, args=(), *, admin=False):
         start, end = now, now + dt.timedelta(hours=1)
     else:
         start = now - dt.timedelta(minutes=5)
-        # Mortise pins the exact DER of each worker identity in its static
-        # listener configuration. This is a fabric trust anchor, not an API
-        # credential. Renewing the latter must not silently change the pin.
-        pin = domain == 'worker' and len(args) == 1
-        end = now + dt.timedelta(days=3650 if ca or pin else 90)
+        end = now + dt.timedelta(days=3650 if ca else 90)
     alg = {'algorithm': 'sha256_rsa'}
     tbs = x509.TbsCertificate({
         'version': 'v3', 'serial_number': certs.random_serial_number(), 'signature': alg,

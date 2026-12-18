@@ -96,6 +96,9 @@ class Blip:
         # The initial add-host pool predates the slot. A new slot may only
         # finish its own creation, including after a lost transaction reply.
         owner = m.get('annotations', {}).get(SLOT)
+        prior = req.get('restore')
+        if prior and m['uid'] == prior['blip']['pool'] and owner in (None, prior['uid']):
+            return pool
         if owner != req['uid'] and (req['action'] == 'Enroll' or owner is not None):
             raise RuntimeError('unexpected Blip DiskPool owner')
         return pool
@@ -160,10 +163,10 @@ class Blip:
             self.conditional(base, 'bliphosts', meta, dict(resource='diskpools', verb='create', object=obj))
         else:
             disk = pool['metadata']
-            if req.get('osDisk') == node.LOCAL and req['action'] == 'Attach':
+            if req.get('restore'):
                 # A blank disk cannot reuse an established UID. The successor
                 # finalizes the old pool, then initializes a new one normally.
-                if disk['uid'] == req['resources']['blip']['pool']:
+                if disk['uid'] == req['restore']['blip']['pool']:
                     if not disk.get('deletionTimestamp'):
                         self.conditional(base, 'bliphosts', meta,
                                          dict(resource='diskpools', verb='delete', name=name, preconditions=preconditions(disk)))
@@ -181,26 +184,28 @@ class Blip:
         # repair may also be taking over an interrupted removal of this VM.
         base, meta = self.host(req['node'])
         mark = meta.get('annotations', {}).get(DRAIN)
-        if mark is None:
+        prior = req.get('restore')
+        if prior:
+            pin = prior['blip']
+            if (prior['name'] != req['node'] or base != pin['base'] or meta['uid'] != pin['host']
+                    or req['uid'] == prior['uid']):
+                raise RuntimeError('unexpected Blip replacement target')
+            if mark is None:
+                # A lost reply after uncordon requires proof of the new disk.
+                disk = self.pool(base, req)
+                if not disk or disk['metadata']['uid'] == pin['pool'] or not ready(disk):
+                    raise RuntimeError('missing replacement Blip DiskPool')
+                return self.mirrored(base)
+            ours = mark == f"azurevm/handoff/{prior['uid']}/{prior['vmID']}"
+        elif mark is None:
             return
-        if req['action'] == 'Attach':
-            ours = mark in (f"azurevm/{kind}/{req['uid']}/{req['vmID']}" for kind in ('remove', 'handoff'))
-        elif req['action'] == 'Enroll':
+        else:
             parts = mark.split('/')
             ours = (len(parts) == 4 and parts[:2] == ['azurevm', 'remove'] and parts[2] != req['uid']
                     and all(str(UUID(value)) == value for value in parts[2:]))
-        else:
-            raise ValueError('invalid Blip resume action')
         if not ours:
             raise RuntimeError('unexpected Blip drain owner')
-        if req.get('osDisk') == node.LOCAL and req['action'] == 'Attach':
-            pin = req['resources']['blip']
-            if base != pin['base'] or meta['uid'] != pin['host'] or not mark.startswith('azurevm/handoff/'):
-                raise RuntimeError('unexpected Blip replacement target')
-            return self.restore(base, meta, req)
-        if mark.startswith('azurevm/remove/'):
-            return self.restore(base, meta, req)
-        self.mark(base, meta, None)
+        return self.restore(base, meta, req)
 
     def empty(self, base, remove):
         # One infrastructure tenant per host. Include every namespace and
@@ -219,16 +224,13 @@ class Blip:
                 raise RuntimeError(f'waiting for Blip {kind} to drain')
 
     def drain(self, req, report, authorize, run, op, beat):
-        name, remove = req['node'], req.get('remove', False)
-        if type(remove) is not bool:
-            raise ValueError('invalid Blip removal request')
+        name, remove = req['node'], not req.get('replace')
         base, meta = self.host(name)
         mark = f"azurevm/{'remove' if remove else 'handoff'}/{req['uid']}/{req['vmID']}"
         owner = meta.get('annotations', {}).get(DRAIN)
         if owner is not None and owner != mark:
             raise RuntimeError('unexpected Blip drain owner')
-        local = req.get('osDisk') == node.LOCAL and not remove
-        pool = self.pool(base, req) if remove or local else None
+        pool = self.pool(base, req)
         disk = pool['metadata'] if pool else None
         # Persist the exact destination before any writes. A lost DELETE
         # response must never turn into permission to retire another pool.
@@ -238,9 +240,9 @@ class Blip:
             raise RuntimeError('Blip drain target changed')
         if not prior:
             if (not beat or base != '/tenants/' + beat['tenantUID'] + COMPUTE or beat.get('hostUID') != pin['host']
-                    or ((remove or local) and (not disk or beat.get('poolUID') != pin['pool']))):
+                    or not disk or beat.get('poolUID') != pin['pool']):
                 raise RuntimeError('Blip drain target differs from health projection')
-            if local:
+            if not remove:
                 self.mirrored(base)
             authorize(blip=pin)
         # Mortise grants an automatic withdrawal a bounded window. A claim can
@@ -251,7 +253,11 @@ class Blip:
                     or any(self.items(base + 'virtualmachineclaims'))
                     or any(self.items(base + 'sandboxattempts'))
                     or any((p.get('status') or {}).get('claimed') for p in self.items(base + 'virtualmachinepools'))
-                    or any((s.get('spec') or {}).get('striping') is None for s in self.items(base + 'snapshots'))):
+                    # The stripe controller evacuates projected mirrors only
+                    # after seeing our removal mark. The source is not movable.
+                    or any((s.get('spec') or {}).get('striping') is None
+                           or not s['metadata'].get('labels', {}).get('blip.tenon.io/stripe-uid')
+                           for s in self.items(base + 'snapshots'))):
                 if not report.get('declined'):
                     authorize(declined=True)
                 if owner:
@@ -271,7 +277,7 @@ class Blip:
             return fresh
 
         self.empty(base, remove)
-        if local:
+        if not remove:
             if not disk or disk.get('deletionTimestamp') or not ready(pool):
                 raise RuntimeError('expected healthy Blip DiskPool before replacement')
             # After a lost stop reply the departing shard can be offline.
@@ -295,5 +301,5 @@ class Blip:
         recheck()
         if remove and list(self.items(base + 'diskpools')):
             raise RuntimeError('Blip DiskPool appeared during stop')
-        if local:
+        if not remove:
             return pin

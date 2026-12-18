@@ -10,7 +10,7 @@ from azurevm import cloud, node
 RG = '/subscriptions/sub/resourceGroups/rg'
 COMPUTE = RG + '/providers/Microsoft.Compute/'
 NETWORK = RG + '/providers/Microsoft.Network/'
-CONFIG = dict(rg_id=RG, location='canadacentral', vault='cluster', ssh='ssh-ed25519 public',
+CONFIG = dict(dns='/zones/cluster.internal', rg_id=RG, location='canadacentral', vault='cluster', ssh='ssh-ed25519 public',
               replicas=3, identity_id='identity', storage_gib=40,
               image='Canonical:ubuntu-24_04-lts:server:latest', subnet=NETWORK + 'virtualNetworks/v/subnets/s',
               pool=NETWORK + 'loadBalancers/lb/backendAddressPools/nodes')
@@ -59,10 +59,10 @@ class ProvisionTest(unittest.TestCase):
             self.resources[disk] = {'managedBy': rid.upper(), 'properties': {'provisioningState': 'Succeeded'}}
 
     def ensure(self, ordinal=0):
-        return node.ensure_node(CONFIG, ordinal, 'Standard_D2s_v5', 'node-uid')
+        return node.ensure_node(dict(CONFIG, genesis=ordinal == 0), ordinal, 'Standard_D2s_v5', 'node-uid')
 
     def test_bootstrap_and_repeat(self):
-        def install(config, ordinal, run):
+        def install(config, ordinal, run, instance):
             self.assertEqual(ordinal, 0)
             self.grant.assert_not_called()
             self.assertNotIn('tenon-installed', self.resources[VM]['tags'])
@@ -114,13 +114,13 @@ class ProvisionTest(unittest.TestCase):
 
     def test_non_tenon_pools_keep_service_and_network_boundaries(self):
         cfg = dict(CONFIG, egress_pool='out', extension_pool='private', zone='2', storage_gib=48,
-                   hosts={'blip-0': {'pin': 'd' * 64}})
+                   capacity=1)
         with patch.object(node, 'install_service') as service:
             for slot in ('tenon-0', 'tenon-300', 'mortise-3', 'blip-0'):
                 node.ensure_node(cfg, slot, 'Standard_D8s_v5', slot)
             self.assertEqual([(c.args[1], c.args[2]) for c in service.call_args_list], [('mortise', 3), ('blip', 0)])
         self.assertEqual(self.install.call_count, 2)
-        for slot, pools in [('tenon-0', [cfg['pool'], 'out', 'private']), ('tenon-300', [cfg['pool'], 'out']),
+        for slot, pools in [('tenon-0', [cfg['pool'], 'out']), ('tenon-300', [cfg['pool'], 'out']),
                             ('mortise-3', ['out', 'private']), ('blip-0', ['out'])]:
             tags, vm, _, nic = node.resources(cfg, slot, slot)
             props = self.resources[nic]['properties']['ipConfigurations'][0]['properties']
@@ -133,7 +133,7 @@ class ProvisionTest(unittest.TestCase):
                 self.assertEqual(self.writes, [('PUT', nic)])
                 props = self.resources[nic]['properties']['ipConfigurations'][0]['properties']
                 self.assertEqual(props['loadBalancerBackendAddressPools'], [{'id': 'out'}])
-            self.assertEqual(node.has_identity(cfg, self.resources[vm]), slot == 'tenon-0')
+            self.assertEqual(node.has_identity(cfg, self.resources[vm]), slot == 'mortise-3')
             self.assertEqual(self.resources[vm]['zones'], ['2'])
             disk = self.resources[vm]['properties']['storageProfile']['osDisk']
             if slot == 'mortise-3':
@@ -144,7 +144,7 @@ class ProvisionTest(unittest.TestCase):
                 self.assertEqual(disk['managedDisk']['storageAccountType'], 'Premium_LRS')
                 self.assertEqual(disk['diskSizeGB'], 256)
                 self.assertEqual(disk['caching'], 'ReadOnly')
-        self.assertEqual(len({node.private_ip(f'{r}-{i + first}') for r, first in [('tenon', 0), ('mortise', 3), ('blip', 0)]
+        self.assertEqual(len({node.private_ip(f'{r}-{i}') for r in ('tenon', 'mortise', 'blip')
                               for i in range(1000)}), 3000)
         self.writes.clear()
         with self.assertRaisesRegex(RuntimeError, 'not enrolled'):
@@ -157,7 +157,7 @@ class ProvisionTest(unittest.TestCase):
                 ('Standard_D48s_v5', 4063, 'Premium_LRS', 4095),
                 ('Standard_D48_v5', 128, 'StandardSSD_LRS', 160)]):
             slot = f'blip-{n}'
-            cfg = dict(CONFIG, storage_gib=pool, hosts={slot: {}})
+            cfg = dict(CONFIG, storage_gib=pool, capacity=3)
             with patch.object(node, 'install_service') as install:
                 node.ensure_node(cfg, slot, size, slot)
                 self.assertEqual(install.call_args.args[0]['storage_gib'], pool)
@@ -194,7 +194,7 @@ class ProvisionTest(unittest.TestCase):
         self.assertEqual(self.writes, [('PATCH', DISK), ('PATCH', VM)])
 
     def test_replaced_during_install(self):
-        def replace(config, ordinal, run):
+        def replace(config, ordinal, run, instance):
             self.resources[VM]['properties']['vmId'] = 'replacement'
 
         self.install.side_effect = replace

@@ -8,14 +8,14 @@ from . import node
 
 UNITS = {'node': 'tenon-node', 'coordinator': 'tenon-coordinator', 'mortise': 'mortise',
          'azurevm': 'azurevm', 'blip': 'blip'}
-SEEDS = ('tenon-0', 'tenon-1', 'tenon-2')
 
 
-def components(name):
-    if name in SEEDS:
+def components(name, temporary=False, voter=False):
+    if temporary:
         return ('mortise', 'azurevm', 'node', 'coordinator')
-    role = name.partition('-')[0]
-    return ('node' if role == 'tenon' else role,)
+    if voter:
+        return ('node', 'coordinator')
+    return {'tenon': ('node',), 'mortise': ('mortise', 'azurevm'), 'blip': ('blip',)}[node.slot_id(name)[0]]
 
 
 def artifact(component):
@@ -50,10 +50,10 @@ running() {{
 '''
 
 
-def observe(name):
+def observe(name, temporary=False):
     leaves = []
     script = ''
-    for component in components(name):
+    for component in components(name, temporary):
         unit = UNITS[component]
         script += f'systemctl is-active --quiet {unit}\nsha=$(running {unit})\necho {component} "$sha"\n'
         if component == 'node':
@@ -73,22 +73,14 @@ echo expires "$expires"
 ''' + script
 
 
-def parse(output, name):
-    keys = set(components(name))
+def parse(output, name, temporary=False):
+    keys = set(components(name, temporary))
     rows = output.splitlines()[-len(keys)-1:]
     label, expires = rows[0].split()
     digests = {key: node.digest(value) for key, value in (line.split() for line in rows[1:])}
     if label != 'expires' or digests.keys() != keys:
         raise RuntimeError('incomplete guest inventory')
     return digests, int(expires)
-
-
-def stage(config, name):
-    script = node.binary(config, name.partition('-')[0])
-    if name in SEEDS:
-        script += node.binary(config, 'mortise') + node.binary(config, 'azurevm')
-        script += node.extract_controller(config['azurevm_sha'])
-    return script
 
 
 def storage_id(ordinal):
@@ -106,60 +98,22 @@ echo "$id"
 '''
 
 
-def activate(component, old, new, op):
-    unit = UNITS[component]
-    binary = artifact(component)
-    script = f'''echo '{node.digest(new)}  releases/{new}/{binary}' | sha256sum --check --status
-before=$(running {unit} || true)
-[[ -z "$before" || "$before" = {node.digest(old)} || "$before" = {new} ]]
-'''
-    if component == 'azurevm':
-        # The helper owns pending across power loss and restores the old bundle
-        # if its replacement can't acknowledge a successful Tenon heartbeat.
-        return script + f'''if [ "$before" != {new} ] && [ ! -f pending ] && [ ! -e failed-{op} ]; then
-    echo '{op} {old} {new}' > pending.tmp
-    mv pending.tmp pending
-fi
-if [ -f pending ]; then systemctl start azurevm-activate; fi
-test ! -f pending
-if [ -e failed-{op} ]; then echo 'restored {op}'; fi
-'''
-    return script + node.link(unit, new) + f'''if [ "$before" != {new} ]; then
-    systemctl restart {unit}
-fi
-'''
+def services(name, temporary=False):
+    return [UNITS[c] for c in components(name, temporary) if c != 'coordinator']
 
 
-def services(name):
-    return [UNITS[c] for c in components(name)]
-
-
-def renew(config, name, op, run):
-    # Reuse the guest's private keys. Install complete leaves with rename, and
-    # journal a successful reload so replaying the operation can't restart
-    # services again after Azure lost the result.
-    role, _, ordinal = name.partition('-')
-    leaves = {}
-    if role == 'tenon':
-        leaves['tenon/server'] = ('server', [config['public_ip'], node.private_ip(name)])
-        leaves['tenon/node'] = ('peer', ['tenon:node:@' + ordinal])
-        if name in SEEDS:
-            leaves['tenon/coordinator'] = ('peer', [f'tenon:coordinator:{int(ordinal) + 1}'])
-            leaves['azurevm/client'] = ('client', ['entra:' + config['controller_id']])
-            leaves['mortise/client'] = ('client', ['mortise:mortise-' + ordinal])
-    else:
-        leaves[role + '/client'] = ('client', [role + ':' + name])
-    files = node.certificates(config, leaves, run)
-    stage = {path + '.new': data for path, data in files.items()}
-    return f'''if ! grep -Fxq {op} renewed 2>/dev/null; then
-{node.unpack(stage, run)}for leaf in {' '.join(leaves)}; do
-    mv -f "/etc/$leaf.crt.new" "/etc/$leaf.crt"
-done
-systemctl restart {' '.join(reversed(services(name)))}
-echo {op} > renewed.tmp
-mv -f renewed.tmp renewed
-fi
-'''
+def stop_voter():
+    # The persistent guard precedes the stop, including after power loss.
+    return """dir=/etc/systemd/system/tenon-coordinator.service.d
+mkdir -p "$dir"
+printf '%s\n' '[Unit]' 'ConditionPathExists=!/opt/tenon/voter-fenced' > "$dir/fence.conf"
+touch voter-fenced
+sync
+systemctl daemon-reload
+systemctl disable --now tenon-coordinator
+test "$(systemctl show -p ActiveState --value tenon-coordinator)" = inactive
+test "$(systemctl show -p MainPID --value tenon-coordinator)" = 0
+"""
 
 
 def blip_guard(args):
@@ -175,10 +129,10 @@ def empty_pool(pool):
     return blip_guard(f"running remove {UUID(pool['metadata']['uid'])} {devices[0]['sizeGiB']}")
 
 
-def drain(name, op, remove=False):
+def drain(name, op, remove=False, *, temporary=False):
     # A reboot between Drain and Retire must not put the old VM back in
     # service. Persist the boot guard before sending any stop requests.
-    units = services(name)
+    units = services(name, temporary)
     guard = f'''for unit in {' '.join(units)}; do
     dir=/etc/systemd/system/$unit.service.d
     mkdir -p "$dir"
@@ -188,8 +142,7 @@ systemctl daemon-reload
 echo {op} > drained
 sync
 '''
-    # Release Mortise claims, withdraw from the LB and yield storage leadership
-    # before stopping the co-located voter.
+    # A co-located voter is already fenced by the preceding transfer.
     stop = ''.join(f'''systemctl stop {unit}
 test "$(systemctl show -p ActiveState --value {unit})" = inactive
 test "$(systemctl show -p Result --value {unit})" = success

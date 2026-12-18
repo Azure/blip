@@ -12,6 +12,7 @@ ExecStart=/opt/tenon/active/tenon-node node \
   --listen 0.0.0.0:6443 \
   --cert /etc/tenon/server.crt --key /etc/tenon/server.key \
   --client-ca /etc/tenon/client-ca.crt{extensions} \
+  --service-ca /etc/tenon/service-ca.crt \
   --workload-issuer https://{public_ip}:6443 --workload-signing-key /etc/tenon/workload.key \
   --peer-cert /etc/tenon/node.crt --peer-key /etc/tenon/node.key --peer-ca /etc/tenon/peer-ca.crt \
   --data /var/lib/tenon-node --ordinal {ordinal} \

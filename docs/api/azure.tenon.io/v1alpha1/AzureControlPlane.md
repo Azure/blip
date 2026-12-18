@@ -11,7 +11,7 @@ Desired deployment. Mortise reconciles only the singleton named default.
 - **Collection:** `/apis/azure.tenon.io/v1alpha1/azurecontrolplanes`
 - **Object:** `/apis/azure.tenon.io/v1alpha1/azurecontrolplanes/{name}`
 - **Access:** Platform only. Tenant credentials cannot access these objects.
-- **Immutable after creation:** `spec.bootstrap`, `spec.blipCapacity`
+- **Immutable after creation:** `spec.blipCapacity`
 
 ## Fields
 
@@ -26,13 +26,10 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `bootstrap` | string | **Required.** Initial release name. |
-| `blipCapacity` | integer | Number of consecutive Blip slots enrolled at bootstrap. Defaults to zero. Range: 0–1,000. |
-| `mortiseCapacity` | integer | Additional Mortise slots prepared by the workstation for automatic enrollment. Range: 0–1,000. |
-| `release` | string | **Required.** Desired AzureRelease name. |
+| `blipCapacity` | integer | Number of Blip network allocations including surge. Range: 0–1,000. |
+| `release` | string | **Required.** Desired ComponentRelease name. |
 | `paused` | boolean | Stop between operations after completing any outstanding recovery. |
-| `retry` | string | Change this token to retry an AzureVM activation after automatic restoration. Maximum length: 64. |
-| `cycle` | string | Change this token to replace VMs one at a time. Maximum length: 64. |
+| `cycle` | string | Change this token to roll all instances using the pool surge limits. Maximum length: 64. |
 | [`monitoring`](#specmonitoring) | object | Managed Prometheus settings for every VM. Remove to disable collection. |
 | [`strategy`](#specstrategy) | object |  |
 
@@ -48,7 +45,7 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `maxParallel` | integer | Cluster-wide worker enrollment or artifact staging limit. Defaults to 4. Disruptions remain serialized. Range: 1–16. |
+| `maxParallel` | integer | Cluster-wide limit for concurrent replacements and enrollments. Defaults to 8. Range: 1–16. |
 | `minReadySeconds` | integer | Continuous recovery observation window, doubled for canaries. Range: 2–600. |
 | `progressDeadlineSeconds` | integer | Report Blocked after this long without progress. Range: 60–7,200. |
 

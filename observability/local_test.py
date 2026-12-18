@@ -68,8 +68,8 @@ def run(tmp, stack):
     del agent['remote_write'][0]['azuread']
     # Exercise the real executor with a small control plane snapshot. The
     # second slot has never reported, so up == 0 alone would miss it.
-    seed = json.loads(monitoring.agent(azure, 'tenon-0'))
-    agent['scrape_configs'].extend(j for j in seed['scrape_configs'] if j['job_name'] in ('azurevm', 'mortise'))
+    worker = json.loads(monitoring.agent(azure, 'mortise-4'))
+    agent['scrape_configs'].extend(j for j in worker['scrape_configs'] if j['job_name'] in ('azurevm', 'mortise'))
     agent['global'] = dict(scrape_interval='1s', scrape_timeout='1s')
     addresses = {}
     for job in agent['scrape_configs']:
@@ -78,7 +78,7 @@ def run(tmp, stack):
         job['static_configs'][0]['targets'] = [address]
     (tmp / 'agent.yml').write_text(json.dumps(agent))
     inventory = dict(azurevms=[dict(metadata=dict(name=name)) for name in (slot, 'blip-0')],
-                     azurevmpools=[dict(spec=dict(role='tenon', replicas=4, autoscaling=dict(minReplicas=3, maxReplicas=8)),
+                     componentpools=[dict(spec=dict(role='tenon', replicas=4, autoscaling=dict(minReplicas=3, maxReplicas=8)),
                                         status=dict(readyReplicas=3, autoscaling=dict(recommendation=dict(replicas=5))))],
                      azureoperations=[], azurecontrolplanes=[dict(status=dict(phase='Ready'))])
     os.environ['BLIP_METRICS_PORT'] = addresses['azurevm'].split(':')[1]
@@ -110,7 +110,7 @@ def run(tmp, stack):
 
     wait(writer, successes)
     before = successes()
-    metrics.record('Stage', True, 1.75)
+    metrics.record('Enroll', True, 1.75)
     for _ in range(7):
         urlopen('https://' + address + '/version', context=tls).read()
     wait(writer, lambda: successes() == before + 7)

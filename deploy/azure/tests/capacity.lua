@@ -1,6 +1,6 @@
 -- Restart the fleet controller every sample, replaying only committed state.
 local clock, stream, records = 1000, "first", {}
-local cp = {metadata = {}, spec = {mortiseCapacity = 4, blipCapacity = 8, release = "v1"},
+local cp = {metadata = {}, spec = {blipCapacity = 9, release = "v1"},
             status = {phase = "Ready", currentRelease = "v1"}}
 local pools, slots, leases = {}, {}, {}
 function now() return clock end
@@ -10,12 +10,12 @@ function array(t) return t end
 function queue(k, seconds) assert(k == "sample" and (not seconds or seconds == 15)) end
 local function pool(role, n, lo, hi)
   local p = {metadata = {name = role, uid = role .. "-uid", resourceVersion = "1"},
-    spec = {role = role, size = "size", replicas = n, autoscaling = {minReplicas = lo, maxReplicas = hi}},
+    spec = {role = role, size = "size", replicas = n, autoscaling = {minReplicas = lo, maxReplicas = hi, observeOnly = true}},
     status = {phase = "Ready", readyReplicas = n}}
   pools[#pools+1] = p
   return p
 end
-local t, m, b = pool("tenon", 3, 3, 9), pool("mortise", 0, 0, 4), pool("blip", 4, 3, 8)
+local t, m, b = pool("tenon", 3, 3, 9), pool("mortise", 3, 3, 5), pool("blip", 4, 3, 8)
 local function slot(pool, n, beat)
   local name = key(pool) .. "-" .. n
   beat.vmID = name
@@ -32,6 +32,8 @@ local inv = {shard = 0, shards = 2, home = 4, synced = 1, waiting = 1, arrivals 
 local other = {shard = 1, shards = 2, home = 5, synced = 1, waiting = 2, arrivals = 12, departures = 3}
 for i = 0, 2 do
   slot(t, i, {values = v})
+  slots[#slots].status.voter = i+1
+  slot(m, i, {})
   local name = "mortise-" .. i
   leases["mortise." .. name] = {metadata = {}, spec = {holder = name, durationSeconds = 40,
     state = {work = w, schedulers = i == 0 and {inv} or i == 1 and {other} or {}}}}
@@ -41,13 +43,17 @@ for i = 0, 3 do
   slot(b, i, {tenantUID = "infra" .. i, hostUID = "host", poolUID = "disk", cpus = 4,
               memoryMiB = 4096, sizeGiB = 32, freeMiB = 30000})
 end
-local claimed, outage, gap, freeze, lose = 0, false, false, false
+local busyHost, sourceHost, claimed, outage, gap, freeze, lose = nil, nil, 0, false, false, false
 function begin(uid)
   local tx = {}
   function tx:list(w, index, ns)
+    if w == "snapshots" then
+      assert(index == "gc-snapshots" and ns == "default")
+      return {{metadata = {labels = uid == sourceHost and {} or {["blip.tenon.io/stripe-uid"] = "mirror"}}}}
+    end
     if w == "guests" then
-      assert(uid == "infra3" and ns == "default")
-      return {{metadata = {}, status = {heartbeat = clock, healthy = true, claimed = claimed, backlog = 0}}}
+      assert((uid == "infra3" or uid == "infra0") and ns == "default")
+      return {{metadata = {}, status = {heartbeat = clock, healthy = true, claimed = uid == busyHost and 1 or claimed, backlog = 0}}}
     end
     assert(uid == "" and index == w)
     return w == "pools" and pools or slots
@@ -72,11 +78,19 @@ function begin(uid)
   end
   function tx:expect(_, _, version) assert(version == "1") end
   function tx:patch(watch, k, patch)
-    assert(watch == "pools" and not patch.spec)
+    assert(watch == "pools")
     for _, p in ipairs(pools) do
       if key(p) == k then
         local state = p.status.autoscaling or {}
-        for name, value in pairs(patch.status.autoscaling) do state[name] = value end
+        if patch.spec then
+          assert(not p.spec.autoscaling.observeOnly)
+          p.spec.replicas = patch.spec.replicas
+        end
+        for name, value in pairs(patch.status.autoscaling) do
+          if name == "lastDecision" and not value.started then
+            for k, v in pairs(value) do state[name][k] = v end
+          else state[name] = value end
+        end
         p.status.autoscaling = state
       end
     end
@@ -114,9 +128,9 @@ assert(not rec(b).ready and b.status.autoscaling.observation.waiting == 3 and #r
 round()
 assert(rec(b).ready and rec(b).replicas == 5 and not rec(m).ready)
 round(2)
-assert(rec(m).ready and rec(m).replicas == 2 and not rec(t).ready)
+assert(rec(m).ready and rec(m).replicas == 5 and not rec(t).ready)
 round(4)
-assert(rec(t).ready and rec(t).replicas == 5)
+assert(rec(t).ready and rec(t).replicas == 4)
 freeze = true
 round()
 assert(not rec(t).ready and rec(t).reason == "Stale")
@@ -157,24 +171,30 @@ assert(rec(b).reason == "HistoryGap" and not rec(b).ready)
 gap, claimed = false, 1
 round(62)
 assert(rec(b).reason == "TailBusy")
-claimed = 0
+claimed, busyHost = 0, "infra3"
 round(61)
 assert(rec(b).ready and rec(b).replicas == 3)
+assert(b.status.autoscaling.observation.tailUID == "blip-0")
+busyHost, sourceHost = nil, "infra3"
+round()
+assert(b.status.autoscaling.observation.tailUID == "blip-0")
+sourceHost = nil
 b.spec.autoscaling.maxReplicas = 9
 t.spec.autoscaling.minReplicas = 2
 round()
 assert(rec(b).reason == "UnpreparedCapacity" and rec(t).reason == "InvalidBounds")
 
--- The extra worker and storage slot eventually become removable. All three
--- co-located workers report, but do not count as additional Mortise VMs.
-t.spec.autoscaling.minReplicas, t.spec.replicas, t.status.readyReplicas = 3, 4, 4
-m.spec.replicas, m.status.readyReplicas = 1, 1
-slot(t, 3, {values = v})
+-- The extra worker and storage slot eventually become removable.
 slot(m, 3, {})
 leases["mortise.mortise-3"] = {metadata = {}, spec = {holder = "mortise-3", durationSeconds = 40, state = {work = w}}}
+round()
+assert(m.status.autoscaling.observation.coverage == 0 and rec(m).reason == "Incomplete")
+t.spec.autoscaling.minReplicas, t.spec.replicas, t.status.readyReplicas = 3, 4, 4
+slot(t, 3, {values = v})
+m.spec.replicas, m.status.readyReplicas = 4, 4
 v.tenon_api_reads_running, w.running, w.ready, w.oldest = 0, 0, 0, 0
 round(61)
-assert(not rec(t).ready and rec(m).ready and rec(m).replicas == 0)
+assert(not rec(t).ready and rec(m).ready and rec(m).replicas == 3)
 round(60)
 assert(rec(t).ready and rec(t).replicas == 3)
 v.tenon_disk_sample_errors_total = 1
@@ -192,3 +212,19 @@ assert(rec(t).reason == "Forecast" and rec(t).replicas > 4)
 t.status.autoscaling = nil
 round()
 assert(rec(t).reason == "Forecast" and rec(t).since == clock and not rec(t).ready)
+
+-- Commit both directions, without a rollout controller present.
+b.spec.autoscaling.maxReplicas = 8
+for _, p in ipairs(pools) do p.spec.autoscaling.observeOnly = false end
+v.tenon_api_reads_running = 0
+round(150)
+for _, p in ipairs(pools) do
+  assert(p.spec.replicas == 3 and p.status.autoscaling.lastDecision.result == "Pending", key(p))
+  p.status.readyReplicas = 3
+end
+for j = #slots, 1, -1 do if key(slots[j]):match("%-3$") then table.remove(slots, j) end end
+inv.hosts, inv.waiting, v.tenon_api_reads_running, w.running = 3, 1, 95, 10
+round(12)
+for _, p in ipairs(pools) do
+  assert(p.spec.replicas > 3 and p.status.autoscaling.lastDecision.previousReplicas == 3, key(p))
+end

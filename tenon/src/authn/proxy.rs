@@ -603,6 +603,8 @@ pub struct ClientAuth {
     pub registry: watch::Receiver<Arc<Registry>>,
     /// Platform --client-ca. Tenant client CAs live in the registry.
     pub direct: Option<Arc<dyn ClientCertVerifier>>,
+    /// Delegated issuer for disposable workers. Never an administrator or tenant CA.
+    pub services: Option<Arc<dyn ClientCertVerifier>>,
     /// Excluded even if a second path reaches an API client CA.
     pub peer: Option<Arc<dyn ClientCertVerifier>>,
 }
@@ -619,7 +621,14 @@ impl ClientAuth {
         if self.peer.as_ref().is_some_and(verifies) {
             return Err(Error::General("peer CA not allowed for API clients".into()));
         }
-        let platform = self.direct.as_ref().is_some_and(verifies);
+        let mut platform = self.direct.as_ref().is_some_and(verifies);
+        if self.services.as_ref().is_some_and(verifies) {
+            let id = super::identity(leaf.as_ref());
+            if platform || !service_identity(&id.user, &id.groups) {
+                return Err(Error::General("invalid service identity".into()));
+            }
+            platform = true;
+        }
         let registry = self.registry.borrow().clone();
         let proxy = registry.resolve(leaf, rest, now)?;
         if platform == proxy.is_some() {
@@ -627,6 +636,15 @@ impl ClientAuth {
         }
         Ok(proxy)
     }
+}
+
+fn service_identity(user: &str, groups: &[String]) -> bool {
+    let numbered = |prefix, max| {
+        user.strip_prefix(prefix)
+            .is_some_and(|n| n.parse::<u16>().is_ok_and(|v| v <= max && v.to_string() == n))
+    };
+    (groups.is_empty() && (user == "azurevm:executor" || numbered("blip:blip-", 999)))
+        || (groups == ["mortise"] && numbered("mortise:mortise-", 1002))
 }
 
 impl std::fmt::Debug for ClientAuth {

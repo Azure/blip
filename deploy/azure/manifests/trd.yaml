@@ -1,13 +1,13 @@
 apiVersion: tenon.io/v1
 kind: TenonResourceDefinition
-metadata: {name: azurereleases.azure.tenon.io}
+metadata: {name: componentreleases.deploy.tenon.io}
 spec:
-  group: azure.tenon.io
+  group: deploy.tenon.io
   managed: true
   platformOnly: true
   scope: Cluster
-  names: {plural: azurereleases, singular: azurerelease, kind: AzureRelease, listKind: AzureReleaseList}
-  immutableFields: [spec.tenon, spec.mortise, spec.blip, spec.azurevm, spec.from]
+  names: {plural: componentreleases, singular: componentrelease, kind: ComponentRelease, listKind: ComponentReleaseList}
+  immutableFields: [spec.tenon, spec.mortise, spec.blip, spec.azurevm, spec.from, spec.assets, spec.controllers]
   versions:
   - name: v1alpha1
     served: true
@@ -20,8 +20,10 @@ spec:
         properties:
           spec:
             type: object
-            required: [tenon, mortise, blip, azurevm]
+            required: [tenon, mortise, azurevm]
             properties:
+              assets: {type: object, x-kubernetes-preserve-unknown-fields: true}
+              controllers: {type: string, pattern: '^[0-9a-f]{64}$'}
               from: {type: string, description: Release explicitly certified as a compatible source for this rolling transition.}
               tenon: {type: string, pattern: '^[0-9a-f]{64}$', description: Tenon binary SHA-256.}
               mortise: {type: string, pattern: '^[0-9a-f]{64}$', description: Mortise binary SHA-256.}
@@ -37,7 +39,7 @@ spec:
   platformOnly: true
   scope: Cluster
   names: {plural: azurecontrolplanes, singular: azurecontrolplane, kind: AzureControlPlane, listKind: AzureControlPlaneList}
-  immutableFields: [spec.bootstrap, spec.blipCapacity]
+  immutableFields: [spec.blipCapacity]
   versions:
   - name: v1alpha1
     served: true
@@ -50,15 +52,12 @@ spec:
         properties:
           spec:
             type: object
-            required: [bootstrap, release]
+            required: [release]
             properties:
-              bootstrap: {type: string, description: Initial release name.}
-              blipCapacity: {type: integer, minimum: 0, maximum: 1000, description: Number of consecutive Blip slots enrolled at bootstrap. Defaults to zero.}
-              mortiseCapacity: {type: integer, minimum: 0, maximum: 1000, description: Additional Mortise slots prepared by the workstation for automatic enrollment.}
-              release: {type: string, description: Desired AzureRelease name.}
+              blipCapacity: {type: integer, minimum: 0, maximum: 1000, description: Number of Blip network allocations including surge.}
+              release: {type: string, description: Desired ComponentRelease name.}
               paused: {type: boolean, description: Stop between operations after completing any outstanding recovery.}
-              retry: {type: string, maxLength: 64, description: Change this token to retry an AzureVM activation after automatic restoration.}
-              cycle: {type: string, maxLength: 64, description: Change this token to replace VMs one at a time.}
+              cycle: {type: string, maxLength: 64, description: Change this token to roll all instances using the pool surge limits.}
               monitoring:
                 type: object
                 description: Managed Prometheus settings for every VM. Remove to disable collection.
@@ -80,7 +79,7 @@ spec:
               strategy:
                 type: object
                 properties:
-                  maxParallel: {type: integer, minimum: 1, maximum: 16, description: Cluster-wide worker enrollment or artifact staging limit. Defaults to 4. Disruptions remain serialized.}
+                  maxParallel: {type: integer, minimum: 1, maximum: 16, description: Cluster-wide limit for concurrent replacements and enrollments. Defaults to 8.}
                   minReadySeconds: {type: integer, minimum: 2, maximum: 600, description: 'Continuous recovery observation window, doubled for canaries.'}
                   progressDeadlineSeconds: {type: integer, minimum: 60, maximum: 7200, description: Report Blocked after this long without progress.}
           status:
@@ -105,7 +104,7 @@ spec:
     schema:
       openAPIV3Schema:
         type: object
-        description: One Azure side effect authorized by Mortise. Named after a slot for parallel work or current for exclusive work. Its UID fences retries and executor handoff.
+        description: One Azure side effect authorized by Mortise. Named after a provider binding. Its UID fences retries and executor handoff.
         required: [spec]
         properties:
           spec:

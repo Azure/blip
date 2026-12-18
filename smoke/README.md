@@ -1,25 +1,25 @@
 # Azure smoke test
 
-Use an empty, dedicated resource group. This test creates VMs, powers off a
+Use an empty, dedicated test deployment. This test creates VMs, powers off a
 storage host, restarts it and scales all three pools. It leaves the deployment
 up for inspection. Follow the [Azure setup](../deploy/azure) for prerequisites,
 kernel selection and permissions.
 
+Set `BLIP_REPLICAS=5`, `BLIP_CAPACITY=6`, `BLIP_STORAGE=128`, `PARKED_PER_HOST=21`,
+`SCHEDULER_SHARDS=4`, `BASE_IMAGE=joinery:base` and choose a supported Blip
+size with room for the parked guests. Leave autoscaling disabled for this manual
+resize test. Use the same resource group and vault for setup and testing.
+
 ```sh
-blip/deploy/agent/build.sh joinery:base
+make bootstrap CONFIG="$TEST_CONFIG"
+make release CONFIG="$TEST_CONFIG"
 python3 smoke/run.py -g "$RG" --vault "$VAULT" \
-  --directory "$DIRECTORY" --client-id "$JOINERY_CLIENT_ID" --user "$USER_OID" -- \
-  --location canadacentral --allowed-cidr "$MY_CIDR" --cells 4 --mortise-replicas 1 \
-  --blip-replicas 5 --blip-capacity 6 --blip-size Standard_D48s_v5 --blip-storage 128 \
-  --parked-per-host 21 --scheduler-shards 4 --guest-kernel "$KERNEL" \
-  --base-image joinery:base
+  --directory "$DIRECTORY" --client-id "$JOINERY_CLIENT_ID" --user "$USER_OID"
 ```
 
 Sign in as the [granted user](../deploy/azure/access.md). For aggregation,
 replace the three Entra flags with `--proxy PATH` to a disposable Kubernetes
-cluster's admin kubeconfig. Its API server needs access to Tenon. To use a
-fresh deployment made with the same `up` flags, replace `--` and everything
-after it with `--existing`.
+cluster's admin kubeconfig. Its API server needs access to Tenon.
 
 [A tenant controller](workflow.lua) installs a compiler and a small [ACP
 agent](agent.py), then publishes a root and a separate Git checkout. The test

@@ -198,6 +198,11 @@ these permissions on `tenon.io/tenontenants`:
   `Tenon-Scope: cell/<number>` to list or watch managed tenant objects.
   List platform objects separately. See [response formats](../docs/api/requests.md#tenants-and-cells).
 
+For disposable workers, `--service-ca` accepts a separate issuer restricted to
+`azurevm:executor`, `blip:blip-N` (no groups) and `mortise:mortise-N` (only
+group `mortise`). These identities still need platform RBAC. Keep this issuer
+separate from `--client-ca`, peer and tenant CAs.
+
 **Drain workloads before deleting a tenant.** Deletion revokes access as it
 propagates and can bypass object finalizers. The `tenon.io/tenant` finalizer
 holds the name until cleanup ends. Reusing the name gives a new UID. Deleting

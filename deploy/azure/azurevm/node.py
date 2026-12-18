@@ -1,7 +1,6 @@
 """Create and enroll a platform VM, both at bootstrap and during scale-out."""
 
 from base64 import b64decode, b64encode
-import datetime as dt
 from hashlib import sha256
 from io import BytesIO
 from ipaddress import IPv4Address
@@ -11,7 +10,6 @@ import re
 import tarfile
 
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes
 
 from . import certs, cloud, monitoring
 
@@ -23,15 +21,14 @@ if not STORAGE.is_dir():
     STORAGE = HERE.parents[2] / 'blip/deploy/storage'
 STORAGE_SCRIPTS = ('host.sh', 'check.sh')
 DISK_API = '2023-10-02'
-# Each role has its own /22. Tenon reserves ordinals 0..999 across storage
-# generations; dedicated Mortise slots start after the co-located members.
+# Each role has its own /22. A network allocation can be reused after retirement.
 SLOT_LIMIT = 1000
-SEED_COUNT = 3
+VOTERS = range(1, 4)
+DNS_API = '2020-06-01'
 ROOT = '/opt/tenon'
 EXTENSION_IP = '10.42.0.5'
 BOOT_DIR = '/var/lib/blip/boot-assets'
 # Two P-256 keys and certificate chains per host fit in a 25 KiB Key Vault secret.
-SLOTS_PER_SECRET = 8
 LOCAL = 'LocalNVMe'
 # Gen2 Ddsv6 sizes with a single local NVMe device. Reject a bad template
 # before draining a healthy VM, not after discarding its local disk.
@@ -50,8 +47,7 @@ def slot_id(slot):
     if not match:
         raise ValueError('invalid AzureVM slot name')
     role, ordinal = match[1], int(match[2])
-    first = SEED_COUNT if role == 'mortise' else 0
-    if not first <= ordinal < first + SLOT_LIMIT:
+    if ordinal >= SLOT_LIMIT:
         raise ValueError('invalid AzureVM slot name')
     return role, ordinal
 
@@ -62,7 +58,26 @@ def private_ip(slot):
     return str(IPv4Address(f'10.42.{subnet}.11') + ordinal)
 
 
-SEEDS = tuple(private_ip(n) for n in range(SEED_COUNT))
+def voters(config):
+    zone = config['dns'].rsplit('/', 1)[1]
+    return tuple(f'voter-{i}.{zone}' for i in VOTERS)
+
+
+def point_voter(config, voter, address, previous=None):
+    if voter not in VOTERS:
+        raise ValueError('invalid voter')
+    rid = f"{config['dns']}/A/voter-{voter}"
+    record = cloud.arm('GET', rid, DNS_API)
+    addresses = (record or {}).get('properties', {}).get('aRecords', [])
+    old = [a['ipv4Address'] for a in addresses]
+    if old == [address]:
+        return
+    if old != ([previous] if previous else []):
+        raise RuntimeError('voter record changed')
+    # A delayed writer must never redirect a subsequently transferred voter.
+    guard = {'If-Match': record['etag']} if record else {'If-None-Match': '*'}
+    cloud.request(cloud.ARM, 'PUT', f'{cloud.ARM}{rid}?api-version={DNS_API}',
+                  {'properties': {'ttl': 5, 'aRecords': [{'ipv4Address': address}]}}, conditions=guard)
 
 
 def valid_storage(gib):
@@ -76,7 +91,7 @@ def ensure_nic(config, nic_id, tags, slot, *, withdrawing=False):
     backends = [config['pool']] if role == 'tenon' and not withdrawing else []
     if 'egress_pool' in config:
         backends.append(config['egress_pool'])
-    serves_extensions = role == 'mortise' or (role == 'tenon' and ordinal < len(SEEDS))
+    serves_extensions = role == 'mortise'
     if not withdrawing and config.get('extension_pool') and serves_extensions:
         backends.append(config['extension_pool'])
 
@@ -112,13 +127,13 @@ def premium_size(size):
     return 's' in size.split('_')[1].lower()
 
 
-def vm_body(config, name, slot, size, tags, nic_id, *, disk_id=None):
-    role, ordinal = slot_id(slot)
+def vm_body(config, name, size, tags, nic_id):
+    role, ordinal = slot_id(name)
     identity = {'type': 'SystemAssigned'}
-    if role == 'tenon' and ordinal < config['replicas']:
+    if role == 'mortise' or config.get('genesis'):
         identity = {'type': 'UserAssigned', 'userAssignedIdentities': {config['identity_id']: {}}}
     if 'monitoring' in config:
-        if role != 'tenon' or ordinal >= config['replicas']:
+        if 'userAssignedIdentities' not in identity:
             identity['type'] = 'SystemAssigned, UserAssigned'
         identity.setdefault('userAssignedIdentities', {})[config['monitoring']['identity_id']] = {}
     # The OS disk also holds the WAL or the file-backed DiskPool. Cache reads
@@ -136,11 +151,6 @@ def vm_body(config, name, slot, size, tags, nic_id, *, disk_id=None):
             ]},
         },
     }
-    if disk_id is not None:
-        # Handoff retains the exact disk, including legacy SKUs and sizes.
-        disk.update(osType='Linux', createOption='Attach', managedDisk={'id': disk_id})
-        return vm
-
     if config.get('osDisk') == LOCAL:
         gib = local_size(size, config['storage_gib'] if role == 'blip' else 0)
         disk.update(createOption='FromImage', deleteOption='Delete', caching='ReadOnly', diskSizeGB=gib,
@@ -159,7 +169,7 @@ def vm_body(config, name, slot, size, tags, nic_id, *, disk_id=None):
     props = vm['properties']
     props['storageProfile']['imageReference'] = dict(publisher=publisher, offer=offer, sku=sku, version=version)
     props['osProfile'] = {
-        'computerName': slot, 'adminUsername': 'azureuser',
+        'computerName': name, 'adminUsername': 'azureuser',
         'linuxConfiguration': {
             'disablePasswordAuthentication': True, 'provisionVMAgent': True,
             'ssh': {'publicKeys': [{'path': '/home/azureuser/.ssh/authorized_keys', 'keyData': config['ssh']}]},
@@ -182,40 +192,29 @@ def tag_disk(disk_id, vm_id, tags, installed):
     cloud.get_resource(disk_id, DISK_API, {}, ready=lambda d: tags.items() <= (d.get('tags') or {}).items())
 
 
-def ensure_node(config, slot, size, uid, *, fence=None, operation=None, handoff=None) -> str:
+def ensure_node(config, slot, size, uid, *, fence=None) -> str:
     role, ordinal = slot_id(slot)
     if not uid or not config['vault']:
         raise ValueError('expected uid and vault')
     name = f'{role}-{ordinal}'
-    if role == 'blip' and name not in config.get('hosts', {}):
+    if role == 'blip' and ordinal >= config.get('capacity', 0):
         raise RuntimeError(f'{name} was not enrolled in the sandbox fabric')
     tags, vm_id, disk_id, nic_id = resources(config, name, uid)
     local = config.get('osDisk') == LOCAL
-    if operation:
-        if not local:
-            raise ValueError('fresh replacement requires local NVMe')
-        vm_id += '-' + operation
-        interface = cloud.get_resource(nic_id, cloud.NETWORK, tags)
-        if handoff and interface['properties']['resourceGuid'] != handoff['nic']:
-            raise RuntimeError('NIC changed during handoff')
-        attached = (interface['properties'].get('virtualMachine') or {}).get('id')
-        if attached and attached.lower() != vm_id.lower():
-            raise RuntimeError('waiting for NIC detach')
-    vm_tags = dict(tags, **{'tenon-operation': operation}) if operation else tags
 
     def identified(vm):
         return vm['properties'].get('vmId')
 
-    vm = cloud.get_resource(vm_id, cloud.COMPUTE, vm_tags, optional=True, ready=identified)
-    if vm is None and not operation and cloud.arm('GET', disk_id, DISK_API) is not None:
+    vm = cloud.get_resource(vm_id, cloud.COMPUTE, tags, optional=True, ready=identified)
+    if vm is None and cloud.arm('GET', disk_id, DISK_API) is not None:
         raise RuntimeError(f'refusing to reuse existing disk {disk_id}')
     ensure_nic(config, nic_id, tags, name)
     if vm is None:
-        cloud.arm('PUT', vm_id, cloud.COMPUTE, vm_body(config, vm_id.rsplit('/', 1)[1], name, size, vm_tags, nic_id))
-        vm = cloud.get_resource(vm_id, cloud.COMPUTE, vm_tags, ready=identified)
+        cloud.arm('PUT', vm_id, cloud.COMPUTE, vm_body(config, name, size, tags, nic_id))
+        vm = cloud.get_resource(vm_id, cloud.COMPUTE, tags, ready=identified)
 
     props = vm['properties']
-    if role == 'tenon' and ordinal < config['replicas'] and not has_identity(config, vm):
+    if (role == 'mortise' or config.get('genesis')) and not has_identity(config, vm):
         raise RuntimeError(f'missing controller identity on {vm_id}')
     check_attachments(vm, None if local else disk_id, nic_id)
     check_detach(vm)
@@ -236,15 +235,15 @@ def ensure_node(config, slot, size, uid, *, fence=None, operation=None, handoff=
         if 'monitoring' in config:
             run(monitoring.install(config, name))
         if role == 'tenon':
-            install(config, ordinal, run)
+            install(config, ordinal, run, instance)
         else:
-            install_service(config, role, ordinal, run)
+            install_service(config, role, ordinal, run, instance)
         # A replacement can reuse the ARM name while the installer runs.
-        vm = cloud.get_resource(vm_id, cloud.COMPUTE, vm_tags)
+        vm = cloud.get_resource(vm_id, cloud.COMPUTE, tags)
         if vm['properties']['vmId'] != instance:
             raise RuntimeError(f'{vm_id} was replaced during installation')
         cloud.arm('PATCH', vm_id, cloud.COMPUTE, {'tags': {**vm['tags'], 'tenon-installed': instance}})
-        cloud.get_resource(vm_id, cloud.COMPUTE, vm_tags, ready=lambda v: v['tags'].get('tenon-installed') == instance)
+        cloud.get_resource(vm_id, cloud.COMPUTE, tags, ready=lambda v: v['tags'].get('tenon-installed') == instance)
     return instance
 
 
@@ -296,35 +295,9 @@ def check_detach(vm):
         raise RuntimeError('NIC and managed OS disk must survive retirement; local OS disk must be deleted')
 
 
-def client_cert(pem, expected):
-    cert = x509.load_pem_x509_certificate(pem.encode())
-    names = cert.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)
-    if len(names) != 1 or names[0].value != expected:
-        raise RuntimeError(f'wrong client credential for {expected}')
-    expiry = (cert.not_valid_after_utc if hasattr(cert, 'not_valid_after_utc')
-              else cert.not_valid_after.replace(tzinfo=dt.timezone.utc))
-    if expiry <= dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=30):
-        raise RuntimeError('run tenon-azure refresh to stage fresh service credentials')
-    return cert
-
-
 def certificates(config, roles, run):
-    # Renew receives the installed API roles and atomically renames each
-    # returned leaf. Add the corresponding extension leaves to that set too.
-    clients = {}
-    if 'azurevm/client' in roles:
-        n = int(roles['tenon/node'][1][0].split('@')[1])
-        clients = secret(config, f'replica-{n}')
-    elif 'mortise/client' in roles or 'blip/client' in roles:
-        role = 'mortise' if 'mortise/client' in roles else 'blip'
-        slot = roles[role + '/client'][1][0].split(':')[1]
-        clients[role] = slot_credentials(config, *slot_id(slot))['client']
-    if 'extension_pool' in config:
-        if 'tenon/server' in roles:
-            roles['tenon/edge'] = ('edge', ['tenon'])
-        if 'mortise/client' in roles:
-            ip = roles['tenon/server'][1][1] if 'tenon/server' in roles else private_ip(slot)
-            roles.update(mortise_roles(ip))
+    if 'extension_pool' in config and 'tenon/server' in roles and not config.get('genesis'):
+        roles['tenon/edge'] = ('edge', ['tenon'])
     # Labelled DER requests fit in the Run Command reply.
     output = run('set +x\nset -o pipefail\numask 077\nfor name in ' + ' '.join(roles) + r'''; do
     user=${name%/*}
@@ -349,15 +322,6 @@ done
     for name, encoded in requests:
         domain, args = roles[name]
         csr = x509.load_der_x509_csr(b64decode(encoded, validate=True))
-        if domain == 'client':
-            # Only the administrator can sign API clients. Pick up the next
-            # leaf only if it matches this VM's existing private key.
-            pem = clients[name.split('/')[0]]['crt']
-            cert = client_cert(pem, args[0])
-            if not csr.is_signature_valid or cert.public_key().public_numbers() != csr.public_key().public_numbers():
-                raise RuntimeError(f'wrong client credential for {name}')
-            files[f'etc/{name}.crt'] = pem
-            continue
         root = x509.load_pem_x509_certificate(config[domain + '_ca'].encode()).public_key()
         files[f'etc/{name}.crt'] = certs.issue(cloud.signer(config, domain), root, domain, csr, args).decode()
     return files
@@ -459,7 +423,7 @@ def controller_config(config):
     # Only what a worker install needs. No bootstrap or client signing credentials.
     return {k: config[k] for k in (
         'rg_id', 'location', 'vault', 'subnet', 'pool', 'egress_pool', 'image', 'ssh', 'storage_id', 'size',
-        'identity_id', 'client_id', 'controller_id', 'replicas', 'storage_gib', 'assets', 'udev', 'extension_pool', 'hosts',
+        'identity_id', 'client_id', 'dns', 'service_ca', 'service_key_id', 'storage_gib', 'udev', 'extension_pool', 'capacity',
         'public_ip', 'groups', 'cells', 'cores', 'workload_key', 'server_ca', 'server_key_id',
         'peer_ca', 'peer_key_id', 'client_ca', 'edge_ca', 'edge_key_id', 'worker_ca', 'worker_key_id') if k in config}
 
@@ -470,13 +434,12 @@ install -d -o root -g {user} -m 0750 /etc/{user}
 '''
 
 
-def service_client(config, files, user, credentials):
-    for suffix in ('key', 'crt'):
-        files[f'etc/{user}/client.{suffix}'] = credentials[suffix]
+def service_client(config, files, user, cn, run):
+    files.update(certificates(config, {user + '/client': ('service', [cn])}, run))
     files[f'etc/{user}/ca.crt'] = config['server_ca']
     if user != 'azurevm':
         files[f'etc/{user}/tenon.toml'] = f'''fleet = true
-servers = {json.dumps([host + ':6443' for host in SEEDS])}
+servers = {json.dumps([host + ':6443' for host in voters(config)])}
 ca = "/etc/{user}/ca.crt"
 cert = "/etc/{user}/client.crt"
 key = "/etc/{user}/client.key"
@@ -488,7 +451,7 @@ def mortise_roles(ip):
 
 
 def extensions(config, files, user, ip, run):
-    if 'extension_pool' not in config:
+    if 'extension_pool' not in config or config.get('genesis'):
         return ''
 
     def tls(domain):
@@ -497,15 +460,15 @@ def extensions(config, files, user, ip, run):
         return dict(ca=base + '-ca.crt', cert=base + '.crt', key=base + '.key')
 
     if user == 'tenon':
-        # A backend cannot hairpin through an Azure internal LB to itself.
-        address = f'{ip if ip in SEEDS else EXTENSION_IP}:14604'
+        address = f'{EXTENSION_IP}:14604'
         spec = dict(tls=tls('edge'), routes={
             'compute.tenon.io/v1alpha1/sandboxes/steer': dict(address=address, verbs=['create']),
             'compute.tenon.io/v1alpha1/transcripts/events': dict(address=address, verbs=['get'])})
     elif user == 'mortise':
         files.update(certificates(config, mortise_roles(ip), run))
         spec = dict(listen=f'{ip}:14604', tls=tls('edge'), workers=f'{ip}:14605',
-                    worker_tls=tls('worker'), hosts=config['hosts'])
+                     worker_tls=tls('worker'), hosts={f'blip-{i}': {'uri': f'urn:tenon:blip:blip-{i}'}
+                                                      for i in range(config['capacity'])})
     else:
         spec = dict(scheduler=f'{EXTENSION_IP}:14605', tls=tls('worker'))
     files[f'etc/{user}/extensions.json'] = json.dumps(spec)
@@ -524,25 +487,26 @@ def secret(config, name):
 
 def tenon_roles(config, ordinal):
     ip = private_ip(ordinal)
-    roles = {'tenon/server': ('server', [config['public_ip'], ip]),
+    roles = {'tenon/server': ('server', [config['public_ip'], ip, *voters(config)]),
              'tenon/node': ('peer', [f'tenon:node:@{ordinal}'])}
-    if ordinal < len(SEEDS):
+    if config.get('genesis'):
         roles['tenon/coordinator'] = ('peer', [f'tenon:coordinator:{ordinal + 1}'])
     return roles
 
 
-def install(config, ordinal, run):
+def install(config, ordinal, run, instance):
     # With --racks 3 Tenon maps ordinals to the same zones as Azure (1 + ordinal % 3).
     ip = private_ip(ordinal)
     units = ['tenon-node']
     client_ca = config['client_ca']
-    if ordinal < len(SEEDS):
+    if config.get('genesis'):
         units.append('tenon-coordinator')
         if config.get('bootstrap_ca'):
             client_ca = client_ca.rstrip() + '\n' + config['bootstrap_ca']
 
     files = certificates(config, tenon_roles(config, ordinal), run)
     files['etc/tenon/client-ca.crt'] = client_ca
+    files['etc/tenon/service-ca.crt'] = config['service_ca']
     files['etc/tenon/peer-ca.crt'] = config['peer_ca']
     files['etc/tenon/workload.key'] = config['workload_key']
     api_cores = max(4, config['cores'])
@@ -552,29 +516,39 @@ def install(config, ordinal, run):
             files, unit, extensions=flags,
             ordinal=ordinal, ip=ip, public_ip=config['public_ip'], groups=config['groups'],
             cells=config['cells'], cores=config['cores'], max_read=100 * api_cores, max_write=50 * api_cores,
-            coordinators=' '.join(f'--coordinator {i + 1}={host}:7001' for i, host in enumerate(SEEDS)),
-            nodes=' '.join(f'--node {1000 + i}={host}:7000' for i, host in enumerate(SEEDS)))
+            coordinators=coordinators(config),
+            nodes=' '.join(f'--node {999 + i}={private_ip(i-1)}:7000' for i in VOTERS) if config.get('genesis') else '')
 
     script = 'set +x\nset -o pipefail\n' + binary(config, 'tenon')
     for unit in units:
         script += link(unit, config['tenon_sha'])
-    if ordinal < config['replicas']:
-        script += replica(config, ordinal, files, run)
+    if config.get('genesis'):
+        script += replica(config, f'tenon-{ordinal}', f'mortise-{1000+ordinal}', files, run, instance)
         units.extend(['mortise', 'azurevm'])
     start(run, script + unpack(files, run), units, f"{ordinal} {config['tenon_sha']}")
 
 
-def replica(config, ordinal, files, run):
-    # Only pre-issued service leaves are available to a replacement installer.
-    credentials = secret(config, f'replica-{ordinal}')
-    for user in ('azurevm', 'mortise'):
-        service_client(config, files, user, credentials[user])
-    files['etc/azurevm/config.json'] = json.dumps(dict(controller_config(config), ordinal=ordinal))
-    flags = extensions(config, files, 'mortise', private_ip(ordinal), run)
-    service_unit(files, 'mortise', name=f'mortise-{ordinal}', extensions=flags)
+def coordinators(config):
+    return ' '.join(f'--coordinator {i}={host}:7001' for i, host in enumerate(voters(config), 1))
+
+
+def start_voter(config, voter, sha, run):
+    # The other voters supply the current register, never a bootstrap membership list.
+    files = certificates(config, {'tenon/coordinator': ('peer', [f'tenon:coordinator:{voter}'])}, run)
+    service_unit(files, 'tenon-coordinator', ordinal=voter-1, groups=config['groups'], cells=config['cells'],
+                 cores=config['cores'], coordinators=coordinators(config), nodes='')
+    run(unpack(files, run) + link('tenon-coordinator', sha) + '''systemctl daemon-reload
+systemctl enable --now tenon-coordinator
+test "$(running tenon-coordinator)" = ''' + digest(sha) + '\n')
+
+
+def replica(config, local, member, files, run, instance):
+    service_client(config, files, 'azurevm', 'azurevm:executor', run)
+    service_client(config, files, 'mortise', 'mortise:' + member, run)
+    files['etc/azurevm/config.json'] = json.dumps(dict(controller_config(config), local=local, vmID=instance))
+    flags = extensions(config, files, 'mortise', private_ip(local), run)
+    service_unit(files, 'mortise', name=member, extensions=flags)
     service_unit(files, 'azurevm')
-    service_unit(files, 'azurevm-activate')
-    files['opt/tenon/activate'] = (HERE / 'systemd/activate').read_text()
     script = service_user('mortise') + service_user('azurevm')
     script += binary(config, 'mortise') + binary(config, 'azurevm') + extract_controller(config['azurevm_sha'])
     script += link('mortise', config['mortise_sha']) + link('azurevm', config['azurevm_sha'])
@@ -585,50 +559,24 @@ apt-get -qq install -y python3-asn1crypto python3-cryptography >/dev/null
     return script
 
 
-def slot_credentials(config, role, ordinal):
+def install_service(config, role, ordinal, run, instance):
     slot = f'{role}-{ordinal}'
-    try:
-        batch = secret(config, f'{role}-{ordinal // SLOTS_PER_SECRET}')
-    except cloud.AzureError as exc:
-        if exc.status not in (403, 404):
-            raise
-        raise RuntimeError(f'{exc.controller_message()}; run tenon-azure refresh for {slot}') from exc
-    try:
-        return batch[slot]
-    except KeyError as exc:
-        raise RuntimeError(f'missing credentials for {slot}; run tenon-azure refresh') from exc
-
-
-def install_service(config, role, ordinal, run):
-    slot = f'{role}-{ordinal}'
-    credentials = slot_credentials(config, role, ordinal)
-    # An unused slot can outlive its staged client. Recovery needs a live
-    # service before it can renew, so validate the credentials before install.
-    client_cert(credentials['client']['crt'], f'{role}:{slot}')
-    if role == 'blip':
-        worker = x509.load_pem_x509_certificate(credentials['worker']['crt'].encode())
-        if worker.fingerprint(hashes.SHA256()).hex() != config['hosts'][slot]['pin']:
-            raise RuntimeError(f'worker identity does not match the pinned host {slot}')
     files = {}
-    service_client(config, files, role, credentials['client'])
+    if role == 'mortise':
+        script = replica(config, slot, slot, files, run, instance)
+        return start(run, script + unpack(files, run), ['mortise', 'azurevm'], f"{slot} {config['mortise_sha']}")
+    files.update(certificates(config, {'blip/worker': ('worker', ['blip:' + slot])}, run))
+    service_client(config, files, role, f'{role}:{slot}', run)
     flags = extensions(config, files, role, private_ip(slot), run)
     sha = config[role + '_sha']
     script = service_user(role) + binary(config, role) + link(role, sha)
-    if role == 'mortise':
-        service_unit(files, role, name=slot, extensions=flags)
-    else:
-        for suffix in ('key', 'crt'):
-            files[f'etc/blip/worker.{suffix}'] = credentials['worker'][suffix]
-        files['opt/tenon/59-blip.rules'] = config['udev']
-        for name in STORAGE_SCRIPTS:
-            files[f'opt/tenon/storage/{name}'] = (STORAGE / name).read_text()
-        service_unit(files, role, name=slot, extensions=flags)
+    files['opt/tenon/59-blip.rules'] = config['udev']
+    for name in STORAGE_SCRIPTS:
+        files[f'opt/tenon/storage/{name}'] = (STORAGE / name).read_text()
+    service_unit(files, role, name=slot, extensions=flags)
     script += unpack(files, run)
-    if role == 'blip':
-        # Use the same kernel-specific packages, persistent modules, udev and
-        # per-start storage preflight as a standalone demand reader.
-        script += f'BLIP_READ_MODE=demand bash {ROOT}/storage/host.sh install {slot} "$(uname -r)" >/dev/null\n'
-        script += blip_assets(config)
+    script += f'BLIP_READ_MODE=demand bash {ROOT}/storage/host.sh install {slot} "$(uname -r)" >/dev/null\n'
+    script += blip_assets(config)
     start(run, script, [role], f'{slot} {sha}')
 
 
@@ -650,8 +598,6 @@ install -d -m 0700 /var/lib/blip {BOOT_DIR}
 
 def start(run, script, units, enrollment):
     services = ' '.join(unit + '.service' for unit in units)
-    if 'azurevm' in units:
-        script += 'systemctl enable azurevm-activate.service\n'
     # A successful installation can lose its ARM response before the VM
     # is tagged. Replaying the same enrollment must not restart a live node.
     run(f'''if [ -e /opt/tenon/installed ]; then

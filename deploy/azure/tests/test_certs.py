@@ -85,6 +85,13 @@ class IssuerTest(unittest.TestCase):
         self.assertRaises(ValueError, self.invoke, 'server', '192.0.2.42')
         self.assertRaises(ValueError, self.invoke, 'server', '192.0.2.42', 'guest')
 
+    def test_worker_uri_is_issued_for_the_allocation_not_the_requested_subject(self):
+        self.invoke('worker')
+        self.check_leaf('worker', ['blip:blip-42'], 'blip:blip-42', {EKU.CLIENT_AUTH},
+                        [x509.UniformResourceIdentifier('urn:tenon:blip:blip-42')])
+        for name in ('blip:blip-01', 'blip:blip-1000', 'blip:*', 'mortise:mortise-0'):
+            self.assertRaises(ValueError, self.invoke, 'worker', name)
+
     def test_peer(self):
         self.invoke('peer')
         for cn in ('tenon:coordinator:1', 'tenon:coordinator:3', 'tenon:node:@0', 'tenon:node:@42', 'tenon:node:@999'):

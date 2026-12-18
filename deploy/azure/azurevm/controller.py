@@ -13,14 +13,14 @@ import time
 from uuid import uuid4
 from urllib.parse import urlencode
 
-from . import cloud, drain, guest, metrics, node, operations
+from . import cloud, drain, metrics, node, operations
 
 
 VMS = '/apis/azure.tenon.io/v1alpha1/azurevms'
 ACTIONS = '/apis/azure.tenon.io/v1alpha1/azureoperations'
 LEASE = 60
 WORKERS = 8
-_endpoints = node.SEEDS
+_endpoints = ()
 
 
 class Conflict(RuntimeError):
@@ -85,6 +85,13 @@ def items(tls, collection):
     path = collection
     while True:
         page = request(tls, path)
+        if page is None:
+            # The temporary executors start before bootstrap registers these
+            # two collections. Never interpret a missing drain collection or
+            # a lost continuation page as an empty inventory.
+            if path == collection and collection in (VMS, ACTIONS):
+                return
+            raise RuntimeError('missing inventory: ' + collection)
         yield from page['items']
         token = page['metadata'].get('continue')
         if not token:
@@ -92,19 +99,14 @@ def items(tls, collection):
         path = collection + '?' + urlencode({'continue': token})
 
 
-def heartbeat(tls, local, sha, stop):
+def heartbeat(tls, local, instance, sha, stop):
     path = VMS + '/' + local
     while not stop.is_set():
         try:
             vm = request(tls, path)
-            if vm:
-                status(tls, path, vm, executor={'sha': sha, 'at': int(time.time())})
+            if vm and (vm.get('status') or {}).get('vmID') == instance:
+                status(tls, path, vm, executor={'sha': sha, 'vmID': instance, 'at': int(time.time())})
                 metrics.heartbeat = int(time.time())
-                pending = Path('/opt/tenon/pending')
-                if pending.exists():
-                    op, _, target = pending.read_text().split()
-                    if sha == target:
-                        Path('/var/lib/azurevm/ack').write_text(f'{op} {sha}\n')
         except Exception:
             logging.exception('AzureVM heartbeat failed')
         stop.wait(10)
@@ -120,11 +122,12 @@ def sample_node(tls, vm):
     sample = exchange(tls, node.private_ip(name), '/tenon/admin/capacity', None, 'GET')
     if sample:
         path = VMS + '/' + name
-        report = dict(at=at, vmID=st['vmID'], values=sample)
+        report = dict(at=at, vmID=st['vmID'], values=sample, ready=ready(st['privateIP']),
+                      coordinator=bool(st.get('voter')) and ready(st['privateIP'], 8081))
         try:
             status(tls, path, vm, tenon=report)
         except Conflict:
-            # The seed heartbeat runs at the same cadence. Retry once on the
+            # A concurrent status update may win this race. Retry once on the
             # same instance, without replacing a newer report or a new slot.
             current = request(tls, path)
             live = (current or {}).get('status') or {}
@@ -134,17 +137,18 @@ def sample_node(tls, vm):
                 status(tls, path, current, tenon=report)
 
 
-def measurements(tls, ordinal):
-    # Stripe the read-only probes over the permanent seeds. A gap is observable;
-    # never turn probe failures into zero load or consume an operation worker.
+def measurements(tls, local):
+    # Continuously probe readiness, even with autoscaling disabled. A failed
+    # executor drops out of the sharding set after its heartbeat expires.
     with ThreadPoolExecutor(8) as workers:
         while True:
             try:
-                if any(p['spec']['role'] == 'tenon' and p['spec'].get('autoscaling')
-                       for p in items(tls, metrics.API + 'azurevmpools')):
-                    probes = [workers.submit(sample_node, tls, vm) for vm in items(tls, VMS)
-                              if vm['spec']['role'] == 'tenon' and node.slot_id(vm['metadata']['name'])[1]
-                              % len(node.SEEDS) == ordinal]
+                vms = list(items(tls, VMS))
+                executors = sorted(vm['metadata']['name'] for vm in vms
+                                   if ((vm.get('status') or {}).get('executor') or {}).get('at', 0) > time.time() - 25)
+                if local in executors:
+                    probes = [workers.submit(sample_node, tls, vm) for vm in vms if vm['spec']['role'] == 'tenon'
+                              and executors[node.slot_id(vm['metadata']['name'])[1] % len(executors)] == local]
                     for probe in probes:
                         try:
                             probe.result()
@@ -174,13 +178,9 @@ def sync(tls, config, pool, active):
                 or report.get('until', 0) > time.time()):
             continue
         req = op['spec']['request']
-        if name != 'current':
-            # Only non-disruptive work may occupy per-slot lanes.
-            if name != req.get('node') or req['action'] not in ('Stage', 'Enroll'):
-                continue
-            if name in guest.SEEDS and req['action'] == 'Enroll':
-                continue
-        if req.get('node') == f"tenon-{config['ordinal']}" and req['action'] != 'Check':
+        if name != req['node'] or name == config['local']:
+            continue
+        if req.get('installer') and req['installer'] != config['executor_sha']:
             continue
         active[name] = pool.submit(execute, tls, config, op)
         if len(active) >= WORKERS:
@@ -190,7 +190,7 @@ def sync(tls, config, pool, active):
 def execute(tls, config, op):
     name = op['metadata']['name']
     path = ACTIONS + '/' + name
-    local = f"tenon-{config['ordinal']}"
+    local = config['local']
     req = op['spec']['request']
     claim = uuid4().hex
     try:
@@ -224,7 +224,7 @@ def execute(tls, config, op):
     token = cloud.before_write.set(current)
     started = time.monotonic()
     try:
-        if req['action'] in ('Stage', 'Enroll'):
+        if req['action'] == 'Enroll':
             slots = [request(tls, VMS + '/' + req['node'])]
         else:
             slots = list(items(tls, VMS))
@@ -248,32 +248,41 @@ def execute(tls, config, op):
     status(tls, path, current(), **fields)
 
 
-def main(recovery_release=None):
+def main(recovery=None):
     with open('/etc/azurevm/config.json') as f:
         config = json.load(f)
+    global _endpoints
+    _endpoints = node.voters(config)
     cloud.CLIENT_ID = config['client_id']
     tls = ssl.create_default_context(cafile='/etc/azurevm/ca.crt')
     tls.load_cert_chain('/etc/azurevm/client.crt', '/etc/azurevm/client.key')
-    if not recovery_release:
+    if not recovery:
         metrics.serve(partial(items, tls), Path('/etc/blip-metrics/agent.yml').exists)
-        local = f"tenon-{config['ordinal']}"
-        Thread(target=heartbeat, args=(tls, local, node.bundle()[0], Event()), daemon=True).start()
-        Thread(target=measurements, args=(tls, config['ordinal']), daemon=True).start()
+        local = config['local']
+        config['executor_sha'] = node.bundle()[0]
+        Thread(target=heartbeat, args=(tls, local, config['vmID'], config['executor_sha'], Event()), daemon=True).start()
+        Thread(target=measurements, args=(tls, local), daemon=True).start()
     active = {}
     with ThreadPoolExecutor(WORKERS) as pool:
         while True:
             try:
-                if recovery_release:
-                    # Compete for normal leases, but never advertise a temporary
-                    # worker as the active binary or acknowledge activation.
+                if recovery:
+                    # A transient worker can compete only for the pinned operation.
+                    # It must not report a heartbeat for the installed binary.
+                    release, name, uid = recovery
                     plane, = items(tls, metrics.API + 'azurecontrolplanes')
-                    if (plane['spec']['release'] != recovery_release or plane['spec'].get('paused')
-                            or plane['status']['currentRelease'] == recovery_release):
+                    op = request(tls, ACTIONS + '/' + name)
+                    if (plane['spec']['release'] != release or plane['spec'].get('paused') or not op
+                            or op['metadata']['uid'] != uid or op['metadata'].get('deletionTimestamp')
+                            or op.get('status', {}).get('result') or name == config['local']):
                         return
-                sync(tls, config, pool, active)
+                    if op.get('status', {}).get('until', 0) <= time.time():
+                        execute(tls, config, op)
+                else:
+                    sync(tls, config, pool, active)
             except Exception:
                 logging.exception('AzureVM sync failed')
-            time.sleep(1 if recovery_release else 3)
+            time.sleep(1 if recovery else 3)
 
 
 if __name__ == '__main__':

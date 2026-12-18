@@ -23,8 +23,8 @@ BLIP = REPO / 'blip/deploy'
 
 def arguments(create):
     hosts = create.add_argument_group('VM pools')
-    hosts.add_argument('--tenon-replicas', type=int, default=3, help='storage/API nodes including the three seeds')
-    hosts.add_argument('--mortise-replicas', type=int, default=0, help='additional global Mortise VMs')
+    hosts.add_argument('--tenon-replicas', type=int, default=3, help='total serving storage/API instances')
+    hosts.add_argument('--mortise-replicas', type=int, default=3, help='total Mortise instances')
     hosts.add_argument('--mortise-size', default='Standard_D4ds_v6')
     hosts.add_argument('--blip-replicas', type=int, default=0, help='compute hosts; enables sandbox installation')
     hosts.add_argument('--blip-capacity', type=int, help='pre-enroll this many hosts for future scale-out')
@@ -55,19 +55,18 @@ def configure(args):
     for role, replicas, size in [('tenon', args.tenon_replicas, args.node_size),
                                  ('mortise', args.mortise_replicas, args.mortise_size),
                                  ('blip', args.blip_replicas, args.blip_size)]:
-        minimum = len(node.SEEDS) if role == 'tenon' else 0
-        if not minimum <= replicas <= SLOT_LIMIT:
-            raise ValueError(f'--{role}-replicas must be in {minimum}..{SLOT_LIMIT}')
+        minimum = 0 if role == 'blip' else 3
+        limit = {'tenon': 996, 'mortise': 64, 'blip': SLOT_LIMIT - 1}[role]
+        if not minimum <= replicas <= limit:
+            raise ValueError(f'--{role}-replicas must be in {minimum}..{limit}')
         if not operations.valid_size(size):
             raise ValueError(f'invalid {role} VM size')
         spec = dict(replicas=replicas, size=size, osDisk=node.LOCAL, zones=['1', '2', '3'])
         low, high, target, observe = (getattr(args, f'{role}_{k}') for k in
                                       ('min_replicas', 'max_replicas', 'target_utilization', 'observe_only'))
         if low is not None or high is not None or target is not None or observe:
-            maximum = SLOT_LIMIT
-            if role == 'mortise':
-                maximum = 64 - len(node.SEEDS)
-            elif role == 'blip':
+            maximum = limit
+            if role == 'blip':
                 maximum = args.blip_capacity if args.blip_capacity is not None else replicas
                 minimum = 3 if maximum >= 3 else 1
             if low is None or high is None or not minimum <= low <= replicas <= high <= maximum or high < 1:
@@ -87,10 +86,11 @@ def configure(args):
     if not args.guest_kernel:
         raise ValueError('--blip-replicas requires --guest-kernel')
     capacity = args.blip_replicas if args.blip_capacity is None else args.blip_capacity
-    if args.blip_replicas < 3 <= capacity:
+    if args.blip_replicas < 3:
         raise ValueError('striped images require at least three active Blip hosts')
-    if not args.blip_replicas <= capacity <= SLOT_LIMIT:
-        raise ValueError('--blip-capacity must cover the initial pool and be at most 1000')
+    if not args.blip_replicas <= capacity < SLOT_LIMIT:
+        raise ValueError('--blip-capacity must cover the initial pool and be at most 999')
+    capacity += 1  # reserved for surge, outside the autoscaling range
     if args.mortise_image is not None and not re.fullmatch(
             r'(?!local/)[a-z0-9][a-z0-9.:-]*/[a-z0-9_./-]+:[a-zA-Z0-9_][a-zA-Z0-9_.-]*', args.mortise_image):
         raise ValueError('--mortise-image must be REGISTRY/REPO:TAG')
@@ -148,7 +148,7 @@ def rootfs(tag, name, upload):
 
 
 def image(config, crane, upload):
-    tag = config['guest']['tag'] or 'tenon-mortise:' + config['controller_id']
+    tag = config['guest']['tag'] or 'tenon-mortise:' + config['vault']
     with tempfile.TemporaryDirectory() as temp:
         ca = Path(temp) / 'ca.crt'
         ca.write_text(config['server_ca'])
@@ -191,7 +191,7 @@ def install(config, kube):
         # calls that happen to use an Azure-style node name.
         registration = fabric.get(k, 'tenontenants', fabric.HOST_PREFIX + name)
         hosts[name] = fabric.host(registration, name)['uid']
-        fabric.grant_azure_drain(k, name, hosts[name], 'entra:' + config['controller_id'])
+        fabric.grant_azure_drain(k, name, hosts[name], 'azurevm:executor')
     setup('enable', 'mortise-system', '--isolated', '--cell', '0', '--cidr', guest['cidr'],
           '--snapshot', 'runtime', '--image', config['execution_image'])
     # Blip pins its projection on startup. Finish activation before the VM pool is published.
@@ -208,16 +208,21 @@ def install(config, kube):
     install_health(kube, hosts)
 
 
-def install_health(kube, hosts):
+def health_controller(hosts):
     # Mortise already reads host leases and pools across cells. Pin the same
     # infrastructure UIDs as Blip and the per-slot AzureVM drain grants.
     watches = [dict(name='leases', apiVersion='coordination.tenon.io/v1alpha1', resource='keepalives',
                     scope='all', metadataOnly=True, selector='compute.tenon.io/node'),
                dict(name='hosts', apiVersion='compute.tenon.io/v1alpha1', resource='bliphosts', metadataOnly=True),
-               dict(name='pools', apiVersion='compute.tenon.io/v1alpha1', resource='diskpools', metadataOnly=True),
+                dict(name='pools', apiVersion='compute.tenon.io/v1alpha1', resource='diskpools', metadataOnly=True),
+                dict(name='guests', apiVersion='compute.tenon.io/v1alpha1', resource='virtualmachinepools', passive=True),
                dict(name='slots', apiVersion='azure.tenon.io/v1alpha1', resource='azurevms', passive=True)]
     script = (Path(__file__).with_name('controllers') / 'blip-health.lua').read_text()
-    controller = dict(apiVersion='mortise.tenon.io/v1alpha1', kind='Controller',
-                      metadata=dict(name='azure-blip-health'),
-                      spec=dict(fleet=True, settings=dict(hosts=hosts), watches=watches, script=script))
+    return dict(apiVersion='mortise.tenon.io/v1alpha1', kind='Controller',
+                metadata=dict(name='azure-blip-health'),
+                spec=dict(fleet=True, settings=dict(hosts=hosts), watches=watches, script=script))
+
+
+def install_health(kube, hosts):
+    controller = health_controller(hosts)
     admin._kubectl(kube, 'apply', '--validate=false', '-f', '-', stdin=json.dumps(controller))

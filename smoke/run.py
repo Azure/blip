@@ -243,7 +243,7 @@ def lose_host(args, admin, delegated, execution, hosts, disk, k):
 
 
 def ready_pools(admin, target):
-    rows = listing(admin, 'azurevmpools')
+    rows = listing(admin, 'componentpools')
     for name, count in target.items():
         status = rows[name].get('status', {})
         require(status.get('phase') != 'Failed', f'{name}: {status}')
@@ -252,7 +252,7 @@ def ready_pools(admin, target):
     return True
 
 
-def scale(admin, observer, stage_clients):
+def scale(admin, observer):
     obj = get(observer, 'tenonnamespaces', 'default')
     uid = obj['metadata']['uid']
 
@@ -262,13 +262,11 @@ def scale(admin, observer, stage_clients):
         require(other['metadata']['uid'] == uid, 'observer lost its namespace')
         return ready_pools(admin, target)
 
-    initial = {n: get(admin, 'azurevmpools', n)['spec']['replicas'] for n in ['tenon', 'mortise', 'blip']}
+    initial = {n: get(admin, 'componentpools', n)['spec']['replicas'] for n in ['tenon', 'mortise', 'blip']}
     for delta in (1, 0):
         target = {name: count + delta for name, count in initial.items()}
         for name, count in target.items():
-            patch(admin, 'azurevmpools', name, {'spec': {'replicas': count}})
-        if delta:
-            stage_clients()
+            patch(admin, 'componentpools', name, {'spec': {'replicas': count}})
         wait(f'Scaling pools to {target}', converged, 1800)
 
 
@@ -327,7 +325,7 @@ def scenario(args, config, tenant, user, azure):
     completed(tenant, names, 1, 17)
     kubectl(tenant, 'delete', 'sandboxes', *names, '--wait=false')
     azure('kubeconfig')
-    scale(admin, delegated(tenants['observer']), lambda: azure('refresh', '-g', args.resource_group))
+    scale(admin, delegated(tenants['observer']))
     require(not missed, '; '.join(missed))
 
 
@@ -339,22 +337,18 @@ def main():
     parser.add_argument('--client-id', type=UUID)
     parser.add_argument('--user', type=UUID)
     parser.add_argument('--proxy', help='use Kubernetes aggregation with this kubeconfig')
-    parser.add_argument('--existing', action='store_true', help='use an already bootstrapped, empty installation')
-    parser.add_argument('up', nargs=argparse.REMAINDER, help='-- followed by tenon-azure up flags')
     args = parser.parse_args()
     entra = args.directory and args.client_id and args.user
     if not entra and (not args.proxy or any([args.directory, args.client_id, args.user])):
         parser.error('provide --directory, --client-id and --user, or --proxy')
-    if not args.existing and args.up[:1] != ['--']:
-        parser.error('supply tenon-azure up flags after --')
 
     def azure(*command):
         return subprocess.check_output([sys.executable, ROOT / 'deploy/azure/tenon-azure', *map(str, command),
                                         '--vault', args.vault], text=True).strip()
 
-    config = azure('kubeconfig') if args.existing else azure('up', '-g', args.resource_group, *args.up[1:])
+    config = azure('kubeconfig')
     admin, delegated = platform(config)
-    pools = listing(admin, 'azurevmpools')
+    pools = listing(admin, 'componentpools')
     target = {name: pools[name]['spec']['replicas'] for name in ('tenon', 'mortise', 'blip')}
     wait('Bringing all hosts online before image import', lambda: ready_pools(admin, target), 1800)
 

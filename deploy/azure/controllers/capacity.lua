@@ -88,8 +88,24 @@ local function publish(tx, pool, cp, o, batches)
            previousReplicas = d.previousReplicas, desiredReplicas = d.desiredReplicas})
     end
   end
+  local change = {status = {autoscaling = state}}
+  local d = prev.lastDecision
+  if pool.status and pool.status.declinedUID then change.status.declinedUID = null end
+  if d and d.result == "Pending" then
+    if d.candidateUID and d.candidateUID == pool.status.declinedUID and pool.spec.replicas == d.desiredReplicas then
+      change.spec = {replicas = d.previousReplicas}
+      state.lastDecision = {result = "Declined", finished = o.at}
+    elseif pool.spec.replicas ~= d.desiredReplicas or (pool.status.phase == "Ready" and o.ready == d.desiredReplicas) then
+      state.lastDecision = {result = pool.spec.replicas == d.desiredReplicas and "Ready" or "Superseded", finished = o.at}
+    end
+  elseif rec.ready and not pool.spec.autoscaling.observeOnly then
+    change.spec = {replicas = rec.replicas}
+    state.lastDecision = {started = o.at, previousReplicas = pool.spec.replicas,
+      desiredReplicas = rec.replicas, reason = rec.reason, result = "Pending", finished = null,
+      candidateUID = rec.replicas < pool.spec.replicas and o.tailUID or null}
+  end
   tx:expect("pools", key(pool), pool.metadata.resourceVersion)
-  tx:patch("pools", key(pool), {status = {autoscaling = state}})
+  tx:patch("pools", key(pool), change)
 end
 
 function reconcile(k)
@@ -97,7 +113,7 @@ function reconcile(k)
   for _, pool in ipairs(tx:list("pools", "pools")) do
     if pool.spec.autoscaling and not pool.metadata.deletionTimestamp then pools[pool.spec.role] = pool end
   end
-  local cp = next(pools) and begin(""):get("planes", "default")
+  local cp = next(pools) and tx:get("planes", "default")
   if cp and cp.status and not cp.metadata.deletionTimestamp then
     local samples = observations(pools, tx:list("slots", "slots"))
     for role, pool in pairs(pools) do publish(tx, pool, cp, samples[role], batches) end

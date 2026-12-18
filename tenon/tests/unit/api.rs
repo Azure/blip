@@ -835,7 +835,8 @@ async fn tenant_requests_recheck_the_connection_credential() {
     let tenants = "/apis/tenon.io/v1/tenontenants";
     let obj = json!({"metadata":{"name":"t"},"spec":{"clientCA":ca}});
     update(Method::POST, tenants, obj).await;
-    let auth = authn::ClientAuth { registry: api.registry(), direct: None, peer: None };
+    let auth =
+        authn::ClientAuth { registry: api.registry(), direct: None, services: None, peer: None };
     let p = auth.classify(&leaf[0], &[], rustls::pki_types::UnixTime::now()).unwrap().unwrap();
     let req = |path: &str| Request::get(format!("/tenants/{}{path}", p.uid)).body(Boom).unwrap();
     let get = |path| route_authenticated(&api, plain(), Some(p.clone()), req(path));

@@ -4,8 +4,9 @@ metadata: {name: azure-rollout}
 spec:
   watches:
   - {name: planes, apiVersion: azure.tenon.io/v1alpha1, resource: azurecontrolplanes, scope: all}
-  - {name: releases, apiVersion: azure.tenon.io/v1alpha1, resource: azurereleases, scope: all}
-  - {name: pools, apiVersion: azure.tenon.io/v1alpha1, resource: azurevmpools, scope: all}
+  - {name: releases, apiVersion: deploy.tenon.io/v1alpha1, resource: componentreleases, scope: all}
+  - {name: pools, apiVersion: deploy.tenon.io/v1alpha1, resource: componentpools, scope: all}
+  - {name: instances, apiVersion: deploy.tenon.io/v1alpha1, resource: componentinstances, scope: all}
   - {name: slots, apiVersion: azure.tenon.io/v1alpha1, resource: azurevms, scope: all}
   - {name: actions, apiVersion: azure.tenon.io/v1alpha1, resource: azureoperations, scope: all}
   - {name: members, apiVersion: coordination.tenon.io/v1alpha1, resource: keepalives, scope: all, selector: mortise.tenon.io/keepalive=member}

@@ -8,7 +8,7 @@ Licensed under the MIT License. -->
 
 Blip provides a Kubernetes-native platform for running workloads in isolated virtual machines with durable, persistent workspaces. Run any command with fast startup, then resume it later or from another machine.
 
-For [Azure deployment](deploy/azure/README.md#deploy-from-the-repo-root), configure `.deploy.env` at the repository root and run `make deploy`.
+For [Azure deployment](deploy/azure/README.md#deploy-from-the-repo-root), configure `.deploy.env`, run `make bootstrap` once, then `make release` for the first and subsequent releases.
 
 ## Contributing
 

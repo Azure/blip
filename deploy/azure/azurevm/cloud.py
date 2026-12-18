@@ -66,10 +66,10 @@ class AzureError(RuntimeError):
         # Give the operator a scope to check without publishing Azure's error body.
         if self.status != 403:
             return self.code
-        if match := re.match(r'/keys/(tenon-(?:server|peer|edge|worker))/', self.path):
+        if match := re.match(r'/keys/(tenon-(?:server|peer|edge|worker|service))/', self.path):
             role = 'Key Vault Crypto User on ' + match[1]
-        elif match := re.fullmatch(r'/secrets/(tenon-(?:replica|mortise|blip)-[0-9]+)', self.path):
-            role = 'Key Vault Secrets User on ' + match[1]
+        elif '/privateDnsZones/' in self.path:
+            role = 'Private DNS Zone Contributor on the voter zone'
         elif self.path.startswith('/subscriptions/'):
             role = 'Virtual Machine Contributor on the resource group'
             if self.code == 'LinkedAuthorizationFailed' and '/virtualMachines/' in self.path:
@@ -79,8 +79,9 @@ class AzureError(RuntimeError):
         return f'{self.code}; check controller grants: {role}'
 
 
-def request(resource, method, url, body=None):
+def request(resource, method, url, body=None, *, conditions=None):
     headers = {'Authorization': 'Bearer ' + token(resource), 'Content-Type': 'application/json'}
+    headers.update(conditions or {})
     data = json.dumps(body).encode() if body is not None else None
     for attempt in range(5):
         try:
@@ -233,16 +234,12 @@ def grant_controller(config, principal, *, remove=False):
         roles.append((config['monitoring']['identity_id'], 'Managed Identity Operator', 'f1a07417-d97a-45cb-824c-7a7467783830'))
     if not remove:
         roles.append((config['identity_id'], 'Managed Identity Operator', 'f1a07417-d97a-45cb-824c-7a7467783830'))
-        domains = ['server', 'peer']
-        # Refresh reconstructs its config from tenon-cluster, which stores
-        # the worker CA but not the internal load balancer resource IDs.
+        roles.append((config['dns'], 'Private DNS Zone Contributor', 'b12aa53e-6015-4669-85d0-8515ebb3ae7f'))
+        domains = ['server', 'peer', 'service']
         if 'worker_ca' in config or 'extension_pool' in config:
             domains.extend(['edge', 'worker'])
-        secrets = [f'replica-{n}' for n in range(config['replicas'])] + config.get('slot_secrets', [])
         roles.extend((f"{config['vault_id']}/keys/tenon-{domain}", 'Key Vault Crypto User',
                       '12338af0-0e69-4776-bea7-57ae8d297424') for domain in domains)
-        roles.extend((f"{config['vault_id']}/secrets/tenon-{secret}", 'Key Vault Secrets User',
-                      '4633458b-17de-408a-b874-0445c86b69e6') for secret in secrets)
     if config['defer_grants']:
         action = 'remove' if remove else 'assign'
         print(f'Controller identity {principal}: {action} externally:', file=sys.stderr)

@@ -38,7 +38,7 @@ def agent(config, slot):
     role, _, ordinal = slot.partition('-')
     labels = dict(deployment=config['vault'], role=role, region=config['location'], instance=slot,
                   zone=config.get('zone', str(1 + int(ordinal) % 3)))
-    targets = {guest.UNITS[c]: PORTS[c] for c in guest.components(slot)}
+    targets = {guest.UNITS[c]: PORTS[c] for c in guest.components(slot, config.get('genesis'), config.get('voter'))}
     targets.update(host=9100, agent=9095)
     jobs = []
     for job, port in targets.items():
@@ -78,7 +78,7 @@ cd /opt/tenon/metrics
 fi
 ln -sfn {binary}-{version} {binary}
 '''
-    for component in guest.components(slot):
+    for component in guest.components(slot, config.get('genesis'), config.get('voter')):
         folder = f'/etc/systemd/system/{guest.UNITS[component]}.service.d'
         script += f'''mkdir -p {folder}
 cat > {folder}/metrics.conf <<'EOF'

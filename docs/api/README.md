@@ -27,9 +27,7 @@ Each page documents one served version. Follow a field link for its nested field
 | --- | --- | --- |
 | [AzureControlPlane](azure.tenon.io/v1alpha1/AzureControlPlane.md) | Cluster | Desired deployment. |
 | [AzureOperation](azure.tenon.io/v1alpha1/AzureOperation.md) | Cluster | One Azure side effect authorized by Mortise. |
-| [AzureRelease](azure.tenon.io/v1alpha1/AzureRelease.md) | Cluster | Immutable set of content-addressed Azure artifacts. |
-| [AzureVM](azure.tenon.io/v1alpha1/AzureVM.md) | Cluster | Pool-managed logical slot. |
-| [AzureVMPool](azure.tenon.io/v1alpha1/AzureVMPool.md) | Cluster | Desired Azure capacity. |
+| [AzureVM](azure.tenon.io/v1alpha1/AzureVM.md) | Cluster | Disposable Azure provider binding for one component instance. |
 
 ## Compute · `compute.tenon.io/v1alpha1`
 
@@ -57,6 +55,14 @@ Each page documents one served version. Follow a field link for its nested field
 | Kind | Scope | Purpose |
 | --- | --- | --- |
 | [Keepalive](coordination.tenon.io/v1alpha1/Keepalive.md) | Cluster | A lease for reporting heartbeats or claiming a shard. |
+
+## Deploy · `deploy.tenon.io/v1alpha1`
+
+| Kind | Scope | Purpose |
+| --- | --- | --- |
+| [ComponentInstance](deploy.tenon.io/v1alpha1/ComponentInstance.md) | Cluster | A single incarnation of a component, owned by its pool UID. |
+| [ComponentPool](deploy.tenon.io/v1alpha1/ComponentPool.md) | Cluster | Desired capacity and replacement policy for one component. |
+| [ComponentRelease](deploy.tenon.io/v1alpha1/ComponentRelease.md) | Cluster | Immutable set of content-addressed Azure artifacts. |
 
 ## Mortise · `mortise.tenon.io/v1alpha1`
 

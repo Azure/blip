@@ -212,6 +212,7 @@ async fn run_node(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut retention = Duration::from_secs(3600);
     let (mut max_read, mut max_write) = (400usize, 200usize);
     let (mut cert, mut key, mut client_ca, mut data) = (None, None, None, Vec::<PathBuf>::new());
+    let mut service_ca = None;
     let (mut issuer, mut signing_key, mut extra_keys) = (None, None, vec![]);
     let mut extensions = None;
     let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
@@ -228,6 +229,7 @@ async fn run_node(args: &[String]) -> Result<(), Box<dyn Error>> {
             "--cert" => cert = Some(value),
             "--key" => key = Some(value),
             "--client-ca" => client_ca = Some(value),
+            "--service-ca" => service_ca = Some(value),
             "--extensions" => extensions = Some(Arc::new(api::Extensions::load(&value)?)),
             "--workload-issuer" => issuer = Some(value),
             "--workload-signing-key" => signing_key = Some(value),
@@ -299,6 +301,14 @@ async fn run_node(args: &[String]) -> Result<(), Box<dyn Error>> {
             .into());
     }
     anchors.extend(keys);
+    let service_roots = service_ca.as_deref().map(authn::load_roots).transpose()?;
+    if let Some(roots) = &service_roots {
+        let keys = authn::anchor_ids(roots)?;
+        if !anchors.is_disjoint(&keys) {
+            return Err("--service-ca requires a dedicated signing key".into());
+        }
+        anchors.extend(keys);
+    }
     let reserved = authn::Reserved { anchors, peer_oidc: peers.audience() };
     let generation = ordinal.map(|n| Generation::load(n, &mut data)).transpose()?;
     if let Some(g) = &generation {
@@ -418,6 +428,7 @@ async fn run_node(args: &[String]) -> Result<(), Box<dyn Error>> {
     let client_auth = Arc::new(authn::ClientAuth {
         registry,
         direct: Some(client_verifier),
+        services: service_roots.as_deref().map(authn::verifier).transpose()?,
         peer: peer_verifier,
     });
     let mut config = rustls::ServerConfig::builder()

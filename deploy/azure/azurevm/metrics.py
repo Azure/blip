@@ -13,7 +13,7 @@ from . import guest, monitoring
 
 API = '/apis/azure.tenon.io/v1alpha1/'
 BOUNDS = (0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1200, 3600, float('inf'))
-OPERATIONS = ('Check', 'Stage', 'Enroll', 'Activate', 'Attach', 'Release', 'Retire', 'Drain', 'Cleanup', 'Renew', 'Other')
+OPERATIONS = ('Enroll', 'Transfer', 'Drain', 'Retire', 'Release', 'Other')
 lock = Lock()
 attempts = {(op, result): 0 for op in OPERATIONS for result in ('ok', 'retry')}
 bins = {op: [0] * len(BOUNDS) for op in OPERATIONS}
@@ -67,7 +67,7 @@ def capacity(role, policy, state):
 
 def inventory(items):
     lines = []
-    for pool in items(API + 'azurevmpools'):
+    for pool in items('/apis/deploy.tenon.io/v1alpha1/componentpools'):
         spec, status = pool['spec'], pool.get('status') or {}
         role = spec['role']  # unique and enum-constrained by the resource definition
         for name, value in [('desired', spec['replicas']), ('ready', status.get('readyReplicas', 0)),
@@ -80,7 +80,8 @@ def inventory(items):
         if not slot.partition('-')[2].isdigit() or slot.partition('-')[0] not in ('tenon', 'mortise', 'blip'):
             continue
         status = vm.get('status') or {}
-        for service in ['host', 'agent', *(guest.UNITS[c] for c in guest.components(slot))]:
+        running = status.get('running') or guest.components(slot)
+        for service in ['host', 'agent', *(guest.UNITS[c] for c in running if c in guest.UNITS)]:
             lines.append(f'blip_azure_expected_target{{slot="{slot}",service="{service}"}} 1')
         machine = status.get('machine', '')
         if machine and re.fullmatch(r'[a-zA-Z0-9_.-]{1,64}', machine):

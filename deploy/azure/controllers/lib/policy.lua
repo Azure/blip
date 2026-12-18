@@ -4,13 +4,12 @@ function capacity_policy(pool, plane)
   local lo, hi = 0, 1000
   local zones = s.zones or {"1", "2", "3"}
   if s.role == "tenon" then
-    lo, hi = 3, 3 + 332 * #zones
-    if zones[1] == "1" then hi = hi + 1 end -- ordinal 999 is in zone one
+    lo, hi = 3, 996 -- reserve a free storage ordinal in every rack
   elseif s.role == "blip" then
-    hi = plane.blipCapacity or 0
-    lo = hi >= 3 and 3 or 1
+    hi = (plane.blipCapacity or 0) - (s.maxSurge or 1)
+    lo = 3
   else
-    hi = math.min(61, plane.mortiseCapacity or 0) -- 64 global shards, including seed workers
+    lo, hi = 3, 64 -- one global shard per worker at saturation
   end
   local stamp = table.concat({s.replicas, s.size, s.osDisk or "", table.concat(zones), p.minReplicas,
     p.maxReplicas, p.targetUtilization or 0.70, tostring(p.observeOnly or false), hi}, ":")

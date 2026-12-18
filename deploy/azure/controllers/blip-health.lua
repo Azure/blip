@@ -1,5 +1,5 @@
 -- Fleet events are hints. Only read the infrastructure tenant pinned by
--- bootstrap, even when another tenant has a Keepalive with the same name.
+-- fabric setup, even when another tenant has a Keepalive with the same name.
 local NODE = "compute.tenon.io/node"
 
 function changed(_, _, uid, obj)
@@ -8,11 +8,16 @@ function changed(_, _, uid, obj)
 end
 
 local function heartbeat(uid, name, instance)
-  local host, lease, pool = begin(uid):reads({"hosts", name}, {"leases", name}, {"pools", name})
+  local host, lease, pool, guests = begin(uid):reads({"hosts", name}, {"leases", name}, {"pools", name},
+                                                    {"guests", "default/mortise-system"})
   local status = host and host.status or {}
   local spec = lease and lease.spec or {}
   local state, at = spec.state or {}, time(spec.renewTime)
   local since = time(state.interval)
+  -- Agent and disk health alone do not mean that the replacement can run
+  -- work. Require a fresh projection of the common execution pool, including
+  -- the local runtime image, from this host session before counting capacity.
+  local g = guests and guests.status or {}
   if not host or host.metadata.deletionTimestamp or not status.ready or status.storageOnly
       or (host.metadata.labels or {})[NODE] ~= name or (host.metadata.annotations or {})["compute.tenon.io/drain"]
       or not pool or pool.metadata.deletionTimestamp or (pool.metadata.labels or {})[NODE] ~= name
@@ -21,12 +26,14 @@ local function heartbeat(uid, name, instance)
       or (lease.metadata.labels or {})[NODE] ~= name
       or state.hostUID ~= host.metadata.uid or not status.agent or state.agent ~= status.agent
       or state.startup or not at or not since or since > at or at > now()
-      or now() - at >= (spec.durationSeconds or 0) then return end
+      or now() - at >= (spec.durationSeconds or 0)
+      or not g.healthy or guests.metadata.deletionTimestamp or not g.heartbeat
+      or g.heartbeat < since or g.heartbeat > now() or now() - g.heartbeat >= 30 then return end
   local cap = status.capacity or {}
   return {tenantUID = uid, hostUID = host.metadata.uid, poolUID = pool.metadata.uid,
           cpus = cap.cpus or 0, memoryMiB = cap.memoryMiB or 0,
           sizeGiB = pool.status.sizeGiB or 0, freeMiB = pool.status.freeMiB or 0,
-          vmID = instance, at = at, since = since, expires = at + spec.durationSeconds}
+          vmID = instance, at = math.min(at, g.heartbeat), since = since, expires = at + spec.durationSeconds}
 end
 
 function reconcile(name)

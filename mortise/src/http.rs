@@ -1,5 +1,5 @@
 //! Two mutually authenticated HTTP listeners.
-//! Lua owns routing and policy. Only a pinned worker certificate supplies a peer name.
+//! Lua owns routing and policy. Only a verified worker certificate supplies a peer name.
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::error::Error;
@@ -42,9 +42,10 @@ struct Config {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Worker {
-    pin: String,
+#[serde(rename_all = "lowercase")]
+enum Worker {
+    Pin(String),
+    Uri(String),
 }
 
 pub struct Server {
@@ -53,13 +54,24 @@ pub struct Server {
     workers: SocketAddr,
     worker_tls: TlsAcceptor,
     pins: HashMap<[u8; 32], String>,
+    identities: HashMap<String, String>,
 }
 
 impl Server {
     pub fn load(path: &str) -> std::result::Result<Arc<Self>, Box<dyn Error>> {
         let config: Config = serde_json::from_slice(&std::fs::read(path)?)?;
         let mut pins = HashMap::new();
-        for (name, Worker { pin }) in config.hosts {
+        let mut identities = HashMap::new();
+        for (name, identity) in config.hosts {
+            let pin = match identity {
+                Worker::Uri(uri) => {
+                    if uri.is_empty() || identities.insert(uri, name).is_some() {
+                        return Err("empty or duplicate worker URI".into());
+                    }
+                    continue;
+                }
+                Worker::Pin(pin) => pin,
+            };
             if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(format!("invalid worker pin for {name}").into());
             }
@@ -78,7 +90,27 @@ impl Server {
             workers: config.workers,
             worker_tls: config.worker_tls.server().map_err(tls_error)?,
             pins,
+            identities,
         }))
+    }
+
+    // Called only after the dedicated worker mTLS acceptor verified this leaf.
+    // Static installations pin the exact certificate. A fleet issuer instead
+    // binds a single URI SAN to an allocation so its replacement can rekey.
+    fn worker(
+        &self,
+        cert: &tokio_rustls::rustls::pki_types::CertificateDer<'_>,
+    ) -> Option<&String> {
+        if let Some(name) = self.pins.get(digest(&SHA256, cert).as_ref()) {
+            return Some(name);
+        }
+        let leaf = webpki::EndEntityCert::try_from(cert).ok()?;
+        let mut sans = leaf.valid_uri_names();
+        let uri = sans.next()?;
+        if sans.next().is_some() {
+            return None;
+        }
+        self.identities.get(uri)
     }
 }
 
@@ -119,7 +151,7 @@ where
                     .1
                     .peer_certificates()
                     .and_then(|chain| chain.first())
-                    .and_then(|cert| server.pins.get(digest(&SHA256, cert).as_ref()))
+                    .and_then(|cert| server.worker(cert))
                     .cloned()
             } else {
                 None

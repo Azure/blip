@@ -34,6 +34,20 @@ fn registration_without_credentials_and_validation() {
 }
 
 #[test]
+fn delegated_service_names_are_disjoint_from_admins_and_tenants() {
+    let group = ["mortise".into()];
+    assert!(service_identity("azurevm:executor", &[]));
+    assert!(service_identity("mortise:mortise-1002", &group));
+    assert!(service_identity("blip:blip-999", &[]));
+    for name in ["entra:admin", "mortise:mortise-01", "mortise:mortise-1003", "blip:blip-1000"] {
+        assert!(!service_identity(name, &[]));
+        assert!(!service_identity(name, &group));
+    }
+    assert!(!service_identity("azurevm:executor", &group));
+    assert!(!service_identity("mortise:mortise-1", &["mortise".into(), "system:masters".into()]));
+}
+
+#[test]
 fn platform_only_tenants_cannot_enroll_external_identities() {
     let issuer = json!({"issuerURL":"https://id.example", "clientID":"kubectl"});
     for label in ["blip.tenon.io/infrastructure", "mortise.tenon.io/execution"] {
@@ -395,6 +409,7 @@ fn reissued_ca_keys_and_ambiguous_chains_are_rejected() {
     let mut cv = ClientAuth {
         registry: watch::channel(Arc::new(tenant)).1,
         direct: Some(verifier(&certificates(&pem("root")).unwrap()).unwrap()),
+        services: None,
         peer: None,
     };
     assert!(cv.classify(&leaf, &[], UnixTime::now()).unwrap().is_some());

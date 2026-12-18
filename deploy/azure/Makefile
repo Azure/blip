@@ -1,29 +1,27 @@
-.PHONY: help build check test venv guest-assets status deploy release
+.PHONY: help build build-control check test venv guest-assets status bootstrap release
 .DEFAULT_GOAL := help
 controller_deploy := manifests
-libs_rollout := controllers/lib/policy.lua
-libs_capacity := $(libs_rollout) controllers/lib/observations.lua controllers/lib/scaling.lua
+libs_rollout := controllers/lib/azure.lua
+libs_capacity := controllers/lib/policy.lua controllers/lib/observations.lua controllers/lib/scaling.lua
 include ../../controllers.mk
 
 help:
-	@echo '  deploy  Bootstrap or verify the repo-root .deploy.env target (WAIT defaults to 30m)'
+	@echo '  bootstrap  Start the temporary control plane in CONFIG'
 	@echo '  status  Show the control plane, pools and operations (set KUBECONFIG)'
 	@echo '  release Build, publish and roll out compatible binaries (WAIT defaults to 45m)'
 	@echo '  venv    Prepare .local/venv for the CLI and tests (uv or venv + pip, Python 3.11+)'
 	@echo '  guest-assets  Build Ubuntu 24.04 guest assets in .local (Docker, Rust, cpio, zstd)'
-	@echo '  build   Build the Linux amd64 release binaries for tenon-azure up --skip-build'
+	@echo '  build   Build the Linux amd64 release binaries'
 	@echo '  check   Check that the CLI loads and show its usage'
 	@echo '  test    Run local tests (Lua 5.4, Python 3.11+, asn1crypto, cryptography, PyYAML)'
 
-# Use MAKE_COMMAND so a dry run never executes the recipe containing the deployer.
-deploy: WAIT = 30m
-deploy: venv
-	@kube=$$(.local/venv/bin/python3 -B tenon-azure deploy) && \
-		$(MAKE_COMMAND) status KUBECONFIG="$$kube" WAIT="$(WAIT)"
+CONFIG ?= ../../.deploy.env
+bootstrap: venv controllers
+	./bootstrap --config "$(CONFIG)"
 
 release: WAIT = 45m
-release: venv
-	.local/venv/bin/python3 -B tenon-azure release --timeout "$(WAIT)" $(if $(DRY_RUN),--dry-run)
+release: venv controllers
+	./release --config "$(CONFIG)" --timeout "$(WAIT)" $(if $(DRY_RUN),--dry-run)
 
 dependencies := asn1crypto==1.5.1 cryptography==46.0.5 PyYAML==6.0.3
 venv:
@@ -64,25 +62,28 @@ guest-assets: .local/kernel/$(kernel).ready .local/cloud-hypervisor
 	MODULES=$(CURDIR)/.local/kernel/modules ../../blip/shim/build.sh --vsock
 	sha256sum .local/kernel/vmlinuz .local/cloud-hypervisor ../../blip/shim/target/guest.cpio
 
-build:
+build-control:
 	$(MAKE) -C ../../tenon release
 	$(MAKE) -C ../../mortise release
+
+build: build-control
 	$(MAKE) -C ../../blip release
 
 status:
 	test -f "$(KUBECONFIG)"
 ifneq ($(WAIT),)
-	kubectl --kubeconfig "$(KUBECONFIG)" wait --timeout="$(WAIT)" --for=jsonpath='{.status.phase}'=Ready azurevmpools --all
+	kubectl --kubeconfig "$(KUBECONFIG)" wait --timeout="$(WAIT)" --for=jsonpath='{.status.phase}'=Ready componentpools --all
 	kubectl --kubeconfig "$(KUBECONFIG)" wait --timeout="$(WAIT)" --for=jsonpath='{.status.phase}'=Ready azurecontrolplane/default
 endif
 	kubectl --kubeconfig "$(KUBECONFIG)" --request-timeout=30s get azurecontrolplane default -o custom-columns=PHASE:.status.phase,RELEASE:.status.currentRelease,MESSAGE:.status.message
-	kubectl --kubeconfig "$(KUBECONFIG)" --request-timeout=30s get azurevmpools -o custom-columns=POOL:.metadata.name,DESIRED:.spec.replicas,READY:.status.readyReplicas,UPDATED:.status.updatedReplicas,PHASE:.status.phase,MESSAGE:.status.message
+	kubectl --kubeconfig "$(KUBECONFIG)" --request-timeout=30s get componentpools -o custom-columns=POOL:.metadata.name,DESIRED:.spec.replicas,READY:.status.readyReplicas,UPDATED:.status.updatedReplicas,PHASE:.status.phase,MESSAGE:.status.message
 	kubectl --kubeconfig "$(KUBECONFIG)" --request-timeout=30s get azurevms,azureoperations -o custom-columns=NAME:.metadata.name,PHASE:.status.phase,MESSAGE:.status.message
 
 check:
 	python3 -B tenon-azure --help
 
 test:
+	lua5.4 tests/blip-health.lua
 	lua5.4 tests/capacity.lua
 	lua5.4 tests/rollout.lua
 	python3 -B -m unittest discover -s tests

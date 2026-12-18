@@ -432,6 +432,7 @@ dependencies = [
  "hyper-util",
  "mlua",
  "ring",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "tenon-client",

@@ -32,7 +32,7 @@ class Signer:
 class InstallTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.signers = {domain: Signer() for domain in ('client', 'server', 'peer')}
+        cls.signers = {domain: Signer() for domain in ('client', 'server', 'peer', 'service')}
         cls.cas = {domain + '_ca': certs.issue(s, s.key.public_key(), domain).decode()
                    for domain, s in cls.signers.items()}
 
@@ -42,7 +42,7 @@ class InstallTest(unittest.TestCase):
         self.root = Path(tmp.name)
         for path in ('usr/local/bin', 'etc/systemd/system', 'run'):
             (self.root / path).mkdir(parents=True)
-        self.config = dict(self.cas, public_ip='192.0.2.1', groups=24, cores=1, cells=2,
+        self.config = dict(self.cas, dns='zone/demo.internal', public_ip='192.0.2.1', groups=24, cores=1, cells=2,
                            bootstrap_ca='BOOTSTRAP\n', workload_key='PRIVATE KEY',
                            admin_id='ADMIN', client_key_id='CLIENT', peer_key_id='PEER', server_key_id='SERVER',
                            rg_id='rg', location='canadacentral', vault='vault', subnet='subnet', pool='pool',
@@ -53,9 +53,6 @@ class InstallTest(unittest.TestCase):
         cloud = Mock()
         cloud.signer.side_effect = lambda config, domain: self.signers[domain]
         cloud.binary_url.side_effect = lambda config, name: f'https://example.org/{name}?sig=SECRET'
-        self.clients = [certs.clients(self.signers['client'], self.signers['client'].key.public_key(), n,
-                                     self.config['controller_id']) for n in range(3)]
-        cloud.request.side_effect = lambda _, method, url: ({'value': json.dumps(self.clients[int(url.split('?')[0][-1])])}, {})
         (self.root / 'bundle.tar').write_bytes(node.bundle()[1])
         self.enterContext(patch.object(node, 'cloud', cloud))
 
@@ -106,23 +103,25 @@ curl() {
         units = ('tenon-node', 'tenon-coordinator', 'mortise', 'azurevm')
         self.config['infrastructure'] = [{'location': 'canadacentral', 'adminKey': 'secret'}]
         with patch.object(node, 'HERE', src):
-            node.install(self.config, 0, self.run_guest)
+            node.install(dict(self.config, genesis=True), 0, self.run_guest, 'vm')
             keys = {p: p.read_bytes() for p in self.root.glob('etc/*/*.key') if p.name != 'workload.key'}
             self.assertEqual(len(set(keys.values())), 5)
             services = (self.root / 'services').read_text()
-            node.install(self.config, 0, self.run_guest)
+            node.install(dict(self.config, genesis=True), 0, self.run_guest, 'vm')
             self.assertEqual((self.root / 'services').read_text(), services)
             for p, data in keys.items():
                 self.assertEqual(p.read_bytes(), data)
         self.check_cert('tenon/coordinator', 'peer', 'tenon:coordinator:1')
-        self.check_cert('mortise/client', 'client', 'mortise:mortise-0', 'mortise')
-        self.check_cert('azurevm/client', 'client', 'entra:' + self.config['controller_id'])
+        self.check_cert('mortise/client', 'service', 'mortise:mortise-1000', 'mortise')
+        self.check_cert('azurevm/client', 'service', 'azurevm:executor')
         for name in ('mortise', 'azurevm'):
             self.assertEqual((self.root / f'etc/{name}/ca.crt').read_text(), self.cas['server_ca'])
         config = self.root / 'etc/azurevm/config.json'
         self.assertEqual(config.stat().st_mode & 0o777, 0o640)
         worker = json.loads(config.read_text())
-        self.assertEqual(worker['controller_id'], self.config['controller_id'])
+        self.assertEqual(worker['local'], 'tenon-0')
+        self.assertEqual(worker['vmID'], 'vm')
+        self.assertNotIn('genesis', worker)
         for key in ('client_key_id', 'admin_id', 'bootstrap_ca', 'infrastructure'):
             self.assertNotIn(key, worker)
         # The isolated seed needs to import the controller and provision workers from its own bundle.
@@ -139,23 +138,23 @@ curl() {
         self.root = self.root / 'worker'
         (self.root / 'run').mkdir(parents=True)
         with patch.object(node, 'HERE', bundle):
-            node.install(dict(worker, tenon_sha=self.config['tenon_sha']), 3, self.run_guest)
+            node.install(dict(worker, tenon_sha=self.config['tenon_sha']), 3, self.run_guest, 'worker')
         self.check_cert('tenon/node', 'peer', 'tenon:node:@3')
 
     def test_other_seed(self):
-        node.install(self.config, 2, self.run_guest)
+        node.install(dict(self.config, genesis=True), 2, self.run_guest, 'vm')
         self.check_cert('tenon/coordinator', 'peer', 'tenon:coordinator:3')
         self.assertEqual((self.root / 'etc/tenon/client-ca.crt').read_text(), self.cas['client_ca'] + 'BOOTSTRAP\n')
         units = self.root / 'etc/systemd/system'
-        self.check_cert('mortise/client', 'client', 'mortise:mortise-2', 'mortise')
-        self.assertIn('--name mortise-2 ', (units / 'mortise.service').read_text())
+        self.check_cert('mortise/client', 'service', 'mortise:mortise-1002', 'mortise')
+        self.assertIn('--name mortise-1002 ', (units / 'mortise.service').read_text())
         coordinator = (units / 'tenon-coordinator.service').read_text()
         self.assertEqual(coordinator.count('--node '), 3)
         self.assertIn('--node 1002=10.42.0.13:7000', coordinator)
         self.assertIn('--max-requests-inflight 400 --max-mutating-requests-inflight 200',
                       (units / 'tenon-node.service').read_text())
 
-    def test_fleet_services_routes_and_pinned_worker(self):
+    def test_fleet_services_routes_and_rekeyable_worker(self):
         signers = {**self.signers, 'edge': Signer(), 'worker': Signer()}
         self.signers = signers
         names = ('cloud-hypervisor', 'crane', 'kernel', 'initramfs', 'mortise-rootfs', 'base-rootfs')
@@ -164,40 +163,26 @@ curl() {
         for d in ('edge', 'worker'):
             self.config[d + '_ca'] = certs.issue(signers[d], signers[d].key.public_key(), d).decode()
 
-        def client(name, domain='client'):
-            s = signers[domain]
-            return certs.client(s, s.key.public_key(), name, domain)
-
-        worker = client('blip:blip-0', 'worker')
-        pin = x509.load_pem_x509_certificate(worker['crt'].encode()).fingerprint(hashes.SHA256()).hex()
-        self.config['hosts'] = {'blip-0': {'pin': pin}}
-        secrets = {'replica-0': self.clients[0], 'mortise-0': {'mortise-3': {'client': client('mortise:mortise-3')}},
-                   'blip-0': {'blip-0': {'client': client('blip:blip-0'), 'worker': worker}}}
-        self.enterContext(patch.object(node, 'secret', side_effect=lambda _, k: secrets[k]))
+        self.config['capacity'] = 4
+        self.enterContext(patch.object(node, 'secret', side_effect=AssertionError('executor read a vault secret')))
 
         def read(user):
             self.assertIn(f'--extensions /etc/{user}/extensions.json',
                           (self.root / f'etc/systemd/system/{"tenon-node" if user == "tenon" else user}.service').read_text())
             return json.loads((self.root / f'etc/{user}/extensions.json').read_text())
 
-        node.install(self.config, 0, self.run_guest)
+        config = self.config
+        node.install(config, 0, self.run_guest, 'vm')
         self.assertEqual(read('tenon')['routes']['compute.tenon.io/v1alpha1/sandboxes/steer'],
-                         {'verbs': ['create'], 'address': node.SEEDS[0] + ':14604'})
+                         {'verbs': ['create'], 'address': node.EXTENSION_IP + ':14604'})
         self.check_cert('tenon/edge', 'edge', 'tenon')
-        self.assertEqual(read('mortise')['hosts'], {'blip-0': {'pin': pin}})
-        config = json.loads((self.root / 'etc/azurevm/config.json').read_text())
-        config.update(blip_sha=self.config['blip_sha'], mortise_sha=self.config['mortise_sha'])
-        self.assertNotIn(worker['key'], str(config))
-        renew = {**node.tenon_roles(config, 0), 'azurevm/client': ('client', ['entra:' + config['controller_id']]),
-                 'mortise/client': ('client', ['mortise:mortise-0'])}
-        files = node.certificates(config, renew, self.run_guest)
-        self.assertEqual(len(files), 8)
-        self.assertEqual(files['etc/mortise/client.crt'], self.clients[0]['mortise']['crt'])
         base = self.root
         self.root = base / 'controller'
         self.root.mkdir()
-        node.install_service(config, 'mortise', 3, self.run_guest)
-        self.check_cert('mortise/client', 'client', 'mortise:mortise-3', 'mortise')
+        shutil.copy(base / 'bundle.tar', self.root)
+        node.install_service(config, 'mortise', 3, self.run_guest, 'worker')
+        self.check_cert('mortise/client', 'service', 'mortise:mortise-3', 'mortise')
+        self.assertEqual(json.loads((self.root / 'etc/azurevm/config.json').read_text())['capacity'], 4)
         service = read('mortise')
         self.assertEqual(set(service), {'listen', 'tls', 'workers', 'worker_tls', 'hosts'})
         self.assertEqual(service['workers'], node.private_ip('mortise-3') + ':14605')
@@ -210,7 +195,7 @@ curl() {
 
         def run(script):
             # Check the actual bundled storage scripts without running host setup.
-            self.run_guest('''bash() {
+            return self.run_guest('''bash() {
     [[ $BLIP_READ_MODE == demand && $* == "/opt/tenon/storage/host.sh install blip-0 $(uname -r)" ]]
     command bash -n "$1"
     command bash -n "$(dirname "$1")/check.sh"
@@ -219,15 +204,17 @@ curl() {
 }
 ''' + script.replace('/var/lib/', './var/lib/'))
 
-        bundle = base / 'opt/tenon/active/azurevm/azurevm'
+        bundle = base / 'controller/opt/tenon/active/azurevm/azurevm'
         with patch.object(node, 'STORAGE', bundle / 'storage'):
-            node.install_service(config, 'blip', 0, run)
-        self.check_cert('blip/client', 'client', 'blip:blip-0')
+            node.install_service(config, 'blip', 0, run, 'vm')
+        self.check_cert('blip/client', 'service', 'blip:blip-0')
         worker = self.check_cert('blip/worker', 'worker', 'blip:blip-0')
-        self.assertEqual(worker.fingerprint(hashes.SHA256()).hex(), service['hosts']['blip-0']['pin'])
+        san = worker.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        self.assertEqual(san.get_values_for_type(x509.UniformResourceIdentifier), [service['hosts']['blip-0']['uri']])
+        self.assertEqual(len(service['hosts']), 4)
         client = tomllib.loads((self.root / 'etc/blip/tenon.toml').read_text())
         self.assertTrue(client['fleet'])
-        self.assertEqual(client['servers'], [ip + ':6443' for ip in node.SEEDS])
+        self.assertEqual(client['servers'], [ip + ':6443' for ip in node.voters(config)])
         self.assertEqual(set(read('blip')), {'tls', 'scheduler'})
         self.assertEqual(read('blip')['scheduler'], node.EXTENSION_IP + ':14605')
         self.assertTrue((self.root / 'storage-checked').exists())
@@ -241,7 +228,7 @@ curl() {
             self.assertEqual(tar.stat().st_mode & 0o777, 0o600)
 
     def test_worker_and_bad_download(self):
-        node.install(dict(self.config, cores=8), 9, self.run_guest)
+        node.install(dict(self.config, cores=8), 9, self.run_guest, 'worker')
         self.check_cert('tenon/node', 'peer', 'tenon:node:@9')
         server = self.check_cert('tenon/server', 'server', 'tenon-api.tenon.svc')
         names = server.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
@@ -254,7 +241,7 @@ curl() {
         self.assertIn('--max-requests-inflight 800 --max-mutating-requests-inflight 400', service)
         binary = self.root / 'opt/tenon/active/tenon-node'
         with self.assertRaises(subprocess.CalledProcessError):
-            self.run_guest(guest.stage(dict(self.config, tenon_sha='0' * 64), 'tenon-9'))
+            self.run_guest(node.binary(dict(self.config, tenon_sha='0' * 64), 'tenon'))
         self.assertEqual(binary.read_text(), 'tenon')
 
     def test_reboot_guard_covers_all_units_until_successor_start(self):
@@ -268,36 +255,15 @@ curl() {
 }
 sync() { :; }
 '''
-        script = guest.drain('tenon-0', 'abc')
+        script = guest.drain('tenon-0', 'abc', temporary=True)
         self.run_guest(stub + script.split('systemctl stop azurevm')[0])
         self.assertTrue((self.root / 'drained').exists())
-        for unit in guest.services('tenon-0'):
+        for unit in guest.services('tenon-0', temporary=True):
             conf = self.root / f'etc/systemd/system/{unit}.service.d/tenon-handoff.conf'
             self.assertIn('ConditionPathExists=!./opt/tenon/drained', conf.read_text())
         self.run_guest(stub + script)
         self.assertEqual((self.root / 'stopped').read_text().splitlines(),
-                         ['mortise', 'mortise', 'azurevm', 'tenon-node', 'tenon-coordinator'])
-        self.run_guest(stub + guest.resume('tenon-0'))
-        self.assertFalse((self.root / 'drained').exists())
-        self.assertCountEqual((self.root / 'started').read_text().split()[1:], guest.services('tenon-0'))
-
-    def test_worker_renewal_keeps_keys_and_restarts_once(self):
-        with patch.object(node, 'private_ip', return_value='10.42.1.55'):
-            first = guest.renew(self.config, 'tenon-300', 'a', self.run_guest)
-            self.run_guest(first)
-            cert = self.check_cert('tenon/node', 'peer', 'tenon:node:@300')
-            second = guest.renew(self.config, 'tenon-300', 'b', self.run_guest)
-            self.run_guest(second)
-            renewed = self.check_cert('tenon/node', 'peer', 'tenon:node:@300')
-            self.assertNotEqual(cert.serial_number, renewed.serial_number)
-            self.assertEqual(cert.public_key().public_numbers(), renewed.public_key().public_numbers())
-            self.run_guest(second)
-        self.assertEqual((self.root / 'services').read_text().splitlines(), ['restart tenon-node'] * 2)
-        sha = self.config['tenon_sha']
-        output = self.run_guest(f'running() {{ echo {sha}; }}\n' + guest.observe('tenon-300'))
-        running, expires = guest.parse(output, 'tenon-300')
-        self.assertEqual(running, {'node': sha})
-        self.assertGreater(expires, 0)
+                         ['mortise', 'mortise', 'azurevm', 'tenon-node'])
 
     def blip_guest(self, script, on_stop=':'):
         script = script.replace('/var/lib/', './var/lib/').replace("'/proc'", "'./proc'")
@@ -397,31 +363,3 @@ sync() { :; }
             with self.assertRaises(subprocess.CalledProcessError):
                 submit(*args)
         self.assertEqual((self.root / 'opt/tenon/writes').read_text().splitlines(), ['ok'] * 3)
-
-    def test_executor_ack_timeout_restore_and_reboot(self):
-        base = self.root / 'opt/tenon'
-        (base / 'active').mkdir(parents=True)
-        old, new, op = '1' * 64, '2' * 64, '3' * 32
-        helper = (node.HERE / 'systemd/activate').read_text().replace('/var/lib/azurevm/ack', 'ack')
-        stubs = '''sleep() { :; }
-systemctl() {
-    if [[ $1 == restart ]]; then readlink active/azurevm >> starts; fi
-}
-'''
-        def activate():
-            (base / 'pending').write_text(f'{op} {old} {new}\n')
-            self.run_guest(stubs + helper)
-            self.assertFalse((base / 'pending').exists())
-            return (base / 'active/azurevm').readlink().parts[-2]
-
-        # An acknowledgement for another operation must not be accepted.
-        (base / 'ack').write_text(f'{"0" * 32} {new}\n')
-        self.assertEqual(activate(), old)
-        self.assertTrue((base / f'failed-{op}').exists())
-        # Replay a boot interrupted just after the failed marker was persisted.
-        self.assertEqual(activate(), old)
-        self.assertEqual((base / 'starts').read_text().count(new), 1)
-        op = '4' * 32
-        (base / 'ack').write_text(f'{op} {new}\n')
-        self.assertEqual(activate(), new)
-        self.assertFalse((base / f'failed-{op}').exists())

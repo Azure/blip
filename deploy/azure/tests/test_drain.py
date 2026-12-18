@@ -3,6 +3,7 @@
 from copy import deepcopy
 from pathlib import Path
 import sys
+import time
 import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -27,8 +28,8 @@ class DrainTest(unittest.TestCase):
     def setUp(self):
         self.instance = str(uuid4())
         ip = node.private_ip(NAME)
-        self.config = dict(ordinal=0, storage_gib=GIB)
-        self.slot = dict(metadata=meta(), spec=dict(role='blip', size='Standard_D4s_v5', zone='2', poolUID='pool'),
+        self.config = dict(local='mortise-0', storage_gib=GIB)
+        self.slot = dict(metadata=meta(), spec=dict(instanceUID=str(uuid4()), role='blip', size='Standard_D4s_v5', zone='2', poolUID='pool'),
                          status=dict(privateIP=ip, vmID=self.instance, machine=NAME))
         self.op = operation(self.slot, 'Drain', remove=True)
         tenant = meta('blip-host-' + NAME)
@@ -42,9 +43,10 @@ class DrainTest(unittest.TestCase):
                          spec=dict(layout='Linear', devices=[dict(sizeGiB=GIB)]),
                          status=dict(phase='Ready', sizeGiB=GIB - 1, freeMiB=49000))
         self.slot['status']['blip'] = dict(tenantUID=uid, hostUID=self.host['metadata']['uid'],
-                                          poolUID=self.pool['metadata']['uid'], vmID=self.instance)
+                                          poolUID=self.pool['metadata']['uid'], vmID=self.instance,
+                                          since=1, at=int(time.time()), expires=4102444800)
         self.capacity = dict(status=dict(healthy=True, parked=1, claimed=0), spec=dict(sandboxStriping=True))
-        self.objects = {controller.ACTIONS + '/current': self.op,
+        self.objects = {controller.ACTIONS + '/' + NAME: self.op,
                         drain.TENANTS + tenant['name']: dict(metadata=tenant, spec=dict(cell=1)),
                         drain.COMPUTE + 'blipnodenetworks/' + NAME: self.projection,
                         self.base + 'bliphosts/' + NAME: self.host}
@@ -127,11 +129,11 @@ class DrainTest(unittest.TestCase):
             self.assertNotIn('result', self.op['status'])
             self.assertIn(wait, self.op['status']['message'])
         else:
-            controller.execute(None, dict(self.config, ordinal=1), deepcopy(self.op))
+            controller.execute(None, dict(self.config, local='mortise-1'), deepcopy(self.op))
             if self.op['spec']['request']['action'] == 'Drain':
                 self.assertEqual(self.op['status']['result'], dict(drained=self.instance, resources={'disk': 'd', 'nic': 'n'}))
             else:
-                self.assertTrue(self.op['status']['result']['provisioned'])
+                self.assertIn('vmID', self.op['status']['result'])
 
     def test_automatic_withdrawal_race_and_takeover(self):
         self.op['spec']['request']['withdrawUntil'] = 4102444800
@@ -142,7 +144,7 @@ class DrainTest(unittest.TestCase):
         self.assertTrue(self.op['status']['declined'])
         self.before_commit.side_effect = None
         self.collections['virtualmachineclaims'].clear()
-        controller.execute(None, dict(self.config, ordinal=1), deepcopy(self.op))
+        controller.execute(None, dict(self.config, local='mortise-1'), deepcopy(self.op))
         self.assertEqual(self.op['status']['result'], {'declined': self.instance})
         self.assertIsNone(self.host['metadata']['annotations'][drain.DRAIN])
         self.assertNotIn('deletionTimestamp', self.pool['metadata'])
@@ -154,13 +156,24 @@ class DrainTest(unittest.TestCase):
         self.assertEqual(self.op['status']['result'], {'declined': self.instance})
         self.assertFalse(self.writes)
 
+    def test_automatic_withdrawal_waits_for_stripe_evacuation(self):
+        self.op['spec']['request']['withdrawUntil'] = 4102444800
+        snapshot = dict(metadata=meta('replica'), spec={'striping': {}})
+        snapshot['metadata']['labels'] = {'blip.tenon.io/stripe-uid': str(uuid4())}
+        self.collections['snapshots'] = [snapshot]
+        self.cordon()
+        self.attempt('snapshots')
+        self.run.assert_not_called()
+        self.collections['snapshots'].clear()
+        self.attempt('finalization')
+
     def cordon(self):
         self.attempt('admissions')
         self.assertIn(self.instance, self.host['metadata']['annotations'][drain.DRAIN])
         self.assertEqual(self.writes, [self.base + 'bliphosts/' + NAME])
         del self.slot['status']['blip']  # the health projection withdraws on cordon
         self.attempt('capacity')
-        self.assertEqual(self.check.call_args.kwargs['leaving'], NAME)
+        self.check.assert_not_called()  # independent of Tenon storage replacement
         self.capacity['status'].update(healthy=False, parked=0)
 
     def test_withdraw_wait_finalize_and_replay(self):
@@ -185,7 +198,7 @@ class DrainTest(unittest.TestCase):
         self.assertIn(self.instance, self.run.call_args.args[1])
 
     def test_local_replacement_waits_for_mirrors_on_live_disks(self):
-        self.op['spec']['request'].update(remove=False, osDisk=node.LOCAL, newSize='Standard_D8ds_v6')
+        self.op['spec']['request'].update(replace=True)
         snapshot = dict(metadata=meta('save'), spec={})
         self.collections['snapshots'] = [snapshot]
         self.attempt('single-copy')
@@ -237,7 +250,10 @@ class DrainTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'waiting for snapshot'):
             blip.retiring(req)
         del layout['slots'][1]['offline']
-        req['action'] = 'Attach'
+        prior = dict(name=NAME, uid=req['uid'], vmID=self.instance, blip=result['resources']['blip'])
+        req = dict(node=NAME, action='Enroll', uid=str(uuid4()), restore=prior)
+        with patch.dict(prior, vmID=str(uuid4())), self.assertRaisesRegex(RuntimeError, 'owner'):
+            blip.resume(req)
         with self.assertRaisesRegex(RuntimeError, 'finalization'):
             blip.resume(req)
         self.collections['diskpools'].clear()
@@ -253,12 +269,12 @@ class DrainTest(unittest.TestCase):
         self.assertTrue(self.host['metadata']['annotations'][drain.DRAIN])
         hosts[NAME]['shardPool'] = new['metadata']['uid']
         blip.resume(req)
+        blip.resume(req)  # reply lost after uncordon
         self.assertIsNone(self.host['metadata']['annotations'][drain.DRAIN])
 
     def test_replaced_or_foreign_objects_never_grant_retirement(self):
-        self.check.side_effect = RuntimeError('cluster recovering')
-        self.attempt('cluster recovering')
-        self.check.side_effect = None
+        with patch.dict(self.slot['status']['blip'], at=1):
+            self.attempt('fresh Blip readiness')
         self.projection['spec']['host']['uid'] = str(uuid4())
         self.attempt('tenant')
         self.assertFalse(self.writes)
@@ -300,19 +316,6 @@ class DrainTest(unittest.TestCase):
             controller.execute(None, self.config, deepcopy(self.op))
         self.assertEqual(len(self.writes), 1)
 
-    def test_handoff_keeps_storage_and_only_its_successor_can_resume(self):
-        req = self.op['spec']['request']
-        req['remove'] = False
-        self.cordon()
-        self.collections['snapshots'] = [{'metadata': meta()}]
-        self.attempt()
-        self.assertEqual(len(self.writes), 1)
-        api = drain.Blip(lambda *args: self.api(None, *args), None, Mock(), GIB)
-        with self.assertRaisesRegex(RuntimeError, 'owner'):
-            api.resume(dict(req, action='Attach', vmID=str(uuid4())))
-        api.resume(dict(req, action='Attach'))
-        self.assertIsNone(self.host['metadata']['annotations'][drain.DRAIN])
-
     def regrow(self):
         self.cordon()
         self.attempt('finalization')
@@ -320,7 +323,7 @@ class DrainTest(unittest.TestCase):
         self.attempt()
         self.slot['metadata'] = meta()
         self.slot['status'] = {}
-        release = dict(tenon='1'*64, mortise='2'*64, blip='3'*64, azurevm='4'*64)
+        release = dict(assets={}, tenon='1'*64, mortise='2'*64, blip='3'*64, azurevm='4'*64)
         self.op = operation(self.slot, 'Enroll', release=release)
         self.op['metadata']['name'] = NAME
         self.objects[controller.ACTIONS + '/' + NAME] = self.op

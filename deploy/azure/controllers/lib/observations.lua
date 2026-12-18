@@ -38,8 +38,9 @@ local function tenon(pool, slots)
     local space = v.tenon_disk_capacity_bytes - v.tenon_disk_reserve_bytes
     if space <= 0 then return end
     local used = math.max(0, v.tenon_disk_capacity_bytes - v.tenon_disk_available_bytes)
-    local z = zones[vm.spec.zone] or {space = 0, used = 0, largest = 0}
+    local z = zones[vm.spec.zone] or {space = 0, used = 0, largest = 0, count = 0}
     zones[vm.spec.zone] = z
+    z.count = z.count + 1
     z.space, z.used, z.largest = z.space + space, z.used + used, math.max(z.largest, space)
     o.reads, o.writes = o.reads + v.tenon_api_reads_running, o.writes + v.tenon_api_writes_running
     o.readLimit, o.writeLimit = o.readLimit + v.tenon_api_reads_limit, o.writeLimit + v.tenon_api_writes_limit
@@ -53,16 +54,29 @@ local function tenon(pool, slots)
   if o.coverage == 1 then
     o.utilization = math.max(o.reads / o.readLimit, o.writes / o.writeLimit, o.usedBytes / o.storageBytes)
     -- Keep room to move the retiring replica within its failure domain.
-    local order = pool.spec.zones or {"1", "2", "3"}
-    local z = zones[order[(o.replicas - 4) % #order + 1]]
-    o.zoneRoom = z and z.space > z.largest and z.used <= (z.space - z.largest) * 0.7 or false
+    local largest = 0
+    o.zoneRoom = false
+    for _, vm in ipairs(slots) do
+      if vm.spec.poolUID == pool.metadata.uid and (vm.status or {}).phase == "Ready" and not vm.status.voter then
+        local z = zones[vm.spec.zone]
+        if z and z.count > largest and z.space > z.largest and z.used <= (z.space - z.largest) * 0.7 then
+          largest, o.zoneRoom, o.tailUID = z.count, true, vm.metadata.uid
+        end
+      end
+    end
   end
   return o
 end
 
-local function members(n)
-  local reports, requests = {}, {}
-  for i = 1, n do requests[i] = {"leases", "mortise.mortise-" .. (i-1)} end
+local function members(slots)
+  local reports, requests, names = {}, {}, {}
+  for _, vm in ipairs(slots) do
+    if vm.spec.role == "mortise" and not vm.metadata.deletionTimestamp and (vm.status or {}).phase == "Ready" then
+      names[#names+1] = key(vm)
+      requests[#requests+1] = {"leases", "mortise." .. key(vm)}
+    end
+  end
+  local n = #names
   for start = 1, n, 64 do
     local last = math.min(n, start + 63)
     local leases = {begin(""):reads(table.unpack(requests, start, last))}
@@ -70,7 +84,7 @@ local function members(n)
       local member = leases[i-start+1]
       local s = member and member.spec or {}
       local at = time(s.renewTime)
-      if s.holder == "mortise-" .. (i-1) and not member.metadata.deletionTimestamp and at
+      if s.holder == names[i] and not member.metadata.deletionTimestamp and at
           and now() - at < (s.durationSeconds or 0) and s.state and not s.state.startup then
         reports[#reports+1] = {at = at, holder = s.holder, state = s.state}
       end
@@ -93,7 +107,9 @@ local function mortise(pool, reports)
     end
   end
   while mask ~= 0 do o.busyShards, mask = o.busyShards + 1, mask & (mask - 1) end
-  o.coverage = n / (o.replicas + 3)
+  -- As with the VM probes, an extra ready surge member makes this an
+  -- incomplete sample of the desired population, not >100% coverage.
+  if o.replicas > 0 and n <= o.replicas then o.coverage = n / o.replicas end
   if n > 0 then o.utilization = o.running / o.limit end
   return o
 end
@@ -126,39 +142,58 @@ local function schedulers(o, reports)
 end
 
 local function idle(uid)
-  local pools = begin(uid):list("guests", "gc-virtualmachinepools", "default")
+  local tx = begin(uid)
+  local pools = tx:list("guests", "gc-virtualmachinepools", "default")
   for _, p in ipairs(pools) do
     local s = p.status or {}
     if p.metadata.deletionTimestamp or not s.healthy or s.claimed ~= 0 or s.backlog ~= 0
         or not s.heartbeat or now() - s.heartbeat >= 30 then return false end
   end
+  -- Stripe replicas can evacuate; a source snapshot (including the runtime
+  -- image) or a single-copy volume would cause the drain to be declined.
+  for _, snapshot in ipairs(tx:list("snapshots", "gc-snapshots", "default")) do
+    if not (snapshot.metadata.labels or {})["blip.tenon.io/stripe-uid"] then return false end
+  end
   return #pools > 0
 end
 
 local function blip(pool, slots, reports)
-  local o, tail = sample(pool)
+  local o, candidates, counts, largest = sample(pool), {}, {}, 0
   o.cpus, o.memoryMiB, o.storageMiB, o.freeMiB = 0, 0, 0, 0
   nodes(pool, slots, o, function(vm, b)
     if not b.tenantUID or not b.hostUID or not b.poolUID or (b.expires or 0) <= now()
         or (b.cpus or 0) <= 0 or (b.memoryMiB or 0) <= 0 or (b.sizeGiB or 0) <= 0 or not b.freeMiB then return end
     o.cpus, o.memoryMiB = o.cpus + b.cpus, o.memoryMiB + b.memoryMiB
     o.storageMiB, o.freeMiB = o.storageMiB + b.sizeGiB * 1024, o.freeMiB + b.freeMiB
-    if key(vm) == "blip-" .. (o.replicas-1) then tail, o.tailUID = b, vm.metadata.uid end
+    local zone = vm.spec.zone
+    counts[zone] = (counts[zone] or 0) + 1
+    largest = math.max(largest, counts[zone])
+    candidates[#candidates+1] = vm
     return true
   end)
   if o.coverage ~= 1 then return o end
   local inv = schedulers(o, reports)
-  if not inv or not tail then o.coverage = 0; return o end
+  if not inv then o.coverage = 0; return o end
   o.parked, o.claimed, o.backlog = inv.parked, inv.claimed, inv.backlog
   o.claimedCPUs, o.claimedMemoryMiB = inv.claimed_cpus, inv.claimed_memory_mib
   o.utilization = math.max(o.claimedCPUs / o.cpus, o.claimedMemoryMiB / o.memoryMiB,
     1 - o.freeMiB / o.storageMiB, (o.claimed + o.waiting) / math.max(1, o.claimed + o.parked))
   o.tailIdle = false
-  if o.waiting == 0 and o.backlog == 0 and o.replicas > pool.spec.autoscaling.minReplicas
-      and o.claimedCPUs < o.cpus - tail.cpus and o.claimedMemoryMiB < o.memoryMiB - tail.memoryMiB
-      and o.storageMiB - o.freeMiB < (o.storageMiB - 1024 * tail.sizeGiB) * 0.7 then
-    local ok, empty = pcall(idle, tail.tenantUID)
-    o.tailIdle = ok and empty or false
+  if o.waiting > 0 or o.backlog > 0 or o.replicas <= pool.spec.autoscaling.minReplicas then return o end
+  -- Shrink a surplus ring. An occupied host must not prevent a different,
+  -- idle host in the same ring from draining. Pin the observed binding UID.
+  for n = #candidates, 1, -1 do
+    local vm = candidates[n]
+    local b = vm.status.blip
+    if counts[vm.spec.zone] == largest and largest > 1 and (vm.status.retryAfter or 0) <= now()
+        and o.claimedCPUs < o.cpus - b.cpus and o.claimedMemoryMiB < o.memoryMiB - b.memoryMiB
+        and o.storageMiB - o.freeMiB < (o.storageMiB - 1024 * b.sizeGiB) * 0.7 then
+      local ok, empty = pcall(idle, b.tenantUID)
+      if ok and empty then
+        o.tailIdle, o.tailUID = true, vm.metadata.uid
+        break
+      end
+    end
   end
   return o
 end
@@ -167,9 +202,7 @@ function observations(pools, slots)
   local out = {}
   if pools.tenon then out.tenon = tenon(pools.tenon, slots) end
   if pools.mortise or pools.blip then
-    local n = 3
-    for _, vm in ipairs(slots) do if vm.spec.role == "mortise" then n = n + 1 end end
-    local reports = members(n)
+    local reports = members(slots)
     if pools.mortise then out.mortise = mortise(pools.mortise, reports) end
     if pools.blip then out.blip = blip(pools.blip, slots, reports) end
   end

@@ -4,7 +4,7 @@
 
 # AzureOperation
 
-One Azure side effect authorized by Mortise. Named after a slot for parallel work or current for exclusive work. Its UID fences retries and executor handoff.
+One Azure side effect authorized by Mortise. Named after a provider binding. Its UID fences retries and executor handoff.
 
 - **API version:** `azure.tenon.io/v1alpha1`
 - **Scope:** Cluster

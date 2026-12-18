@@ -15,13 +15,13 @@ subjects:
 ---
 apiVersion: tenon.io/v1
 kind: TenonResourceDefinition
-metadata: {name: azurevmpools.azure.tenon.io}
+metadata: {name: componentpools.deploy.tenon.io}
 spec:
-  group: azure.tenon.io
+  group: deploy.tenon.io
   managed: true
   platformOnly: true
   scope: Cluster
-  names: {plural: azurevmpools, singular: azurevmpool, kind: AzureVMPool, listKind: AzureVMPoolList}
+  names: {plural: componentpools, singular: componentpool, kind: ComponentPool, listKind: ComponentPoolList}
   immutableFields: [spec.role]
   indexes:
   - {name: pools, fields: []}
@@ -33,7 +33,7 @@ spec:
     schema:
       openAPIV3Schema:
         type: object
-        description: Desired Azure capacity. One pool per role. Deleting a worker pool drains its slots. The Tenon pool is permanent.
+        description: Desired capacity and replacement policy for one component.
         example:
           metadata: {name: tenon}
           spec: {role: tenon, replicas: 6, size: Standard_D4ds_v6, osDisk: LocalNVMe, zones: ['1', '2', '3']}
@@ -43,8 +43,11 @@ spec:
             type: object
             required: [role, replicas, size]
             properties:
-              role: {type: string, enum: [tenon, mortise, blip], description: 'Storage and API nodes, additional controller managers, or compute hosts.'}
-              replicas: {type: integer, minimum: 0, maximum: 1000, description: Desired VM count. Tenon includes the three permanent seeds and requires at least three.}
+              role: {type: string, enum: [tenon, mortise, blip]}
+              replicas: {type: integer, minimum: 0, maximum: 1000, description: Desired total serving instances, excluding surge.}
+              maxSurge: {type: integer, minimum: 1, maximum: 16}
+              maxUnavailable: {type: integer, enum: [0]}
+              minReadySeconds: {type: integer, minimum: 2, maximum: 600}
               autoscaling:
                 type: object
                 description: Opt into Mortise capacity management. Remove to retain the current desired count under manual control.
@@ -54,15 +57,15 @@ spec:
                   maxReplicas: {type: integer, minimum: 1, maximum: 1000}
                   targetUtilization: {type: number, minimum: 0.1, maximum: 0.95, description: Fraction of usable capacity. Defaults to 0.70.}
                   observeOnly: {type: boolean, description: Publish recommendations without resizing. Defaults to false.}
-              osDisk: {type: string, enum: [LocalNVMe], description: Clean ephemeral OS and service storage on local NVMe. Omitted on legacy managed pools.}
+              osDisk: {type: string, enum: [LocalNVMe], description: Clean ephemeral OS and service storage on local NVMe.}
               size:
                 type: string
                 maxLength: 64
                 pattern: '^Standard_[A-Z][A-Za-z]*[0-9][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*$'
-                description: Azure SKU. Changes roll through the pool one slot at a time.
+                description: Azure SKU. Changes trigger replacement subject to the pool surge limit.
               zones:
                 type: array
-                description: Ordered distinct availability zones for workers. Defaults to 1, 2, 3. The three seeds stay in their original zones.
+                description: Ordered availability zones. Tenon and Blip require all three failure domains.
                 minItems: 1
                 maxItems: 3
                 items: {type: string, enum: ['1','2','3']}
@@ -70,11 +73,53 @@ spec:
             type: object
             properties:
               phase: {type: string, description: Current pool reconciliation phase.}
+              restore: {type: object, x-kubernetes-preserve-unknown-fields: true}
+              declinedUID: {type: string}
               replicas: {type: integer, description: Number of owned slots.}
               readyReplicas: {type: integer, description: Slots through the recovery barrier.}
               updatedReplicas: {type: integer, description: 'Ready slots at the requested size, zone, storage and monitoring configuration.'}
               autoscaling: {type: object, x-kubernetes-preserve-unknown-fields: true, description: 'Mortise observations, recommendation, stabilization state and last committed scale operation.'}
               message: {type: string, description: Reason for a delay.}
+---
+apiVersion: tenon.io/v1
+kind: TenonResourceDefinition
+metadata: {name: componentinstances.deploy.tenon.io}
+spec:
+  group: deploy.tenon.io
+  managed: true
+  platformOnly: true
+  scope: Cluster
+  names: {plural: componentinstances, singular: componentinstance, kind: ComponentInstance, listKind: ComponentInstanceList}
+  immutableFields: [spec.role, spec.pool, spec.poolUID, spec.zone, spec.template, spec.revision, spec.temporary, spec.owner, spec.voter, spec.canary, spec.restore, spec.surge]
+  indexes:
+  - {name: instances, fields: []}
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        description: A single incarnation of a component, owned by its pool UID.
+        required: [spec]
+        properties:
+          spec:
+            type: object
+            required: [role, pool, poolUID, zone, revision, template]
+            properties:
+              role: {type: string, enum: [tenon, mortise, blip]}
+              pool: {type: string}
+              poolUID: {type: string}
+              revision: {type: string}
+              zone: {type: string, enum: ['1','2','3']}
+              template: {type: object, x-kubernetes-preserve-unknown-fields: true}
+              canary: {type: boolean}
+              restore: {type: object, x-kubernetes-preserve-unknown-fields: true}
+              surge: {type: boolean}
+              temporary: {type: boolean}
+              owner: {type: string}
+              voter: {type: integer, minimum: 1, maximum: 3}
+          status: {type: object, x-kubernetes-preserve-unknown-fields: true}
 ---
 apiVersion: tenon.io/v1
 kind: TenonResourceDefinition
@@ -85,7 +130,7 @@ spec:
   platformOnly: true
   scope: Cluster
   names: {plural: azurevms, singular: azurevm, kind: AzureVM, listKind: AzureVMList}
-  immutableFields: [spec.role, spec.pool, spec.poolUID, spec.zone]
+  immutableFields: [spec.role, spec.pool, spec.poolUID, spec.zone, spec.instanceUID, spec.owner, spec.size, spec.osDisk]
   indexes:
   - {name: slots, fields: []}
   versions:
@@ -95,16 +140,17 @@ spec:
     schema:
       openAPIV3Schema:
         type: object
-        description: Pool-managed logical slot. Change the pool to scale or resize. The controller never adopts unowned slots.
+        description: Disposable Azure provider binding for one component instance.
         required: [spec]
         properties:
           spec:
             type: object
-            required: [role, size, pool, poolUID, zone]
+            required: [instanceUID, role, size, pool, poolUID, zone]
             properties:
-              replace: {type: string, maxLength: 64, description: 'Change this token to cycle just this VM, retaining its network identity.'}
+              instanceUID: {type: string, minLength: 1}
+              owner: {type: string}
               role: {type: string, enum: [tenon, mortise, blip], description: Workload role inherited from the pool.}
-              pool: {type: string, minLength: 1, description: Name of the owning AzureVMPool.}
+              pool: {type: string, minLength: 1, description: Name of the owning ComponentPool.}
               poolUID: {type: string, minLength: 1, description: Immutable identity of the owning pool.}
               zone: {type: string, enum: ['1','2','3'], description: Availability zone of the VM.}
               osDisk: {type: string, enum: [LocalNVMe], description: Storage placement inherited from the pool.}
@@ -125,10 +171,11 @@ spec:
               executor: {type: object, x-kubernetes-preserve-unknown-fields: true, description: Local AzureVM process heartbeat and bundle digest.}
               tenon: {type: object, x-kubernetes-preserve-unknown-fields: true, description: Timestamped API and disk measurements pinned to this Tenon VM instance.}
               blip: {type: object, x-kubernetes-preserve-unknown-fields: true, description: Ready Blip lease and host and DiskPool identities projected from the infrastructure tenant for this VM instance.}
-              staged: {type: string, description: UID of the last release staged here.}
-              cycle: {type: string, description: Last completed fleet replacement token.}
-              replace: {type: string, description: Last completed per-VM replacement token.}
-              privateIP: {type: string, description: Stable private address of this role and ordinal.}
+              voter: {type: integer, minimum: 1, maximum: 3}
+              joined: {type: integer}
+              retryAfter: {type: integer}
+              resources: {type: object, x-kubernetes-preserve-unknown-fields: true}
+              privateIP: {type: string, description: Private address leased to this instance.}
               expires: {type: integer, description: Earliest service certificate expiry in Unix seconds.}
               vmID: {type: string, description: "Azure's unique identifier for this VM instance (properties.vmId)."}
               message: {type: string, description: Reason for a delay or failure. Empty when the node is ready.}
@@ -138,7 +185,10 @@ kind: TenonRole
 metadata: {name: azurevm-controller}
 rules:
 - apiGroups: [azure.tenon.io]
-  resources: [azurevmpools, azurecontrolplanes]
+  resources: [azurecontrolplanes]
+  verbs: [list]
+- apiGroups: [deploy.tenon.io]
+  resources: [componentpools]
   verbs: [list]
 - apiGroups: [azure.tenon.io]
   resources: [azurevms]
@@ -180,13 +230,19 @@ rules:
   resourceNames: [azure-capacity]
   verbs: [get, create]
 - apiGroups: [azure.tenon.io]
-  resources: [azurecontrolplanes, azurevmpools]
+  resources: [azurecontrolplanes]
   verbs: [get, list, watch, patch]
+- apiGroups: [deploy.tenon.io]
+  resources: [componentpools]
+  verbs: [get, list, watch, patch]
+- apiGroups: [deploy.tenon.io]
+  resources: [componentinstances]
+  verbs: [get, list, watch, create, patch, delete]
 - apiGroups: [azure.tenon.io]
   resources: [azurevms]
   verbs: [get, list, watch, create, patch, delete]
-- apiGroups: [azure.tenon.io]
-  resources: [azurereleases]
+- apiGroups: [deploy.tenon.io]
+  resources: [componentreleases]
   verbs: [get, list, watch]
 - apiGroups: [azure.tenon.io]
   resources: [azureoperations]

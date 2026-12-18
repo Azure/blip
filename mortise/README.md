@@ -364,3 +364,9 @@ Return a status and body, or stream with `req:start(status, contentType)`
 and `req:send(bytes)`. For long polls, call `subscribe(uid)` before reading,
 then reread after the returned wait function wakes or times out. See
 [agent control](../blip/controllers/agent-control.lua).
+
+On the worker listener, `hosts` maps each peer name to either a `pin` (the
+SHA-256 hex digest of the leaf certificate) or a `uri` (the exact URI SAN of
+a certificate signed by the configured worker CA). URI matching requires a
+single URI and lets a replacement worker generate a fresh key. See the
+[Azure deployment](../deploy/azure/README.md#bootstrap-and-controller).

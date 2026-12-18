@@ -22,7 +22,7 @@ TAGS = {'tenon-deploy': 'test'}
 
 class GrantTest(unittest.TestCase):
     def test_retry_and_remove_keep_client_signing_off_the_seed(self):
-        config = dict(rg_id=GROUP, vault_id=VAULT, defer_grants=False, identity_id=IDENTITY, replicas=3)
+        config = dict(dns='zone', rg_id=GROUP, vault_id=VAULT, defer_grants=False, identity_id=IDENTITY, replicas=3)
         assignments = {}
 
         def arm(method, path, version, body=None):
@@ -39,13 +39,13 @@ class GrantTest(unittest.TestCase):
                 cloud.grant_controller(config, 'seed')
             scopes = [path.split('/providers/Microsoft.Authorization/')[0] for path in assignments]
             self.assertCountEqual(scopes, [GROUP, IDENTITY, VAULT + '/keys/tenon-server', VAULT + '/keys/tenon-peer',
-                                           *(VAULT + f'/secrets/tenon-replica-{i}' for i in range(3))])
+                                           'zone', VAULT + '/keys/tenon-service'])
             cloud.grant_controller(config, 'seed', remove=True)
             remaining = [p.split('/providers/Microsoft.Authorization/')[0] for p in assignments]
             self.assertCountEqual(remaining, [s for s in scopes if s != GROUP])
 
     def test_only_teardown_defers_a_denied_role_assignment(self):
-        config = dict(rg_id=GROUP, vault_id=VAULT, defer_grants=False, identity_id=IDENTITY, replicas=3)
+        config = dict(dns='zone', rg_id=GROUP, vault_id=VAULT, defer_grants=False, identity_id=IDENTITY, replicas=3)
         denied = cloud.AzureError(403, 'AuthorizationFailed', '/roleAssignments/test')
         with patch.object(cloud, 'arm', side_effect=[denied, {'id': 'role'}, denied,
                                                     cloud.AzureError(500, 'InternalError', '/roleAssignments/test')]):
@@ -63,7 +63,7 @@ class DeferredTest(unittest.TestCase):
         self.cli = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'tenon-azure'))
         self.resources = {VAULT: dict(tags=TAGS, properties=dict(provisioningState='Succeeded')),
                           IDENTITY: dict(tags=TAGS, properties=dict(clientId='client', principalId='principal'))}
-        self.config = dict(rg_id=GROUP, vault='test', vault_id=VAULT, defer_grants=True, client_ca='ca', pools={})
+        self.config = dict(dns='zone', rg_id=GROUP, vault='test', vault_id=VAULT, defer_grants=True, client_ca='ca', pools={})
         self.err = self.enterContext(redirect_stderr(StringIO()))
 
         def read(method, rid, version):
@@ -83,10 +83,9 @@ class DeferredTest(unittest.TestCase):
         self.assertIn('Controller identity principal', output)
         self.assertIn('Virtual Machine Contributor: ' + GROUP, output)
         self.assertIn('Managed Identity Operator: ' + IDENTITY, output)
-        for domain in ('server', 'peer'):
+        for domain in ('server', 'peer', 'service'):
             self.assertIn(f'Key Vault Crypto User: {VAULT}/keys/tenon-{domain}', output)
-        for n in range(3):
-            self.assertIn(f'Key Vault Secrets User: {VAULT}/secrets/tenon-replica-{n}', output)
+        self.assertIn('Private DNS Zone Contributor: zone', output)
         self.assertNotIn('tenon-client', output)
 
     def test_missing_or_unowned_resources(self):
@@ -122,14 +121,14 @@ class DeferredTest(unittest.TestCase):
         self.assertIn('Controller identity principal: remove externally', self.err.getvalue())
         self.assertIn('Virtual Machine Contributor: ' + GROUP, self.err.getvalue())
 
-    def test_down_stops_successor_seeds_then_every_pool_before_network(self):
+    def test_down_stops_controllers_before_other_vms_and_network(self):
         objects = {}
 
         def add(name, kind, uid=''):
             objects[name] = dict(id=name, name=name, type=kind, tags={**TAGS, 'tenon-uid': uid})
 
-        add('tenon-2-successor', 'microsoft.compute/virtualmachines', 'seed-2')
-        for role in ('tenon', 'mortise', 'blip'):
+        add('tenon-2', 'microsoft.compute/virtualmachines', 'seed-2')
+        for role in ('tenon-7', 'mortise-8', 'blip-3'):
             add(role, 'Microsoft.Compute/virtualMachines', 'worker')
             add(role + '-nic', 'Microsoft.Network/networkInterfaces')
             add(role + '-disk', 'Microsoft.Compute/disks')
@@ -150,8 +149,8 @@ class DeferredTest(unittest.TestCase):
             args = SimpleNamespace(vault='test', rg_id=GROUP, resource_group='test', pending=Path(d) / 'pending',
                                    defer_grants=True, monitoring=None)
             self.cli['down'](args)
-        self.assertEqual(deleted[0], 'tenon-2-successor')
-        self.assertCountEqual(deleted[1:4], ['tenon', 'mortise', 'blip'])
+        self.assertCountEqual(deleted[:3], ['tenon-2', 'tenon-7', 'mortise-8'])
+        self.assertEqual(deleted[3], 'blip-3')
         self.assertCountEqual(deleted[-3:-1], ['api', 'extensions'])
         self.assertEqual(deleted[-1], 'vnet')
         self.assertEqual(list(objects), ['other'])

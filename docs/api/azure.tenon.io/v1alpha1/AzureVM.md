@@ -4,14 +4,14 @@
 
 # AzureVM
 
-Pool-managed logical slot. Change the pool to scale or resize. The controller never adopts unowned slots.
+Disposable Azure provider binding for one component instance.
 
 - **API version:** `azure.tenon.io/v1alpha1`
 - **Scope:** Cluster
 - **Collection:** `/apis/azure.tenon.io/v1alpha1/azurevms`
 - **Object:** `/apis/azure.tenon.io/v1alpha1/azurevms/{name}`
 - **Access:** Platform only. Tenant credentials cannot access these objects.
-- **Immutable after creation:** `spec.role`, `spec.pool`, `spec.poolUID`, `spec.zone`
+- **Immutable after creation:** `spec.role`, `spec.pool`, `spec.poolUID`, `spec.zone`, `spec.instanceUID`, `spec.owner`, `spec.size`, `spec.osDisk`
 
 [Deploy on Azure](../../../../deploy/azure/README.md)
 
@@ -28,9 +28,10 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `replace` | string | Change this token to cycle just this VM, retaining its network identity. Maximum length: 64. |
+| `instanceUID` | string | **Required.** Minimum length: 1. |
+| `owner` | string |  |
 | `role` | string | **Required.** Workload role inherited from the pool. Allowed: `tenon`, `mortise`, `blip`. |
-| `pool` | string | **Required.** Name of the owning AzureVMPool. Minimum length: 1. |
+| `pool` | string | **Required.** Name of the owning ComponentPool. Minimum length: 1. |
 | `poolUID` | string | **Required.** Immutable identity of the owning pool. Minimum length: 1. |
 | `zone` | string | **Required.** Availability zone of the VM. Allowed: `1`, `2`, `3`. |
 | `osDisk` | string | Storage placement inherited from the pool. Allowed: `LocalNVMe`. |
@@ -48,10 +49,11 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 | `executor` | free-form object | Local AzureVM process heartbeat and bundle digest. |
 | `tenon` | free-form object | Timestamped API and disk measurements pinned to this Tenon VM instance. |
 | `blip` | free-form object | Ready Blip lease and host and DiskPool identities projected from the infrastructure tenant for this VM instance. |
-| `staged` | string | UID of the last release staged here. |
-| `cycle` | string | Last completed fleet replacement token. |
-| `replace` | string | Last completed per-VM replacement token. |
-| `privateIP` | string | Stable private address of this role and ordinal. |
+| `voter` | integer | Range: 1–3. |
+| `joined` | integer |  |
+| `retryAfter` | integer |  |
+| `resources` | free-form object |  |
+| `privateIP` | string | Private address leased to this instance. |
 | `expires` | integer | Earliest service certificate expiry in Unix seconds. |
 | `vmID` | string | Azure's unique identifier for this VM instance (properties.vmId). |
 | `message` | string | Reason for a delay or failure. Empty when the node is ready. |
