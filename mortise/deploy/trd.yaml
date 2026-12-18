@@ -59,7 +59,7 @@ spec:
                     namespace: {type: string, maxLength: 63, pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$', description: Limit events and resyncs to this namespace. Omit for all namespaces or a cluster-scoped resource.}
                     selector: {type: string, description: "Label selector for watched objects, such as app=web."}
                     scope: {type: string, enum: [shard, all], default: shard, description: "By default each holder watches its own shards. Use all on a secondary for shared objects. On the primary, all covers every shard for every watch and elects one holder per instance unless serve is set."}
-              script: {type: string, description: "Lua 5.4 code defining reconcile(key). Ordinary scripts receive namespace/name or name and may queue related keys in changed(watch, metadata). Cross-cell scripts choose keys in changed(watch, cell, tenantUID, object, deleted)."}
+              script: {type: string, description: "Lua 5.4 code defining reconcile(key). Ordinary scripts receive namespace/name or name and may queue related keys in changed(watch, metadata, exists), where exists is true for live entries, false for deletes and nil for resyncs. Cross-cell scripts choose keys in changed(watch, cell, tenantUID, object, deleted)."}
           status:
             type: object
             description: Guest replica health or platform reconciliation failures, reported by Mortise.

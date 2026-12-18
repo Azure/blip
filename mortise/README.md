@@ -32,7 +32,10 @@ function reconcile(k)
 end
 ```
 
-- `changed(watch, meta)` runs synchronously for each active watch. Use
+- `changed(watch, meta, exists)` runs synchronously for each active watch.
+  `exists` is `true` for a live entry (check `meta.deletionTimestamp` for
+  pending deletion), `false` for a delete and `nil` for a resync that may
+  be older than the watch. Scripts can omit this last argument. Use
   `queue(k)` for one key or `resync()` for all matching primaries in this
   shard. Do reads and writes in `reconcile`.
 - `get("sets", k)` returns an object or `nil`. `list("pieces", "set", k)`

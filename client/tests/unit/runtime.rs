@@ -18,7 +18,14 @@ impl Program for Fanout {
         unreachable!()
     }
 
-    fn changed(&mut self, w: usize, _: u32, _: &Meta, effects: &mut Effects) -> Result<(), String> {
+    fn changed(
+        &mut self,
+        w: usize,
+        _: u32,
+        _: &Meta,
+        _: Option<bool>,
+        effects: &mut Effects,
+    ) -> Result<(), String> {
         if w == 1 {
             let now = Instant::now();
             effects

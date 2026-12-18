@@ -330,12 +330,12 @@ impl Script {
     }
 
     /// Tells the script an object of `watch` changed; `meta` is its metadata.
-    pub fn changed(&self, watch: &str, meta: &Meta) -> Result<(), String> {
+    pub fn changed(&self, watch: &str, meta: &Meta, exists: Option<bool>) -> Result<(), String> {
         let Some(f) = &self.changed else {
             return Ok(());
         };
         let meta = self.lua.to_value_with(meta, OPTS);
-        self.call(f, (watch, meta.map_err(|e| e.to_string())?))
+        self.call(f, (watch, meta.map_err(|e| e.to_string())?, exists))
     }
 
     /// Tells the script the shard set changed, so it may forget caches a hand-off left behind.

@@ -336,6 +336,7 @@ where
         w: usize,
         s: u32,
         meta: &Meta,
+        _exists: Option<bool>,
         effects: &mut Effects,
     ) -> Result<(), String> {
         if w > 0 {

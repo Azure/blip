@@ -37,7 +37,7 @@ See [common metadata](../../requests.md#object-metadata) for names, labels and v
 | `homeShard` | integer | Choose the lease for a singleton. Requires scope: all on the first watch and excludes serve. Defaults to a hash of the instance name. Immutable after creation. Range: 0–63. |
 | `minReplicas` | integer | Keep this many tenant controller guests warm for bursts. Defaults to one. Subject to tenant quota and platform limits. Singletons always use one guest. Range: 1–64. |
 | [`watches`](#specwatches) | object[] | **Required.** The first watch is primary. Its changes queue keys automatically for ordinary instances. Cross-cell scripts must queue their own keys. Minimum items: 1. A resource and its event filters. The filters do not restrict get or list calls in the script. |
-| `script` | string | **Required.** Lua 5.4 code defining reconcile(key). Ordinary scripts receive namespace/name or name and may queue related keys in changed(watch, metadata). Cross-cell scripts choose keys in changed(watch, cell, tenantUID, object, deleted). |
+| `script` | string | **Required.** Lua 5.4 code defining reconcile(key). Ordinary scripts receive namespace/name or name and may queue related keys in changed(watch, metadata, exists), where exists is true for live entries, false for deletes and nil for resyncs. Cross-cell scripts choose keys in changed(watch, cell, tenantUID, object, deleted). |
 
 ### `spec.watches[]`
 

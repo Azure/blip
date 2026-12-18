@@ -160,7 +160,7 @@ fn sandbox() {
     assert!(reconcile(&s, "load").is_err());
     let e = reconcile(&s, "bad").unwrap_err();
     assert!(e.contains("only work in reconcile"), "{e}");
-    let e = s.changed("a", &Meta::default()).unwrap_err();
+    let e = s.changed("a", &Meta::default(), Some(true)).unwrap_err();
     assert!(e.contains("only work in reconcile"), "{e}");
     s.host().activate();
     let e = reconcile(&s, "bad").unwrap_err();
@@ -396,7 +396,9 @@ fn reads_and_writes() {
     let s = script(
         r#"
         seen = {}
-        function changed(w, m)
+        function changed(w, m, exists)
+          assert(exists == ({x = true, y = false})[m.name])
+          if exists == nil then return end
           table.insert(seen, w .. " " .. key(m))
           queue(key(m), 5)
           if w == "b" then resync() end
@@ -426,8 +428,9 @@ fn reads_and_writes() {
         namespace: "ns".into(),
         ..Meta::default()
     };
-    s.changed("a", &meta("x")).unwrap();
-    s.changed("b", &meta("y")).unwrap();
+    s.changed("a", &meta("x"), Some(true)).unwrap();
+    s.changed("b", &meta("y"), Some(false)).unwrap();
+    s.changed("a", &meta("z"), None).unwrap();
     let mut host = s.host();
     assert_eq!(
         host.queued,

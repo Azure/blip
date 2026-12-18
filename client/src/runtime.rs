@@ -320,11 +320,14 @@ pub trait Program {
         reply: Option<Result<&mut [Value], Error>>,
         effects: &mut Effects,
     ) -> Result<Step, Failure>;
+    /// `exists` is true for a live watch entry, false for a deletion and
+    /// unknown for a resync that may be older than the watch.
     fn changed(
         &mut self,
         watch: usize,
         shard: u32,
         meta: &Meta,
+        exists: Option<bool>,
         effects: &mut Effects,
     ) -> Result<(), String>;
     fn reset(&mut self) -> Result<(), String> {
@@ -912,7 +915,7 @@ impl<P: Program> Ctl<P> {
             }
         }
         let mut effects = Effects::default();
-        let r = self.program.changed(w, s, &meta, &mut effects);
+        let r = self.program.changed(w, s, &meta, exists, &mut effects);
         // A single immediate secondary wake often completes an in-progress
         // request. Keep replays, timers and bulk fan-out in their usual order.
         if w != 0
