@@ -6,6 +6,7 @@ mod boot;
 mod cache;
 mod controller;
 mod crypt;
+mod dependencies;
 mod fabric;
 mod guest;
 mod host;
@@ -27,10 +28,10 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use tenon_client::{Api, Cached, Client, Config, Informer, Key, Resource};
+use tenon_client::{Api, Client, Config, Informer, Key};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::{Id, JoinSet};
@@ -212,7 +213,7 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         crane,
         pulls: Arc::new(tokio::sync::Semaphore::new(pulls as usize)),
         api: snapshots_api,
-        kick: snapshots.cache.kick.clone(),
+        kick: Default::default(),
         pools: pools.cache.inf.clone(),
         volumes: volumes.cache.inf.clone(),
         snapshots: snapshots.cache.inf.clone(),
@@ -235,7 +236,7 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let inventory = hosts.clone();
     if let Some(bin) = bin {
         let selector = format!("{PROVIDER}=cloud-hypervisor,{on_node}");
-        let vms = Controller::new(
+        let mut vms = Controller::new(
             Api::new(&client, API_VERSION, "virtualmachines"),
             &selector,
             &node,
@@ -317,17 +318,13 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             ifaces: links,
             addresses: Default::default(),
             taps: Default::default(),
-            dhcp: Default::default(),
         };
         let after = vec![network];
-        ifaces
-            .cache
-            .on_change(vms.cache.kick_matching(vm::Vm::uses_interface));
+        wake_vm = Some(dependencies::compute(&mut vms.cache, &mut ifaces.cache));
         loops.spawn(
             "networkinterfaces",
             ifaces.run(iface_loop, workers, resync, after),
         );
-        wake_vm = Some(vms.cache.kick_matching(vm::Vm::uses_volume));
         loops.spawn("virtualmachines", vms.run(vm_loop, workers, resync, vec![]));
     }
     let disks = pools.cache.inf.clone();
@@ -434,27 +431,15 @@ async fn start(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         "diskpools",
         pools.run(pool_loop, pool_workers, resync, after),
     );
-    let captures = snapshots
-        .cache
-        .kick_matching(|s, (ns, name)| s.metadata.namespace == *ns && capture(s) == name);
-    let readers = volumes
-        .cache
-        .kick_matching(|v, (ns, name)| v.metadata.namespace == *ns && v.uses(name));
-    let descendants = snapshots.cache.kick_matching(uses_base);
-    let snapshot = source_waker(&volumes.cache, &snapshots.cache, |v| &v.spec.snapshot);
-    let volume = source_waker(&snapshots.cache, &volumes.cache, capture);
-    volumes.cache.on_change(move |key| {
-        if let Some(wake) = &wake_vm {
-            wake(key);
-        }
-        captures(key);
-        snapshot(key);
-    });
-    snapshots.cache.on_change(move |key| {
-        readers(key);
-        descendants(key);
-        volume(key);
-    });
+    loops.spawn(
+        "snapshot jobs",
+        dependencies::storage(
+            &mut volumes.cache,
+            &mut snapshots.cache,
+            wake_vm,
+            snapshot_loop.kick.clone(),
+        ),
+    );
     loops.spawn("volumes", volumes.run(volume_loop, workers, resync, vec![]));
     loops.spawn(
         "snapshots",
@@ -545,33 +530,22 @@ fn capture(s: &snapshot::Snapshot) -> &str {
     }
 }
 
-// Remote replica changes already queue the Snapshot itself. Other Snapshots can
-// use it as a base for an incremental copy only if it is in their ancestry.
+fn bases(s: &snapshot::Snapshot) -> impl Iterator<Item = &str> {
+    s.status["ancestors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+}
+
+#[cfg(test)]
 fn uses_base(s: &snapshot::Snapshot, (ns, name): &Key) -> bool {
-    s.metadata.namespace == *ns
-        && s.status["ancestors"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|base| base == name))
+    s.metadata.namespace == *ns && bases(s).any(|base| base == name)
 }
 
 // Wake both directions: consumers wait for their source, and sources need to
 // know when to serve or drain consumers. Keep only the last source per key so
 // removal and retargeting can also wake the former source.
-fn source_waker<T: Resource, U: Resource>(
-    objects: &Cached<T>,
-    peers: &Cached<U>,
-    source: fn(&T) -> &str,
-) -> impl Fn(&Key) + use<T, U> {
-    let inf = objects.inf.clone();
-    let wake = peers.kick_key();
-    let previous = Mutex::new(HashMap::new());
-    move |key| {
-        let obj = inf.get(key);
-        let name = obj.as_deref().map(source).unwrap_or_default();
-        wake_sources(&mut previous.lock().unwrap(), key, name, &wake);
-    }
-}
-
 fn wake_sources(
     previous: &mut HashMap<Key, Key>,
     key: &Key,

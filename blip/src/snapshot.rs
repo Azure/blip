@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::controller::{Reconciler, applied};
+use crate::dependencies::Completions;
 use crate::host::{self, Host};
 use crate::run;
 use crate::volume::Volume;
@@ -26,7 +27,7 @@ use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tenon_client::{Api, Informer, MERGE_PATCH, Meta, Resource};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Semaphore;
 
 use crate::crypt::{self, Format};
 use crate::nvme;
@@ -278,7 +279,7 @@ pub struct Snapshots {
     pub pulls: Arc<Semaphore>,
     pub api: Api<Snapshot>,
     /// Revisit completed jobs and waiting imports when a slot is released.
-    pub kick: Arc<Notify>,
+    pub kick: Arc<Completions>,
     pub pools: Arc<Informer<DiskPool>>,
     pub volumes: Arc<Informer<Volume>>,
     pub snapshots: Arc<Informer<Snapshot>>,
@@ -295,7 +296,9 @@ pub(crate) struct Job {
     // Only a regular image import. A striped seed has its own state machine.
     import: Option<Spec>,
     pub generation: u64,
-    kick: Arc<Notify>,
+    uid: String,
+    pull: bool,
+    kick: Arc<Completions>,
     end: Mutex<Option<Result<(), String>>>,
 }
 
@@ -303,7 +306,7 @@ impl Job {
     fn finish(&self, result: Result<(), String>) {
         self.children.lock().unwrap().clear();
         *self.end.lock().unwrap() = Some(if self.stopped() { Ok(()) } else { result });
-        self.kick.notify_one();
+        self.kick.finish(&self.uid, self.pull);
     }
 
     pub fn cancel(&self) {
@@ -404,6 +407,7 @@ impl Snapshots {
         mut job: Job,
         work: impl FnOnce(&Thin, &Job) -> Result<(), String> + Send + 'static,
     ) {
+        job.uid = uid.to_owned();
         job.kick = self.kick.clone();
         let job = Arc::new(job);
         let thin = self.thin.clone();
@@ -432,12 +436,9 @@ impl Snapshots {
         s: &Snapshot,
         work: impl FnOnce(&Thin, &Job) -> Result<(), String> + Send + 'static,
     ) -> Result<(), &'static str> {
-        let permit = self
-            .pulls
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| "waiting for pull slot")?;
+        let permit = self.kick.try_pull(&self.pulls, &s.metadata.uid)?;
         let job = Job {
+            pull: true,
             import: s.spec.striping.is_none().then(|| s.spec.clone()),
             ..Job::default()
         };
