@@ -1,5 +1,6 @@
 """Workstation-side setup for an Azure Blip fleet and the Mortise guest pool."""
 
+from contextlib import redirect_stdout
 import ipaddress
 import json
 import os
@@ -14,7 +15,7 @@ import time
 import admin
 from azurevm import node, operations
 from azurevm.node import SLOT_LIMIT
-from blip.deploy import fabric
+from blip.deploy import fabric, sandboxes
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -127,9 +128,11 @@ def assets(args):
             raise ValueError(f'pass --{name} PATH or put {name} on PATH')
         paths[name] = Path(path).resolve()
     if not paths['initramfs']:
-        if not args.skip_build:
-            subprocess.run([REPO / 'blip/shim/build.sh', '--vsock'], check=True, stdout=sys.stderr)
-        paths['initramfs'] = REPO / 'blip/shim/target/guest.cpio'
+        if args.skip_build:
+            paths['initramfs'] = Path(__file__).with_name('.local') / 'guest.cpio'
+        else:
+            built = subprocess.check_output([REPO / 'blip/shim/build.sh', '--vsock'], text=True)
+            paths['initramfs'] = Path(built.strip())
     for name, path in paths.items():
         if not path.is_file() or not path.stat().st_size:
             raise ValueError(f'missing {name} file: {path}')
@@ -152,7 +155,8 @@ def image(config, crane, upload):
     with tempfile.TemporaryDirectory() as temp:
         ca = Path(temp) / 'ca.crt'
         ca.write_text(config['server_ca'])
-        env = dict(os.environ, MORTISE_BIN=str(REPO / 'mortise/target/release/mortise'))
+        target = REPO / (os.environ.get('CARGO_TARGET_DIR') or 'target')
+        env = dict(os.environ, MORTISE_BIN=str(target / 'release/mortise'))
         subprocess.run([REPO / 'mortise/deploy/build.sh', tag, ca], env=env, check=True, stdout=sys.stderr)
     if not config['guest']['tag']:
         return rootfs(tag, 'mortise', upload)
@@ -164,48 +168,56 @@ def image(config, crane, upload):
 
 
 def install(config, kube):
-    def setup(*args):
-        subprocess.run([sys.executable, '-B', BLIP / 'sandboxes.py', '--kubeconfig', kube, *args],
-                       check=True, stdout=sys.stderr)
-
+    k, delegated = fabric.platform(str(kube))
     guest = config['guest']
     boot = {k: dict(url=f'file://{node.BOOT_DIR}/{k}', sha256=config['assets'][k + '_sha'])
             for k in ('kernel', 'initramfs')}
     boot['cmdline'] = guest['cmdline']
     pool = dict(boot=boot, parkedPerHost=guest['parked'], resources=guest['resources'],
                 network={'dns': ['1.1.1.1', '8.8.8.8']})
-    with tempfile.NamedTemporaryFile('w') as file:
-        json.dump(pool, file)
-        file.flush()
-        setup('install', '--pool', file.name, '--scheduler-shards', str(guest['shards']))
-    hosts = {}
-    k = ['kubectl', '--kubeconfig', str(kube)]
+    sandboxes.install(k, pool, guest['shards'])
+    defs = fabric.listing(k, 'tenonresourcedefinitions')
+    slots = []
     for n in range(config['capacity']):
         name = f'blip-{n}'
         # Cell zero hosts the platform. Spread infrastructure tenants over the others.
         cell = 1 + n % (config['cells'] - 1) if config['cells'] > 1 else 0
         address = ipaddress.IPv4Address('10.255.0.11') + n
-        setup('add-host', name, '--endpoint', node.private_ip(name), '--address', str(address),
-              '--ring', f'zone-{n % 3 + 1}', '--cell', str(cell), '--storage', str(config['storage_gib']))
-        # Only this deployment's pre-enrolled slots, never unrelated add-host
-        # calls that happen to use an Azure-style node name.
-        registration = fabric.get(k, 'tenontenants', fabric.HOST_PREFIX + name)
-        hosts[name] = fabric.host(registration, name)['uid']
-        fabric.grant_azure_drain(k, name, hosts[name], 'azurevm:executor')
-    setup('enable', 'mortise-system', '--isolated', '--cell', '0', '--cidr', guest['cidr'],
-          '--snapshot', 'runtime', '--image', config['execution_image'])
+        slots.append(sandboxes.Host(name, str(address), node.private_ip(name), ring=f'zone-{n % 3 + 1}',
+                                    cell=cell, storage=config['storage_gib']))
+
+    def grant(name, uid):
+        fabric.grant_azure_drain(k, name, uid, 'azurevm:executor')
+
+    # Pin both the grants and the isolated allocation to this deployment's slots.
+    hosts = sandboxes.add_hosts(k, delegated, slots, defs=defs, grant=grant)
+    with redirect_stdout(sys.stderr):
+        sandboxes.enable(k, delegated, 'mortise-system', isolated=True, cell=0, cidr=guest['cidr'],
+                         snapshot='runtime', image=config['execution_image'], hosts=hosts, defs=defs)
     # Blip pins its projection on startup. Finish activation before the VM pool is published.
-    generation = admin._kubectl(kube, 'get', 'sandboxdeployment', 'default', '-o', 'jsonpath={.status.active.uid}')
-    for _ in range(60):
-        items = json.loads(admin._kubectl(kube, 'get', 'blipnodenetworks', '-o', 'json'))['items']
-        projected = {o['metadata']['name']: o['spec']['host']['uid'] for o in items
-                     if o['spec']['generation'] == generation and not o['metadata'].get('deletionTimestamp')}
-        if generation and hosts.items() <= projected.items():
-            break
-        time.sleep(3)
-    else:
-        raise RuntimeError('timed out waiting for Blip network projections; inspect controller/blip-fabric')
+    wait_for_network(k, hosts)
     install_health(kube, hosts)
+
+
+def wait_for_network(k, hosts):
+    def active():
+        deployment = fabric.get(k, fabric.DEPLOYMENT, 'default') or {}
+        return deployment.get('status', {}).get('active', {}).get('uid')
+
+    generation = active()
+    if not generation:
+        raise RuntimeError('missing active Blip network generation')
+    for _ in range(60):
+        items = fabric.listing(k, 'blipnodenetworks')
+        projected = {name: o['spec']['host']['uid'] for name, o in items.items()
+                     if o['spec']['generation'] == generation and not o['metadata'].get('deletionTimestamp')
+                     and o['metadata'].get('labels', {}).get(fabric.NODE) == name and o['spec']['host']['name'] == name}
+        if hosts.items() <= projected.items():
+            if active() != generation:
+                raise RuntimeError('Blip network generation changed during projection; retry')
+            return
+        time.sleep(3)
+    raise RuntimeError('timed out waiting for Blip network projections; inspect controller/blip-fabric')
 
 
 def health_controller(hosts):

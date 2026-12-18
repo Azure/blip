@@ -1,6 +1,5 @@
 """Fresh deployment contracts, with local issuers and no cloud or cluster."""
 
-import datetime as dt
 from hashlib import sha256
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -11,12 +10,10 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes
-
 import admin
 import fleet
 from azurevm import cloud, node
+from blip.deploy import fabric, sandboxes
 
 
 loader = SourceFileLoader('cli', str(Path(__file__).resolve().parents[1] / 'tenon-azure'))
@@ -264,6 +261,7 @@ class FleetTest(unittest.TestCase):
         def run(cmd, *, stdout, **kwargs):
             if cmd[0] == fleet.REPO / 'mortise/deploy/build.sh':
                 self.assertEqual(cmd[2].read_text(), 'server')
+                self.assertEqual(kwargs['env']['MORTISE_BIN'], str(fleet.REPO / 'output/release/mortise'))
             elif cmd[:2] == ['docker', 'export']:
                 if cmd[2] == 'broken':
                     raise RuntimeError('interrupted')
@@ -284,6 +282,7 @@ class FleetTest(unittest.TestCase):
             return config
 
         self.enterContext(patch.object(cli, 'vault_request', vault))
+        self.enterContext(patch.dict(fleet.os.environ, CARGO_TARGET_DIR='output'))
         self.enterContext(patch.object(fleet.subprocess, 'run', run))
         create = self.enterContext(patch.object(fleet.subprocess, 'check_output', side_effect=['runtime', 'broken', 'base']))
         with self.assertRaisesRegex(RuntimeError, 'interrupted'):
@@ -308,52 +307,84 @@ class FleetTest(unittest.TestCase):
         config = dict(args.fleet, cells=args.cells, controller_id='executor',
                       assets={'kernel_sha': 'a' * 64, 'initramfs_sha': 'b' * 64},
                       execution_image='r.example/mortise@sha256:' + 'c' * 64)
-        calls = []
+        k = ['kubectl', '--kubeconfig', 'admin']
+        hosts = {f'blip-{n}': f'uid-{n}' for n in range(4)}
+        defs = {t + '.compute.tenon.io': dict(metadata={}, spec={'managed': True})
+                for t in (sandboxes.HOST_TYPES + ' ' + sandboxes.CUSTOMER_TYPES).split()}
+        defs['keepalives.coordination.tenon.io'] = dict(metadata={}, spec={'managed': True})
+        registered = {}
 
-        def setup(cmd, **kwargs):
-            self.assertEqual(cmd[3:5], ['--kubeconfig', 'admin'])
-            self.assertTrue(kwargs['check'])
-            self.assertIs(kwargs['stdout'], sys.stderr)
-            calls.append(cmd[5:])
-            if cmd[5] == 'install':
-                pool = json.loads(Path(cmd[7]).read_text())
-                self.assertEqual(pool['resources']['memoryMiB'], 2048)
-                self.assertEqual(pool['parkedPerHost'], 2)
-                self.assertEqual(pool['boot']['kernel'], {'url': f'file://{node.BOOT_DIR}/kernel', 'sha256': 'a' * 64})
+        def tenant(_, verb, *flags, objects):
+            obj, = objects
+            meta = obj['metadata']
+            name = meta['name'].removeprefix(fabric.HOST_PREFIX)
+            if verb == 'create':
+                meta.update(uid=hosts.get(name, 'execution'), resourceVersion='1')
+            else:
+                self.assertEqual(verb, 'replace')
+                self.assertEqual(meta['resourceVersion'], '1')
+            registered[name] = obj
+            return json.dumps(obj)
 
-        hosts = [{'metadata': {'name': f'blip-{n}'}, 'spec': {'host': {'uid': str(n)}, 'generation': 'current'}}
-                 for n in range(4)]
-        def registration(k, resource, key):
-            self.assertEqual(resource, 'tenontenants')
-            name = key.removeprefix('blip-host-')
-            uid = name.split('-')[1]
-            return dict(metadata=dict(name=key, uid=uid, labels={'blip.tenon.io/infrastructure': 'true'}, annotations={
-                'blip.tenon.io/fabric': 'default/host/' + name, 'blip.tenon.io/uid': uid, 'blip.tenon.io/ring': 'zone',
-                'blip.tenon.io/address': '10.255.0.11', 'blip.tenon.io/endpoint': node.private_ip(name) + ':51820'}),
-                spec=dict(cell=1))
+        def get(_, resource, key):
+            if resource == fabric.DEPLOYMENT:
+                return dict(spec=dict(pool=dict(parkedPerHost=2)), status=dict(active=dict(uid='current')))
 
-        replies = ['current', '{"items":[]}', json.dumps({'items': hosts}), 'configured']
-        with patch.object(admin, '_kubectl', side_effect=replies) as kubectl, patch.object(fleet.subprocess, 'run', setup), \
-                patch.object(fleet.time, 'sleep') as sleep, patch.object(fleet.fabric, 'get', side_effect=registration), \
-                patch.object(fleet.fabric, 'grant_azure_drain') as grant:
+        projections = {name: dict(metadata=dict(name=name, labels={fabric.NODE: name}),
+                                  spec=dict(generation='current', host=dict(uid=uid, name=name)))
+                       for name, uid in hosts.items()}
+        projections['blip-42'] = dict(metadata={'name': 'blip-42'}, spec=dict(generation='old'))
+        late = projections['blip-3']
+        replies = [defs, {}, projections | {'blip-3': dict(late, spec=dict(late['spec'], generation='old'))},
+                   projections | {'blip-3': dict(late, metadata=dict(late['metadata'], deletionTimestamp='now'))},
+                   projections | {'blip-3': dict(late, spec=dict(generation='current', host=dict(name='blip-3', uid='old')))},
+                   projections]
+        self.enterContext(patch.object(fabric, 'platform', return_value=(k, str)))
+        self.enterContext(patch.object(fabric, 'get', get))
+        self.enterContext(patch.object(fabric, 'kubectl', tenant))
+        self.enterContext(patch.object(fabric, 'ensure'))
+        listing = self.enterContext(patch.object(fabric, 'listing', side_effect=replies))
+        grant = self.enterContext(patch.object(fabric, 'grant_azure_drain'))
+        setup = self.enterContext(patch.object(sandboxes, 'install'))
+        activate = self.enterContext(patch.object(fabric, 'activate', return_value={}))
+        kubectl = self.enterContext(patch.object(admin, '_kubectl'))
+        sleep = self.enterContext(patch.object(fleet.time, 'sleep'))
+        with patch.object(fleet.subprocess, 'run', side_effect=AssertionError('unexpected CLI invocation')):
             fleet.install(config, 'admin')
-        self.assertEqual([c.args for c in grant.call_args_list], [
-            (['kubectl', '--kubeconfig', 'admin'], f'blip-{n}', str(n), 'azurevm:executor') for n in range(4)])
-        sleep.assert_called_once()
+        self.assertEqual([c.args[1] for c in listing.call_args_list],
+                         ['tenonresourcedefinitions', 'tenonrolebindings'] + ['blipnodenetworks'] * 4)
+        _, pool, shards = setup.call_args.args
+        self.assertEqual(shards, 4)
+        self.assertEqual(pool['resources']['memoryMiB'], 2048)
+        self.assertEqual(pool['parkedPerHost'], 2)
+        self.assertEqual(pool['boot']['kernel'], {'url': f'file://{node.BOOT_DIR}/kernel', 'sha256': 'a' * 64})
+        self.assertCountEqual([c.args for c in grant.call_args_list], [
+            (k, name, uid, 'azurevm:executor') for name, uid in hosts.items()])
+        for n, name in enumerate(hosts):
+            host = fabric.host(registered[name], name)
+            self.assertEqual(host, dict(name=name, uid=hosts[name], cell=1 + n % 2, ring=f'zone-{1 + n % 3}',
+                                        address=f'10.255.0.{11 + n}', endpoint=node.private_ip(name) + ':51820'))
+        self.assertEqual(registered['mortise-system']['spec'], {'cell': 0})
+        self.assertEqual(registered['mortise-system']['metadata']['labels'], {fabric.EXECUTION: 'true'})
+        activate.assert_called_once()
+        self.assertEqual(activate.call_args.args[2]['spec'], {
+            'tenantUID': 'execution', 'cidr': '10.70.0.0/16', 'image': 'runtime', 'class': 'standard',
+            'source': {'image': config['execution_image'], 'sizeGiB': 4}, 'egress': 'Isolated',
+            'slices': {f'uid-{n}': f'10.70.{64 * n}.0/18' for n in range(4)}})
+        self.assertEqual(sleep.call_count, 3)
+        kubectl.assert_called_once()
         controller = json.loads(kubectl.call_args.kwargs['stdin'])
         self.assertEqual(controller['kind'], 'Controller')
         self.assertTrue(controller['spec']['fleet'])
-        self.assertEqual(controller['spec']['settings']['hosts'], {f'blip-{n}': str(n) for n in range(4)})
+        self.assertEqual(controller['spec']['settings']['hosts'], hosts)
         self.assertEqual({w['name']: w['resource'] for w in controller['spec']['watches']},
                          {'hosts': 'bliphosts', 'leases': 'keepalives', 'slots': 'azurevms', 'pools': 'diskpools',
                           'guests': 'virtualmachinepools'})
-        self.assertEqual([c[0] for c in calls], ['install', 'add-host', 'add-host', 'add-host', 'add-host', 'enable'])
-        self.assertEqual([c[c.index('--cell') + 1] for c in calls[1:-1]], ['1', '2', '1', '2'])
-        for n, cmd in enumerate(calls[1:-1]):
-            self.assertEqual(cmd[3], node.private_ip(f'blip-{n}'))
-            self.assertEqual(cmd[-2:], ['--storage', '40'])
-        self.assertEqual(calls[-1], ['enable', 'mortise-system', '--isolated', '--cell', '0', '--cidr',
-                                     '10.70.0.0/16', '--snapshot', 'runtime', '--image', config['execution_image']])
+        kubectl.reset_mock()
+        listing.side_effect = [defs, {}] + [{}] * 60
+        with self.assertRaisesRegex(RuntimeError, 'network projections'):
+            fleet.install(config, 'admin')
+        kubectl.assert_not_called()
 
     def test_controller_can_install_workers_without_reading_secrets(self):
         config = dict(rg_id='rg', vault_id='vault', dns='zone', worker_ca='worker', identity_id='identity',
