@@ -247,9 +247,10 @@ impl Transaction {
         &mut self,
         reads: impl IntoIterator<Item = Read<'a>>,
     ) -> Result<Vec<Option<Value>>> {
-        let results = self.read_batch(reads).await?;
+        let mut results = self.read_batch(reads).await?;
         // The caller owns mutable JSON, independent of the originals retained for writes.
-        Ok(self.finish(results, <[_]>::to_vec))
+        self.remember(&mut results, |slot| slot.clone());
+        Ok(results.slots)
     }
 
     async fn read_batch<'a>(
@@ -282,7 +283,12 @@ impl Transaction {
                 }
             };
             match self.gather(batch, &mut rows).map_err(invalid)? {
-                ReadReply::More(next) => batch = next,
+                ReadReply::More(mut next) => {
+                    // A native caller can cancel the continuation or handle its error
+                    // and still write. Protect completed reads before yielding again.
+                    self.remember(&mut next.results, |slot| slot.clone());
+                    batch = next;
+                }
                 ReadReply::Done(results) => return Ok(results),
             }
         }
@@ -445,9 +451,18 @@ impl Transaction {
         convert: impl FnOnce(&[Option<Value>]) -> T,
     ) -> T {
         let output = convert(&results.slots);
+        self.remember(&mut results, Option::take);
+        output
+    }
+
+    fn remember(
+        &mut self,
+        results: &mut ReadResults,
+        original: impl Fn(&mut Option<Value>) -> Option<Value>,
+    ) {
         let seen = &mut self.tx.seen;
-        for Original { at, watch, key } in results.completed {
-            let value = results.slots[at].take();
+        for Original { at, watch, key } in results.completed.drain(..) {
+            let value = original(&mut results.slots[at]);
             if let Some(key) = key {
                 seen.insert((watch, key), value);
             } else if let Some(Value::Array(items)) = value {
@@ -459,7 +474,6 @@ impl Transaction {
                 }
             }
         }
-        output
     }
 }
 

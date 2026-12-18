@@ -1,5 +1,51 @@
 use super::*;
 
+#[test]
+fn cancelling_a_continuation_keeps_completed_reads_as_write_guards() {
+    use crate::{Config, Object, Read};
+    let client = Client::new(&Config {
+        servers: vec!["localhost:1".into()],
+        ca: crate::tests::test_ca(),
+        ..Default::default()
+    })
+    .unwrap();
+    let api = Api::<Object>::new(&client, "v1", "widgets");
+    let mut tx = client.begin();
+    let batch = Batch::default();
+    tx.batch = Some(batch.clone());
+    let key = (String::new(), "a".into());
+    {
+        let mut read = std::pin::pin!(tx.reads([
+            Read::get(&api, &key).peek(),
+            Read::list(&api, "pool", ["blue"]).peek(),
+            Read::list(&api, "pool", ["red"]),
+        ]));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        batch.0.lock().unwrap().reply = Some(Ok(vec![
+            json!({"resourceVersion":"5", "object":{"metadata":{"name":"a","resourceVersion":"5"}}}),
+            json!({"resourceVersion":"6", "items":[{"metadata":{"name":"b","resourceVersion":"4"}}]}),
+            json!({"resourceVersion":"7", "items":[], "continue":"next"}),
+        ]));
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        let mut slot = batch.0.lock().unwrap();
+        let next = slot.request.take().unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0]["continue"], "next");
+    }
+    // A timeout can drop the list future while the reconcile continues.
+    tx.delete(&api, &key).unwrap();
+    tx.delete(&api, &(String::new(), "b".into())).unwrap();
+    let (commit, _) = tx.prepare("").unwrap().unwrap();
+    assert_eq!(
+        commit["reads"],
+        json!([
+            {"apiVersion":"v1","resource":"widgets","name":"a","resourceVersion":"5"},
+            {"apiVersion":"v1","resource":"widgets","name":"b","resourceVersion":"4"},
+        ])
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_kick_before_the_delete_watch_retries_only_unreleased_versions() {
     use crate::Object;
