@@ -2,7 +2,6 @@
 
 from contextlib import redirect_stdout
 import ipaddress
-import json
 import os
 from pathlib import Path
 import re
@@ -12,14 +11,13 @@ import sys
 import tempfile
 import time
 
-import admin
+from admin import REPO
 from azurevm import node
 from azurevm.node import SLOT_LIMIT
 from blip.deploy import fabric, sandboxes
 from deployment_config import flag
 
 
-REPO = Path(__file__).resolve().parents[2]
 BLIP = REPO / 'blip/deploy'
 
 
@@ -148,8 +146,7 @@ def grant_drain(k, hosts):
         fabric.ensure(k, grants[start:start + 100])
 
 
-def install(config, kube):
-    k, delegated = fabric.platform(str(kube))
+def install(k, delegated, config):
     guest = config['guest']
     boot = {k: dict(url=f'file://{node.BOOT_DIR}/{k}', sha256=config['assets'][k + '_sha'])
             for k in ('kernel', 'initramfs')}
@@ -175,7 +172,7 @@ def install(config, kube):
                          snapshot='runtime', image=config['execution_image'], hosts=hosts, defs=defs)
     # Blip pins its projection on startup. Finish activation before the VM pool is published.
     wait_for_network(k, hosts)
-    install_health(kube, hosts)
+    install_health(k, hosts)
 
 
 def wait_for_network(k, hosts):
@@ -214,9 +211,8 @@ def health_controller(hosts):
                 spec=dict(fleet=True, settings=dict(hosts=hosts), watches=watches, script=script))
 
 
-def install_health(kube, hosts):
-    controller = health_controller(hosts)
-    admin._kubectl(kube, 'apply', '--validate=false', '-f', '-', stdin=json.dumps(controller))
+def install_health(k, hosts):
+    fabric.kubectl(k, 'apply', objects=[health_controller(hosts)])
 
 
 def workload_controllers(shards=1):

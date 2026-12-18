@@ -117,12 +117,15 @@ def _login(cluster, uid, issuer):
 
 
 @contextmanager
-def _operator(vault):
-    data = _credentials(vault)
+def session(data, *options):
     with tempfile.NamedTemporaryFile('w') as operator:
         json.dump(data, operator)
         operator.flush()
-        yield ['kubectl', '--kubeconfig', operator.name], data['clusters'][0]['cluster']
+        yield ['kubectl', '--kubeconfig', operator.name, *options], data['clusters'][0]['cluster']
+
+
+def operator(vault, *options):
+    return session(_credentials(vault), *options)
 
 
 def _customer(k, name, *, create=False, proxy=None):
@@ -217,7 +220,7 @@ def _bindings(k, target, uid, user, compute, *, revoke=False):
 
 def tenant_access(vault, name, directory, user, *, revoke=False):
     directory, user = str(uuid.UUID(str(directory))), str(uuid.UUID(str(user)))
-    with _operator(vault) as (k, cluster):
+    with operator(vault) as (k, cluster):
         obj, compute = _customer(k, name)
         uid = obj['metadata']['uid']
         target = [*k, '--server', f"{cluster['server']}/tenants/{uid}"]
@@ -277,7 +280,7 @@ def tenant_add(vault, name, kubeconfig=None, cell=None, storage_mb=None, objects
         if not isinstance(user, str) or not user:
             raise ValueError('expected a Kubernetes username')
         proxy = _front_proxy(kubeconfig)
-    with _operator(vault) as (k, cluster):
+    with operator(vault) as (k, cluster):
         obj, compute = _customer(k, name, create=True, proxy=proxy)
         tenant = _enroll(k, obj, proxy, issuer, cell, storage_mb, objects)
         uid = tenant['metadata']['uid']

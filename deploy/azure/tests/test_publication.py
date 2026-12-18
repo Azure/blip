@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import tenon_azure as cli
@@ -40,7 +40,9 @@ class PublicationTest(unittest.TestCase):
         self.secret = self.enterContext(patch.object(node, 'secret', side_effect=AssertionError('admin secret read')))
         self.vault = self.enterContext(patch.object(cli, 'vault_request', side_effect=AssertionError('vault write')))
         self.install = self.enterContext(patch.object(cli.fleet, 'install'))
-        self.apply = self.enterContext(patch.object(cli.admin, '_kubectl'))
+        self.k = ['kubectl', '--kubeconfig', 'operator', '--request-timeout=30s']
+        self.delegated = cli.fabric.delegated(self.k, 'https://platform:6443')
+        self.apply = Mock()
         self.pools = self.enterContext(patch.object(cli, 'first_pools'))
         self.current()
 
@@ -74,6 +76,9 @@ class PublicationTest(unittest.TestCase):
         self.uploaded.append(name)
 
     def kubectl(self, k, verb, *args, objects=None):
+        self.assertEqual(k, self.k)
+        if verb == 'apply':
+            return self.apply(k, *args, objects=objects)
         dry = '--dry-run=server' in args
         if verb == 'get':
             kind, name = args[:2]
@@ -113,7 +118,7 @@ class PublicationTest(unittest.TestCase):
                 self.plane['status'].update(currentRelease=name, currentUID=self.releases[name]['metadata']['uid'])
 
     def publish(self):
-        cli.rollout(['kubectl', '--kubeconfig', 'operator'], self.args)
+        cli.rollout(self.k, self.delegated, self.args)
         return self.releases[self.plane['spec']['release']]['spec']
 
     def test_control_only_ignores_legacy_blip_binary_and_skips_identical_blobs(self):
@@ -235,7 +240,7 @@ class PublicationTest(unittest.TestCase):
             self.apply.side_effect = None
             self.apply.reset_mock()
             self.publish()
-            health.assert_called_with(Path('operator'), {'blip-0': 'fixed'})
+            health.assert_called_with(self.k, {'blip-0': 'fixed'})
         self.assertEqual({Path(c.args[-1]).name for c in self.apply.call_args_list}, set(cli.CONTROLLERS))
         self.assertEqual(self.uploaded, ['mortise'])
         self.assertEqual(self.writes, [('create', False), ('replace', False), ('patch', False)])

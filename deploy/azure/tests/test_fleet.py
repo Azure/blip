@@ -57,7 +57,7 @@ class FleetTest(unittest.TestCase):
         replies = [live, {'metadata': {'uid': 'boot'}}, {'metadata': {'uid': 'one'}, 'spec': {'from': 'bootstrap'}},
                    dict(live, status={'phase': 'Ready', 'currentRelease': 'first', 'currentUID': 'one'})]
         with patch.object(cli.fabric, 'kubectl', side_effect=map(json.dumps, replies)) as run:
-            cli.rollout([], Mock(vault='demo', dry_run=False, timeout=1))
+            cli.rollout([], None, Mock(vault='demo', dry_run=False, timeout=1))
         self.assertEqual([call.args[1] for call in run.call_args_list], ['get'] * 4)
 
     def test_release_waits_for_exact_version_and_reuses_immutable_release(self):
@@ -100,8 +100,8 @@ class FleetTest(unittest.TestCase):
 
         with patch.dict(cli.os.environ, AZURE_STORAGE_KEY='unused'), patch.object(cli.fabric, 'kubectl', kubectl), \
                 patch.object(cli, 'upload_artifacts', upload), patch.object(cli.time, 'sleep', side_effect=complete) as sleep:
-            cli.rollout([], args)
-            cli.rollout([], args)
+            cli.rollout([], None, args)
+            cli.rollout([], None, args)
             sleep.assert_called_once()
             self.assertEqual(len(patches), 1)
             self.assertEqual(len(releases), 2)
@@ -116,7 +116,7 @@ class FleetTest(unittest.TestCase):
         answers = [json.dumps(current), json.dumps(old), '', 'created', json.dumps(other)]
         with patch.object(cli.fabric, 'kubectl', side_effect=answers) as run, patch.object(cli, 'upload_artifacts', upload):
             with self.assertRaisesRegex(RuntimeError, 'control plane changed'):
-                cli.rollout([], Mock(vault='demo', dry_run=False))
+                cli.rollout([], None, Mock(vault='demo', dry_run=False))
             self.assertNotIn('patch', [c.args[1] for c in run.call_args_list])
 
     def test_release_rejects_wider_custom_role(self):
@@ -417,15 +417,21 @@ class FleetTest(unittest.TestCase):
         config = dict(args.fleet, cells=args.cells, controller_id='executor',
                       assets={'kernel_sha': 'a' * 64, 'initramfs_sha': 'b' * 64},
                       execution_image='r.example/mortise@sha256:' + 'c' * 64)
-        k = ['kubectl', '--kubeconfig', 'admin']
+        k = ['kubectl', '--kubeconfig', 'admin', '--request-timeout=30s']
+        delegated = fabric.delegated(k, 'https://platform:6443/')
         hosts = {f'blip-{n}': f'uid-{n}' for n in range(4)}
         defs = {t + '.compute.tenon.io': dict(metadata={}, spec={'managed': True})
                 for t in (sandboxes.HOST_TYPES + ' ' + sandboxes.CUSTOMER_TYPES).split()}
         defs['keepalives.coordination.tenon.io'] = dict(metadata={}, spec={'managed': True})
         registered = {}
+        applied = []
 
-        def tenant(_, verb, *flags, objects):
+        def tenant(argv, verb, *flags, objects):
+            self.assertEqual(argv, k)
             obj, = objects
+            if verb == 'apply':
+                applied.append(obj)
+                return
             meta = obj['metadata']
             name = meta['name'].removeprefix(fabric.HOST_PREFIX)
             if verb == 'create':
@@ -449,18 +455,19 @@ class FleetTest(unittest.TestCase):
                    projections | {'blip-3': dict(late, metadata=dict(late['metadata'], deletionTimestamp='now'))},
                    projections | {'blip-3': dict(late, spec=dict(generation='current', host=dict(name='blip-3', uid='old')))},
                    projections]
-        self.enterContext(patch.object(fabric, 'platform', return_value=(k, str)))
         self.enterContext(patch.object(fabric, 'get', get))
         self.enterContext(patch.object(fabric, 'kubectl', tenant))
-        self.enterContext(patch.object(fabric, 'ensure'))
+        ensure = self.enterContext(patch.object(fabric, 'ensure'))
         listing = self.enterContext(patch.object(fabric, 'listing', side_effect=replies))
         grant = self.enterContext(patch.object(fleet, 'grant_drain'))
         setup = self.enterContext(patch.object(sandboxes, 'install'))
         activate = self.enterContext(patch.object(fabric, 'activate', return_value={}))
-        kubectl = self.enterContext(patch.object(admin, '_kubectl'))
         sleep = self.enterContext(patch.object(fleet.time, 'sleep'))
         with patch.object(fleet.subprocess, 'run', side_effect=AssertionError('unexpected CLI invocation')):
-            fleet.install(config, 'admin')
+            fleet.install(k, delegated, config)
+        targets = {tuple(c.args[0]) for c in ensure.call_args_list if c.args[0] != k}
+        self.assertEqual(targets, {(*k, '--server', f'https://platform:6443/tenants/{uid}', '-n', 'default')
+                                   for uid in [*hosts.values(), 'execution']})
         self.assertEqual([c.args[1] for c in listing.call_args_list],
                          ['tenonresourcedefinitions', 'tenonrolebindings'] + ['blipnodenetworks'] * 4)
         _, pool, shards = setup.call_args.args
@@ -481,23 +488,22 @@ class FleetTest(unittest.TestCase):
             'source': {'image': config['execution_image'], 'sizeGiB': 4}, 'egress': 'Isolated',
             'slices': {f'uid-{n}': f'10.70.{64 * n}.0/18' for n in range(4)}})
         self.assertEqual(sleep.call_count, 3)
-        kubectl.assert_called_once()
-        controller = json.loads(kubectl.call_args.kwargs['stdin'])
+        controller, = applied
         self.assertEqual(controller['kind'], 'Controller')
         self.assertTrue(controller['spec']['fleet'])
         self.assertEqual(controller['spec']['settings']['hosts'], hosts)
         self.assertEqual({w['name']: w['resource'] for w in controller['spec']['watches']},
                          {'hosts': 'bliphosts', 'leases': 'keepalives', 'slots': 'azurevms', 'pools': 'diskpools',
                           'guests': 'virtualmachinepools'})
-        kubectl.reset_mock()
+        applied.clear()
         listing.side_effect = [defs, {}] + [{}] * 60
         with self.assertRaisesRegex(RuntimeError, 'network projections'):
-            fleet.install(config, 'admin')
-        kubectl.assert_not_called()
+            fleet.install(k, delegated, config)
+        self.assertFalse(applied)
         listing.side_effect = [defs]
         grant.side_effect = RuntimeError('partial grants')
         with patch.object(sandboxes, 'enable') as enable, self.assertRaisesRegex(RuntimeError, 'partial grants'):
-            fleet.install(config, 'admin')
+            fleet.install(k, delegated, config)
         enable.assert_not_called()
 
     def test_controller_can_install_workers_without_reading_secrets(self):

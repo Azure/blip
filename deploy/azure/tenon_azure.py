@@ -354,10 +354,8 @@ def rollout_api(config, apply):
 
 
 def install_api(config, boot, admins):
-    with tempfile.TemporaryDirectory() as temp:
-        path = Path(temp) / 'bootstrap.json'
-        path.write_text(json.dumps(admin.config(config['public_ip'], config['server_ca'], *boot)))
-        kubectl = ['kubectl', '--kubeconfig', str(path), '--request-timeout=10s']
+    data = admin.config(config['public_ip'], config['server_ca'], *boot)
+    with admin.session(data, '--request-timeout=10s') as (kubectl, _):
         for _ in range(60):
             if not subprocess.run([*kubectl, 'get', '--raw', '/apis'], capture_output=True).returncode:
                 break
@@ -463,7 +461,7 @@ def grant_release(args):
     tags = {'tenon-deploy': args.vault}
     cloud.get_resource(vault, KEYVAULT, tags)
     cloud.get_resource(storage, cloud.STORAGE, tags)
-    with admin._operator(args.vault) as (k, _):
+    with admin.operator(args.vault) as (k, _):
         role = 'azure-release-publisher'
         rules = [dict(apiGroups=['deploy.tenon.io'], resources=['componentreleases'], verbs=['get', 'create']),
                  dict(apiGroups=['azure.tenon.io'], resources=['azurecontrolplanes'], resourceNames=['default'],
@@ -587,8 +585,7 @@ def prepare_guests(config, env, options, dry_run):
     vault_request(config, 'secrets/tenon-config', {'value': json.dumps(config)})
 
 
-def prepare_platform(k, get, config, old, spec, initial):
-    kube = Path(k[k.index('--kubeconfig') + 1])
+def prepare_platform(k, delegated, get, config, old, spec, initial):
     if old['spec'].get('controllers') != spec['controllers']:
         if controller_digest(bool(config.get('assets'))) != spec['controllers']:
             raise RuntimeError('controller inputs changed during publication')
@@ -597,16 +594,16 @@ def prepare_platform(k, get, config, old, spec, initial):
             if not health or health['metadata'].get('deletionTimestamp'):
                 raise RuntimeError('missing or deleting controller azure-blip-health')
             fleet.update_workload_scripts(k)
-            fleet.install_health(kube, health['spec']['settings']['hosts'])
+            fleet.install_health(k, health['spec']['settings']['hosts'])
         for filename in CONTROLLERS:
-            admin._kubectl(kube, 'apply', '--validate=false', '-f', str(HERE / 'manifests' / filename))
+            fabric.kubectl(k, 'apply', '--validate=false', '-f', str(HERE / 'manifests' / filename))
     if initial:
         if 'guest' in config:
-            fleet.install(config, kube)
+            fleet.install(k, delegated, config)
         first_pools(k, get, config, old)
 
 
-def rollout(k, args):
+def rollout(k, delegated, args):
     # Point reads only: the release role doesn't need list/watch on platform resources.
     def get(kind, name):
         raw = fabric.kubectl(k, 'get', kind, name, '--ignore-not-found', '-o', 'json')
@@ -695,7 +692,7 @@ def rollout(k, args):
         # fencing the final patch after a potentially long fabric install.
         if not args.dry_run and (initial or old['spec'].get('controllers') != spec['controllers']):
             unchanged_plane()
-            prepare_platform(k, get, config, old, spec, initial)
+            prepare_platform(k, delegated, get, config, old, spec, initial)
         latest = unchanged_plane()
         if not args.dry_run:
             live = get('componentrelease', name)
@@ -988,9 +985,10 @@ def main():
     if args.command == 'grant-release':
         return grant_release(args)
     if args.command == 'release':
-        action = recover_operation if args.operation else rollout
-        with admin._operator(args.vault) as (k, _):
-            return action([*k, '--request-timeout=30s'], args)
+        with admin.operator(args.vault, '--request-timeout=30s') as (k, cluster):
+            if args.operation:
+                return recover_operation(k, args)
+            return rollout(k, fabric.delegated(k, cluster['server']), args)
     if args.command in ('bootstrap', 'down'):
         os.umask(0o077)
         args.pending = Path.home() / '.local/state/tenon-azure' / (args.vault + '.pending')

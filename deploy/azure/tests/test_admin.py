@@ -101,6 +101,18 @@ class AdminTest(unittest.TestCase):
         self.assertRaises(ValueError, admin.kubeconfig, 'example')
         self.assertEqual(path.read_bytes(), saved)
 
+    def test_operator_session_uses_issued_endpoint_and_cleans_up_on_failure(self):
+        with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+            with admin.operator('example', '--request-timeout=30s') as (k, cluster):
+                path = Path(k[2])
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(json.loads(path.read_text())['clusters'][0]['cluster'], cluster)
+                delegated = admin.fabric.delegated(k, cluster['server'])
+                self.assertEqual(delegated('tenant'), ['kubectl', '--kubeconfig', str(path), '--request-timeout=30s',
+                                                      '--server', f'https://{IP}:6443/tenants/tenant', '-n', 'default'])
+                raise RuntimeError('interrupted')
+        self.assertFalse(path.exists())
+
 
 class TenantTest(unittest.TestCase):
     def setUp(self):

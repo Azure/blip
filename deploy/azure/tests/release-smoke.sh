@@ -21,8 +21,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import tenon_azure as cli
 
-k = ['kubectl', '--kubeconfig', os.environ['KUBECONFIG']]
 api = cli.fabric
+k, delegated = api.platform(os.environ['KUBECONFIG'])
 sha = '1' * 64
 assets = {name + '_sha': sha for name in ('kernel', 'initramfs', 'cloud-hypervisor', 'mortise-rootfs')}
 old = json.loads(cli.resource('ComponentRelease', 'previous', tenon=sha, mortise=sha, blip=sha, azurevm=sha, assets=assets))
@@ -33,7 +33,7 @@ plane['status'] = dict(phase='Ready', currentRelease='previous', currentUID=rele
 api.kubectl(k, 'create', objects=[plane])
 start = api.get(k, 'azurecontrolplane', 'default')
 with patch.object(cli, 'az', side_effect=AssertionError('unexpected cloud access')):
-    cli.rollout(k, SimpleNamespace(vault='local', dry_run=True))
+    cli.rollout(k, delegated, SimpleNamespace(vault='local', dry_run=True))
 assert api.listing(k, 'componentreleases') == releases
 assert api.get(k, 'azurecontrolplane', 'default') == start
 print('Release candidate and selection validated; both server dry runs left the fixture unchanged.')

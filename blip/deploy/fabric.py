@@ -70,9 +70,14 @@ def kubectl(k, *args, objects=None):
 
 def platform(kubeconfig):
     k = ['kubectl', '--kubeconfig', kubeconfig]
-    server = kubectl(k, 'config', 'view', '--minify', '-o', 'jsonpath={.clusters[0].cluster.server}').rstrip('/')
+    server = kubectl(k, 'config', 'view', '--minify', '-o', 'jsonpath={.clusters[0].cluster.server}')
+    return k, delegated(k, server)
+
+
+def delegated(k, server):
+    server = server.rstrip('/')
     require(re.fullmatch(r'https://[^/?#]+', server), 'expected platform https://HOST[:PORT] kubeconfig')
-    return k, lambda uid: [*k, '--server', f'{server}/tenants/{uid}', '-n', 'default']
+    return lambda uid: [*k, '--server', f'{server}/tenants/{uid}', '-n', 'default']
 
 
 def get(k, resource, key):
