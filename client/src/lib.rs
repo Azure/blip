@@ -182,6 +182,19 @@ impl Resource for Object {
     }
 }
 
+// Metadata feeds, bookmarks and deletes skip all other fields.
+#[derive(Deserialize, Serialize)]
+struct Stub {
+    #[serde(default)]
+    metadata: Meta,
+}
+
+impl Resource for Stub {
+    fn meta(&self) -> &Meta {
+        &self.metadata
+    }
+}
+
 /// Connection settings, usually loaded from a TOML file with [`Config::load`]:
 ///
 /// ```toml
@@ -1807,11 +1820,6 @@ fn event<T: DeserializeOwned>(
         uid: Option<&'a str>,
         #[serde(borrow)]
         object: &'a RawValue,
-    }
-    #[derive(Deserialize)]
-    struct Stub {
-        #[serde(default)]
-        metadata: Meta,
     }
     let decode = |e| Error::new("Decode", e);
     let raw: Raw = serde_json::from_slice(line).map_err(decode)?;

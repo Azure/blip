@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Bytes, Client, Config, Connection, Meta};
+use crate::{Bytes, Client, Config, Connection, Meta, Object};
 use serde_json::json;
 
 fn client() -> Client {
@@ -124,21 +124,29 @@ async fn private_resync_delivers_unordered_rows_without_checkpoints_then_stops()
     let mut incoming = requests(&client).await;
     let (_sub, mut events) = private(&client, Some(22));
     tokio::time::timeout(Duration::from_secs(5), async {
-        let (_, mut scan) = incoming.recv().await.unwrap();
+        let (req, mut scan) = incoming.recv().await.unwrap();
+        assert_eq!(req.headers["accept"], crate::META);
         for (kind, name, rv) in [
             ("ADDED", "a", "4"),
             ("BOOKMARK", "", "9"),
             ("ADDED", "b", "1"),
+            ("MODIFIED", "b", "3"),
             ("DELETED", "a", "5"),
         ] {
-            let row = frame(kind, json!({"metadata":{"name":name,"resourceVersion":rv}}));
+            let row = frame(
+                kind,
+                json!({
+                    "kind":"PartialObjectMetadata", "apiVersion":"meta.k8s.io/v1",
+                    "metadata":{"name":name,"resourceVersion":rv,"labels":{"app":"test"}}
+                }),
+            );
             scan.send_data(row, false).unwrap();
         }
         scan.send_data(end("6"), false).unwrap();
-        for (name, rv) in [("a", 4), ("b", 1), ("a", 5)] {
+        for (name, rv) in [("a", 4), ("b", 1), ("b", 3), ("a", 5)] {
             assert!(matches!(events.recv().await,
                 Some(Msg::Event(1, 51, 5, Some((meta, None, Some(n))), None))
-                    if meta.name == name && n == rv));
+                    if meta.name == name && meta.labels["app"] == "test" && n == rv));
         }
         assert!(matches!(
             events.recv().await,

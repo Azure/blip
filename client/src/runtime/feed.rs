@@ -2,7 +2,7 @@
 //! it has delivered. Only processed events become controller checkpoints.
 use super::{Change, Msg, Rotation, unix};
 pub(crate) use crate::WatchPosition as Position;
-use crate::{Api, Event, IDLE, Object, Scope, WatchStep};
+use crate::{Api, Event, IDLE, Scope, Stub, WatchStep};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -85,7 +85,7 @@ impl Drop for Subscription {
 }
 
 impl Feeds {
-    fn routes(&self, api: &Api<Object>, filter: &(String, String)) -> Arc<Mutex<Routes>> {
+    fn routes(&self, api: &Api<Stub>, filter: &(String, String)) -> Arc<Mutex<Routes>> {
         let key = (
             api.client.1.clone(),
             api.api_version.clone(),
@@ -110,7 +110,7 @@ impl Subscriber {
     pub(super) fn follow(
         self,
         rt: &Handle,
-        api: Api<Object>,
+        api: Api<Stub>,
         filter: (String, String),
         at: Option<Position>,
         shared: bool,
@@ -246,7 +246,7 @@ impl Output {
 
     async fn watch(
         self,
-        api: Api<Object>,
+        api: Api<Stub>,
         (namespace, selector): (String, String),
         mut at: Option<Position>,
         resync: Option<u64>,
