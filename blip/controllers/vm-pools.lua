@@ -1611,6 +1611,8 @@ function release(k, c, pk, okey, ns, disks)
         return report(c, "Failed", "volume " .. vol.metadata.name .. " has no node label", vk, node)
       end
       local sn = found[ns .. "/" .. d.save]
+      local st = sn and sn.status or {}
+      local source = st.volumeSource
       want(k, ns .. "/" .. d.save)
       local a = vol.metadata.annotations
       local mode = d.snapshot and a[POLICY] or "None"
@@ -1622,26 +1624,30 @@ function release(k, c, pk, okey, ns, disks)
       -- The bind pins the pool policy even for a blank disk or unstriped seed.
       if c.metadata.annotations[STRIPING] == "true" then mode, width = "OnDemand", nil end
       if not sn then
-        local source = d.snapshot and found[ns .. "/" .. d.snapshot]
+        local parent = d.snapshot and found[ns .. "/" .. d.snapshot]
         local striping = mode ~= "None" and {cachePolicy = mode, width = width} or nil
         -- Let snapshot-stripes assign storage labels. Explicit labels would also ask each
         -- storage host to hydrate a full reader, even for an on-demand disk.
         local targets
         if not striping then
-          local original = source and source.metadata.uid == a[ORIGIN] and d.snapshot
+          local original = parent and parent.metadata.uid == a[ORIGIN] and d.snapshot
           targets = placement(pool, hmap, at, ns, original, found)
         end
+        -- The release batch conditions this create on the attached Volume.
+        -- Pin its identity now; only Blip can publish origin after capture.
         create("snapshots", {apiVersion = VERSION, kind = "Snapshot", metadata = {name = d.save,
           namespace = ns, labels = targets, annotations = {[SOURCE] = vol.metadata.uid,
             [ORIGIN] = a[ORIGIN], ["compute.tenon.io/save-parent"] = d.snapshot}},
-          spec = {volume = vol.metadata.name, striping = striping}})
+          spec = {volume = vol.metadata.name, striping = striping},
+          status = {volumeSource = {node = at, uid = vol.metadata.uid}}})
       elseif (sn.spec or {}).volume ~= vol.metadata.name or sn.metadata.deletionTimestamp
-          or (sn.metadata.annotations or {})[SOURCE] ~= vol.metadata.uid or policy(sn.spec) ~= mode
+          or (sn.metadata.annotations or {})[SOURCE] ~= vol.metadata.uid
+          or source and (source.node ~= at or source.uid ~= vol.metadata.uid)
+          or policy(sn.spec) ~= mode
           or (sn.spec.striping or {}).width ~= width then
         later(k)
         return report(c, "Releasing", "snapshot " .. d.save .. " is taken", vk, node)
       end
-      local st = sn and sn.status or {}
       -- A striped origin may only ever reach Stored. Keep the Volume until distribution
       -- finishes, including while an on-demand clone is being materialized for the save.
       local striped = mode ~= "None"

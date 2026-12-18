@@ -410,9 +410,11 @@ local vm, c = stop("remote", "Copying")
 local child = db.snapshots["ns/next"]
 assert(vm.spec.gracePeriodSeconds == 5 and child.spec.volume == "remote-root")
 assert(child.metadata.annotations["compute.tenon.io/volume-uid"] == vol.metadata.uid)
+assert(child.status.volumeSource.node == "a" and child.status.volumeSource.uid == vol.metadata.uid)
+assert(not child.status.origin and not child.status.striping)
 assert(child.spec.striping.cachePolicy == "OnDemand" and child.spec.striping.width == 3 and not child.metadata.labels)
 vol.status.phase = "Ready"
-child.status = {striping={phase="Distributing"}, hosts={a={phase="Stored"}}}
+child.status.striping, child.status.hosts = {phase="Distributing"}, {a={phase="Stored"}}
 reconcile("ns/remote")
 assert(c.metadata.finalizers and db.volumes["ns/remote-root"])
 child.status.striping.phase = "Degraded"
@@ -427,6 +429,15 @@ child.spec.striping.width = 4
 reconcile("ns/remote")
 assert(c.metadata.finalizers and db.volumes["ns/remote-root"])
 child.spec.striping.width = 3
+-- A Ready report for another source cannot authorize deleting the Volume.
+for _, field in ipairs({"node", "uid"}) do
+  local pin = child.status.volumeSource
+  local old = pin[field]
+  pin[field] = "other"
+  reconcile("ns/remote")
+  assert(c.metadata.finalizers and db.volumes["ns/remote-root"] and not child.metadata.annotations["compute.tenon.io/save-uid"])
+  pin[field] = old
+end
 reconcile("ns/remote")
 assert(not c.metadata.finalizers and not db.volumes["ns/remote-root"])
 
@@ -552,8 +563,22 @@ create("snapshots", {metadata={name="base", namespace="ns", labels={[HOST.."a"]=
   spec={}, status={hosts={a={phase="Ready"}}}})
 assert(claim("plain", "next") == "a")
 reconcile("ns/plain")
-stop("plain", "Ready")
+do
+  local read, conditioned = reads
+  function reads(...)
+    conditioned = false
+    for _, q in ipairs({...}) do
+      if q[1] == "get" and q[2] == "volumes" and q[3] == "ns/plain-root" then conditioned = true end
+    end
+    return read(...)
+  end
+  stop("plain", "Ready")
+  reads = read
+  assert(conditioned, "save must condition on its source Volume")
+end
 child = db.snapshots["ns/next"]
+assert(child.status.volumeSource.node == "a" and child.status.volumeSource.uid == db.volumes["ns/plain-root"].metadata.uid)
+assert(not child.status.origin)
 assert(not child.spec.striping and child.metadata.labels[HOST.."a"] and child.metadata.labels[HOST.."b"])
 assert(claim("temporary") == "a")
 reconcile("ns/temporary")
@@ -1465,8 +1490,10 @@ for _, root in ipairs({"base", "save-abcdef"}) do
   for i = 1, 3 do
     local saved = assert(db.snapshots["ns/save-"..i])
     assert(not saved.metadata.labels and saved.spec.striping.cachePolicy == "OnDemand" and not saved.spec.striping.width)
-    assert(c.metadata.finalizers and db.volumes["ns/"..saved.spec.volume])
-    saved.status = {striping={phase="Ready"}}
+    local vol = assert(db.volumes["ns/"..saved.spec.volume])
+    assert(c.metadata.finalizers and saved.status.volumeSource.uid == vol.metadata.uid)
+    assert(saved.status.volumeSource.node == vol.metadata.labels[NODE] and not saved.status.origin)
+    saved.status.striping = {phase="Ready"}
     reconcile(ck)
     local a = saved.metadata.annotations
     assert(a["compute.tenon.io/save-uid"] == saved.metadata.uid)
