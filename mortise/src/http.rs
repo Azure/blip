@@ -9,17 +9,18 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use crate::lua::Budget;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited, combinators::UnsyncBoxBody};
-use hyper::body::{Body, Frame, Incoming};
+use hyper::body::{Body, Frame};
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use mlua::{Lua, LuaSerdeExt, LuaString, Table, Value};
+use mlua::{Function, Lua, LuaSerdeExt, LuaString, Table, Value};
 use ring::digest::{SHA256, digest};
 use serde::Deserialize;
 use tenon_client::proxy::Tls;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
@@ -114,16 +115,17 @@ impl Server {
     }
 }
 
-pub async fn serve<F>(
-    server: Arc<Server>,
-    handler: impl Fn(Table) -> F + Send + Sync + Clone + 'static,
-    lua: Lua,
-) -> Result<()>
-where
-    F: Future<Output = Output> + Send + 'static,
-{
+pub struct Handler {
+    pub lua: Lua,
+    pub request: Function,
+    pub budget: Arc<Budget>,
+    pub permits: Arc<Semaphore>,
+}
+
+pub async fn serve(server: Arc<Server>, handler: Handler) -> Result<()> {
     let edge = TcpListener::bind(server.listen).await?;
     let workers = TcpListener::bind(server.workers).await?;
+    let handler = Arc::new(handler);
     // Dropping the lease drops both listeners and aborts every connection, including streams.
     let mut connections = JoinSet::new();
     loop {
@@ -136,7 +138,7 @@ where
             sleep(Duration::from_millis(100)).await;
             continue;
         };
-        let (server, handler, lua) = (server.clone(), handler.clone(), lua.clone());
+        let (server, handler) = (server.clone(), handler.clone());
         connections.spawn(async move {
             let accept = if worker {
                 &server.worker_tls
@@ -157,12 +159,12 @@ where
                 None
             };
             let service = hyper::service::service_fn(move |req| {
-                let (lua, handler, peer) = (lua.clone(), handler.clone(), peer.clone());
+                let (handler, peer) = (handler.clone(), peer.clone());
                 async move {
                     let reply = if worker && peer.is_none() {
                         text(403, "unknown worker")
                     } else {
-                        handle(&lua, handler, peer, req).await.unwrap_or_else(|e| {
+                        handle(handler, peer, req).await.unwrap_or_else(|e| {
                             eprintln!("mortise: extension: {e}");
                             text(503, "backend unavailable")
                         })
@@ -203,22 +205,28 @@ fn response(result: Output) -> Result<Reply> {
         .body(Full::new(data).boxed_unsync())?)
 }
 
-async fn handle<F>(
-    lua: &Lua,
-    handler: impl Fn(Table) -> F,
+async fn handle<B>(
+    handler: Arc<Handler>,
     peer: Option<String>,
-    request: Request<Incoming>,
+    request: Request<B>,
 ) -> Result<Reply>
 where
-    F: Future<Output = Output> + Send + 'static,
+    B: Body<Data = Bytes>,
+    B::Error: Into<Box<dyn Error + Send + Sync>>,
 {
     let (head, body) = request.into_parts();
     let limit = if peer.is_some() { 32 << 20 } else { LIMIT };
     let data = match timeout(WAIT, Limited::new(body, limit).collect()).await {
-        Ok(Ok(data)) => data.to_bytes(),
+        Ok(Ok(data)) => data,
         Ok(Err(_)) => return Ok(text(413, "request too large")),
         Err(_) => return Ok(text(408, "request timed out")),
     };
+    // Slow uploads don't occupy a handler. Reject overload before parsing JSON
+    // or allocating anything in the shared Lua heap.
+    let Ok(permit) = handler.permits.clone().try_acquire_owned() else {
+        return Ok(text(503, ""));
+    };
+    let lua = &handler.lua;
     let req = lua.create_table()?;
     req.set("listener", if peer.is_some() { "worker" } else { "edge" })?;
     req.set("peer", peer)?;
@@ -229,6 +237,7 @@ where
         query.set(key.as_ref(), value.as_ref())?;
     }
     req.set("query", query)?;
+    let data = data.to_bytes();
     if !data.is_empty() {
         let Ok(body) = serde_json::from_slice::<serde_json::Value>(&data) else {
             return Ok(text(400, "expected JSON"));
@@ -238,10 +247,10 @@ where
         }
         req.set("body", lua.to_value(&body)?)?;
     }
+    drop(data);
 
     let (start, mut headers) = oneshot::channel();
-    let (tx, rx) = mpsc::channel(2);
-    let mut start = Some((start, tx));
+    let mut start = Some(start);
     req.set(
         "start",
         lua.create_function_mut(move |lua, (req, status, kind): (Table, u16, String)| {
@@ -250,9 +259,10 @@ where
                 .header("content-type", kind)
                 .body(())
                 .map_err(mlua::Error::runtime)?;
-            let (start, tx) = start
+            let start = start
                 .take()
                 .ok_or_else(|| mlua::Error::runtime("response already started"))?;
+            let (tx, rx) = mpsc::channel(2);
             req.set(
                 "send",
                 crate::fleet::register(lua, || {
@@ -269,24 +279,32 @@ where
                 })?,
             )?;
             start
-                .send(head)
+                .send((head, rx))
                 .map_err(|_| mlua::Error::runtime("request closed"))
         })?,
     )?;
 
-    let mut stream = Stream {
-        rx,
-        task: Some(Box::pin(handler(req))),
-    };
-    let head = tokio::select! {
-        Ok(head) = &mut headers => head,
-        result = stream.task.as_mut().unwrap() => {
+    // The permit follows the producer into the response body, including when
+    // a client disconnects while Lua is suspended.
+    let mut task = Box::pin(async move {
+        let _permit = permit;
+        handler.budget.drive(handler.request.call_async(req)).await
+    });
+    let ((head, rx), result) = tokio::select! {
+        Ok(started) = &mut headers => (started, None),
+        result = &mut task => {
             // A short stream can start and finish in a single poll.
-            let Ok(head) = headers.try_recv() else { return response(result) };
-            stream.finish(result);
-            head
+            let Ok(started) = headers.try_recv() else { return response(result) };
+            (started, Some(result))
         }
     };
+    let mut stream = Stream {
+        rx,
+        task: Some(task),
+    };
+    if let Some(result) = result {
+        stream.finish(result);
+    }
     Ok(head.map(|()| stream.boxed_unsync()))
 }
 
@@ -324,3 +342,7 @@ impl<F: Future<Output = Output>> Body for Stream<F> {
         self.rx.poll_recv(cx).map(|b| b.map(|b| Ok(Frame::data(b))))
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/http.rs"]
+mod tests;

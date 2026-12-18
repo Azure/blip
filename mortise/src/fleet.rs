@@ -589,24 +589,13 @@ async fn instance(
         });
     }
     if let Some(server) = server {
-        let request: Function = globals.get("request")?;
-        let permits = Arc::new(Semaphore::new(opts.reconciles));
-        let budget = budget.clone();
-        let handler = move |req| {
-            let (budget, f, permits) = (budget.clone(), request.clone(), permits.clone());
-            async move {
-                let Ok(_permit) = permits.try_acquire() else {
-                    return Ok((Some(503), Value::Nil));
-                };
-                budget.drive(f.call_async(req)).await
-            }
+        let handler = http::Handler {
+            lua: lua.clone(),
+            request: globals.get("request")?,
+            budget: budget.clone(),
+            permits: Arc::new(Semaphore::new(opts.reconciles)),
         };
-        let lua = lua.clone();
-        background.spawn(async move {
-            http::serve(server, handler, lua)
-                .await
-                .map_err(Error::runtime)
-        });
+        background.spawn(async move { http::serve(server, handler).await.map_err(Error::runtime) });
     }
     let (send, mut rx) = mpsc::channel(1024);
     let mut feeds = JoinSet::new();
