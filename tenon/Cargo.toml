@@ -6,6 +6,10 @@ description = "A partitioned Kubernetes-style control plane with replicated loca
 rust-version.workspace = true
 publish.workspace = true
 
+[[example]]
+name = "loadgen"
+test = true
+
 [dependencies]
 base64 = "0.22"
 bincode = { version = "2", default-features = false, features = ["std", "serde"] }

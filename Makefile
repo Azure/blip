@@ -1,6 +1,6 @@
 .PHONY: help build check test verify check-generated controllers check-controllers api-docs bootstrap release
 CONFIG ?= .deploy.env
-export CARGO_TARGET_DIR := $(abspath $(or $(CARGO_TARGET_DIR),target))
+override export CARGO_TARGET_DIR := $(abspath $(or $(CARGO_TARGET_DIR),target))
 
 help:
 	@echo 'build        Build all four Rust packages in debug mode'
@@ -37,10 +37,9 @@ check: check-generated
 	$(MAKE) -C blip shellcheck
 	shellcheck -ax -P . test-api-discovery.sh deploy/azure/tests/*-smoke.sh
 
-# The optimized CI profile keeps assertions on. Always run the client against
-# a real server: its server-backed tests otherwise skip when TENON_BIN is unset.
+# Cargo builds the Tenon binary for its process tests before running the workspace.
+# Point the client at it explicitly: server-backed tests skip when TENON_BIN is unset.
 test:
-	cargo build --profile ci --locked -p tenon --bin tenon
 	TENON_BIN="$(CARGO_TARGET_DIR)/ci/tenon" cargo test --workspace --locked --profile ci
 	python3 -B -m unittest test_generation
 	python3 -B -m unittest discover -s observability
@@ -51,5 +50,4 @@ test:
 	$(MAKE) -C deploy/azure test
 
 verify: check test
-	$(MAKE) -C tenon smoke TENON_BIN="$(CARGO_TARGET_DIR)/ci/tenon"
-	$(MAKE) -C tenon smoke SUITE=tenants TENON_BIN="$(CARGO_TARGET_DIR)/ci/tenon"
+	$(MAKE) -C tenon smoke-ci TENON_BIN="$(CARGO_TARGET_DIR)/ci/tenon"

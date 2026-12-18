@@ -1,6 +1,6 @@
 include ../rust.mk
 
-.PHONY: shellcheck smoke smoke-help test-ci explore fuzz seeds bench tenant-load
+.PHONY: shellcheck smoke smoke-help smoke-ci test-ci explore fuzz seeds bench tenant-load
 
 lint: shellcheck
 
@@ -14,11 +14,14 @@ smoke: ## Run the kubectl suite or select one with SUITE=tenants, SUITE=jepsen, 
 smoke-help: ## List integration suites and their prerequisites
 	./smoke.sh --help
 
+smoke-ci: export TENON_BIN := $(abspath $(or $(CARGO_TARGET_DIR),../target))/ci/tenon
+smoke-ci: ## Run both local smoke suites against the CI test binary
+	./smoke.sh
+	./smoke.sh tenants
+
 test-ci: ## Run optimized tests and both CI smoke suites with debug assertions
 	cargo test --profile ci --locked
-	cargo build --profile ci --locked --bin tenon
-	TENON_BIN="$${CARGO_TARGET_DIR:-$$PWD/../target}/ci/tenon" ./smoke.sh
-	TENON_BIN="$${CARGO_TARGET_DIR:-$$PWD/../target}/ci/tenon" ./smoke.sh tenants
+	$(MAKE) smoke-ci
 
 MODEL ?= cluster
 explore: ## Run a full model check (MODEL=cluster, coord, group, lsm, memloss, register or stream)
