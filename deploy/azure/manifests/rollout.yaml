@@ -49,7 +49,8 @@ spec:
         -- An incumbent can install the first new executor, which installs the other roles.
         if not req.temporary and spec.role ~= "mortise" then req.installer = installer end
       elseif target then
-        req.voter = st.voter
+        -- Transfer installs the coordinator unit from the executor bundle too.
+        req.voter, req.installer = st.voter, installer
         req.target = {name = key(target.vm), uid = target.vm.metadata.uid, vmID = target.vm.status.vmID}
       else
         req.remove, req.resources, req.replace = true, st.resources, entry.replace
@@ -332,9 +333,11 @@ spec:
       local role = p.spec.role
       local candidate = nomination(p.obj)
       if candidate and candidate == p.obj.status.declinedUID then return end
-      local chosen, target, nominated
+      local chosen, target, nominated, witness
       for _, e in ipairs(p.entries) do
         local st = e.vm and e.vm.status or {}
+        if e.current and e.available and not e.retiring and not e.witnessed
+            and (not witness or (st.joined or 0) > (witness.vm.status.joined or 0)) then witness = e end
         if candidate and e.vm and candidate == e.vm.metadata.uid then nominated = e end
         -- If all candidates in the surplus ring have declined, wait for a retry.
         -- Taking the last host in another ring would strand striped images.
@@ -374,11 +377,11 @@ spec:
       if not chosen or p.available - (chosen.available and 1 or 0) < p.spec.replicas then return end
       pin(chosen)
       if target then pin(target) end
-      -- Also pin the newest serving replacement directly, even before a new
-      -- probe has reached its keyed reconciler. Other grants are fenced by pool.
-      if p.newest then pin(p.newest) end
+      -- Pin a distinct replacement per withdrawal, newest first, even before a
+      -- new probe reaches its keyed reconciler. Other grants are fenced by pool.
+      if witness then pin(witness); witness.witnessed = true end
       chosen.replace = role == "blip" and not chosen.current and not candidate or nil
-      issue(chosen, target and "Transfer" or "Drain", reserve(ctx), nil, target)
+      issue(chosen, target and "Transfer" or "Drain", reserve(ctx), ctx.installer, target)
       chosen.retiring = true
       local z = chosen.instance.spec.zone
       if chosen.current then p.distribution[z] = p.distribution[z] - 1 end
@@ -445,14 +448,14 @@ spec:
       e.current = not i.spec.temporary and same(i.spec.template, p.template) and p.zones[z]
         and (not st.vmID or (st.expires or 0) > now() + 14 * 86400) and not e.unhealthy
       if e.retiring then p.retiring = p.retiring + 1 end
-      if e.available then p.available = p.available + 1 end
+      if e.available then
+        p.available = p.available + 1
+        if i.spec.role == "mortise" and st.running.azurevm == ctx.installer then ctx.canInstall = true end
+      end
       if e.current then
         if not e.retiring then p.distribution[z] = (p.distribution[z] or 0) + 1 end
         if not st.voter then p.successors[z] = true end
-        if e.available then
-          p.updated = p.updated + 1
-          if not p.newest or (st.joined or 0) > (p.newest.vm.status.joined or 0) then p.newest = e end
-        end
+        if e.available then p.updated = p.updated + 1 end
       else p.old = p.old + 1 end
       if not s.sequence then
         ctx.pending[#ctx.pending+1] = i
@@ -483,7 +486,7 @@ spec:
         return state("Ready", "", {currentRelease = spec.release, currentUID = release.metadata.uid})
       end
       if spec.release == "bootstrap" then return end
-      local ctx = {plane = spec, revision = release.metadata.uid, strategy = strategy,
+      local ctx = {plane = spec, revision = release.metadata.uid, installer = release.spec.azurevm, strategy = strategy,
         used = {}, pending = {}, busy = 0, sequence = s.sequence or 0,
         limit = math.min(strategy.maxParallel or 8, 16), deadline = strategy.progressDeadlineSeconds or 1200}
       local pools = {}
@@ -539,12 +542,16 @@ spec:
         end
       elseif not spec.paused then
         -- Bootstrap seeds and pre-upgrade allocations have no reservation yet.
-        -- Admit even a large recovery backlog through the same cluster window.
+        -- Don't fill the window with work waiting for the first matching executor.
+        local waiting
         for _, i in ipairs(ctx.pending) do
           if ctx.busy >= ctx.limit then break end
-          expect("instances", key(i), i.metadata.resourceVersion)
-          patch("instances", key(i), {status = {sequence = reserve(ctx)}})
+          if i.spec.temporary or i.spec.role == "mortise" or ctx.canInstall then
+            expect("instances", key(i), i.metadata.resourceVersion)
+            patch("instances", key(i), {status = {sequence = reserve(ctx)}})
+          else waiting = true end
         end
+        if waiting then reconcile_pool(ctx, pools.mortise) end
       end
       if done then
         return state("Ready", "", {currentRelease = spec.release, currentUID = release.metadata.uid,

@@ -34,7 +34,8 @@ function issue(entry, action, sequence, installer, target)
     -- An incumbent can install the first new executor, which installs the other roles.
     if not req.temporary and spec.role ~= "mortise" then req.installer = installer end
   elseif target then
-    req.voter = st.voter
+    -- Transfer installs the coordinator unit from the executor bundle too.
+    req.voter, req.installer = st.voter, installer
     req.target = {name = key(target.vm), uid = target.vm.metadata.uid, vmID = target.vm.status.vmID}
   else
     req.remove, req.resources, req.replace = true, st.resources, entry.replace

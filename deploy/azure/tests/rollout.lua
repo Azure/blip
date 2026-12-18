@@ -137,6 +137,7 @@ local function complete(op)
     result = {vmID=req.uid.."-vm", machine=req.node, privateIP=req.node, expires=clock+86400*90,
        running={node=t.tenon, coordinator=req.voter and t.tenon, mortise=t.mortise, azurevm=t.azurevm, blip=t.blip}}
   elseif req.action == "Transfer" then
+    assert(req.installer == db.releases[cp.spec.release].spec.azurevm, "coordinator needs the selected installer")
     assert(req.voter == vm.status.voter and not db.slots[req.target.name].status.voter)
     assert(db.slots[req.target.name].status.phase == "Ready")
     assert(db.pools.mortise.status.readyReplicas >= 3)
@@ -153,12 +154,15 @@ local function complete(op)
   touch(op)
 end
 local function round(stale)
-  local disruptive = 0
+  local disruptive, installers = 0, {}
   for _, vm in pairs(db.slots) do
     local s, name = vm.status or {}, key(vm)
     if s.vmID then
       s.tenon = {vmID=s.vmID, at=clock, ready=true, coordinator=s.voter ~= nil}
       s.executor = {vmID=s.vmID, at=clock, sha=s.running.azurevm}
+      if vm.spec.role == "mortise" and (s.phase == "Ready" or s.phase == "Joining") then
+        installers[s.executor.sha] = true
+      end
       s.blip = {vmID=stale == name and "prior" or s.vmID, at=clock, tenantUID=name, hostUID=name,
         poolUID=name, since=s.joined, expires=clock+30}
       local lease = {metadata={name="mortise."..name},spec={holder=name, renewTime=clock, durationSeconds=40, state={}}}
@@ -171,7 +175,9 @@ local function round(stale)
   peak = math.max(peak, #ops)
   for _, op in ipairs(ops) do
     if key(op):match("^tenon") and op.spec.request.action ~= "Enroll" then disruptive = disruptive+1 end
-    complete(op)
+    -- Both generations of executor skip work pinned to another bundle.
+    local installer = op.spec.request.installer
+    if not installer or installers[installer] then complete(op) end
   end
   assert(disruptive <= 1)
   step()
@@ -344,6 +350,52 @@ local function renew_all()
     assert(t.commit())
   end
 end
+
+-- Existing controllers used instance.phase/observed and the Blip unit pin.
+-- Installing the new script before selecting a release must leave them Ready.
+for _, parallel in ipairs({1, 4}) do
+  fleet(3, 3, 3)
+  local prior = db.releases.live.spec
+  prior.assets = {kernel_sha="guest", unit_sha="old-unit"}
+  for _, i in pairs(db.instances) do
+    if i.spec.role == "blip" then i.spec.template.release.assets = prior.assets end
+    i.status.phase, i.status.observed, i.status.validUntil = "Available", clock, nil
+  end
+  step()
+  assert(cp.status.phase == "Ready" and not next(db.actions))
+  local before = inventory()
+  local nextRelease = add("releases", "upgrade", {from="live", tenon="a", mortise="b", azurevm="new", blip="d",
+    assets={kernel_sha="guest", tenonInstall="tenon-unit", blipInstall="storage"}})
+  cp.spec.release, cp.spec.strategy.maxParallel = "upgrade", parallel
+  if parallel == 1 then
+    -- The previous planner copied all assets into a Blip allocation and left
+    -- it unreserved. Taking the only permit would block its own installer.
+    add("instances", "blip-3", {role="blip", pool="blip", poolUID=db.pools.blip.metadata.uid, zone="1",
+      revision=nextRelease.metadata.uid, canary=true, surge=true,
+      template={size="size",release={blip="d", assets=nextRelease.spec.assets}}})
+    run("default")
+    assert(db.instances["mortise-3"] and not db.instances["blip-3"].status)
+  end
+  settle()
+  for name, id in pairs(inventory()) do
+    assert(before[name] ~= id and db.instances[name].spec.revision == nextRelease.metadata.uid)
+  end
+end
+
+-- Each parallel withdrawal relies on different replacement capacity. A
+-- negative executor heartbeat may beat its keyed availability transition.
+fleet(3, 5, 3)
+local rolling = db.pools.mortise.spec
+rolling.replicas, rolling.maxSurge, rolling.size = 3, 2, "larger"
+for n = 3, 4 do
+  local name = "mortise-"..n
+  db.instances[name].spec.template.size = rolling.size
+  db.slots[name].spec.size, db.slots[name].status.joined = rolling.size, clock-180+n
+end
+local wave = prepare("default")
+assert(wave.changed["actions/mortise-0"] and wave.changed["actions/mortise-1"])
+patch("slots", "mortise-3", {status={executor=null}})
+assert(not wave.commit(), "two withdrawals cannot reuse the newest worker as their only witness")
 
 wakes = {}
 changed("members", {name="mortise.mortise-2"})
