@@ -15,14 +15,14 @@ use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tenon_client::{Informer, Key, Meta, Resource};
+use tenon_client::{Informer, Key};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::{sleep, timeout};
 
 use crate::boot;
-use crate::controller::Reconciler;
+use crate::controller::{Object, Reconciler};
 use crate::guest::{self, Proxy, Service};
 use crate::iface::{self, Iface};
 use crate::run;
@@ -64,25 +64,11 @@ fn mshv_only(version: &str) -> bool {
     })
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Vm {
-    api_version: String,
-    kind: String,
-    metadata: Meta,
-    spec: Spec,
-    pub(crate) status: Value,
-}
-
-impl Resource for Vm {
-    fn meta(&self) -> &Meta {
-        &self.metadata
-    }
-}
+pub type Vm = Object<Spec>;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
-struct Spec {
+pub struct Spec {
     running: bool,
     init: Option<String>,
     stop_token: Option<String>,
@@ -149,8 +135,8 @@ pub struct Vms {
     pub vms: Arc<Informer<Vm, crate::dependencies::Guests>>,
 }
 
-impl Reconciler for Vms {
-    type Obj = Vm;
+impl Reconciler<Spec> for Vms {
+    const KIND: &'static str = "VirtualMachine";
     const LABEL: &'static str = "operation=\"vm\"";
 
     async fn reconcile(&self, vm: &Vm) -> Result<Value, String> {

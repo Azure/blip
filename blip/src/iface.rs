@@ -14,31 +14,17 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
-use tenon_client::{Api, Informer, Meta, Resource};
+use tenon_client::{Api, Informer};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex as Lock, MutexGuard};
 use tokio::task::{AbortHandle, block_in_place};
 
-use crate::controller::{FINALIZER, Reconciler};
+use crate::controller::{FINALIZER, Object, Reconciler};
 use crate::host::Host;
 use crate::net::{self, Cidr, MTU};
 use crate::run;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Iface {
-    api_version: String,
-    kind: String,
-    pub metadata: Meta,
-    pub spec: Spec,
-    pub status: Value,
-}
-
-impl Resource for Iface {
-    fn meta(&self) -> &Meta {
-        &self.metadata
-    }
-}
+pub type Iface = Object<Spec>;
 
 impl Iface {
     pub fn address(&self) -> Option<Cidr> {
@@ -363,8 +349,8 @@ impl Ifaces {
     }
 }
 
-impl Reconciler for Ifaces {
-    type Obj = Iface;
+impl Reconciler<Spec> for Ifaces {
+    const KIND: &'static str = "NetworkInterface";
     const LABEL: &'static str = "operation=\"interface\"";
 
     async fn reconcile(&self, i: &Iface) -> Result<Value, String> {

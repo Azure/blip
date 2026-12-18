@@ -15,11 +15,10 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::controller::Reconciler;
+use crate::controller::{Object, Reconciler};
 use crate::run;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tenon_client::{Meta, Resource};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -32,21 +31,7 @@ const CHUNK: u64 = 1024;
 /// Opening a block device with O_EXCL fails while it is mounted or in use by device-mapper.
 const O_EXCL: i32 = 0o200;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct DiskPool {
-    api_version: String,
-    kind: String,
-    pub metadata: Meta,
-    spec: Spec,
-    pub status: Value,
-}
-
-impl Resource for DiskPool {
-    fn meta(&self) -> &Meta {
-        &self.metadata
-    }
-}
+pub type DiskPool = Object<Spec>;
 
 impl DiskPool {
     pub(crate) fn detached(&self, dir: &Path) -> Result<(), String> {
@@ -70,7 +55,7 @@ impl DiskPool {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
-struct Spec {
+pub struct Spec {
     /// Linear or Striped.
     layout: String,
     devices: Vec<Device>,
@@ -256,8 +241,8 @@ pub(crate) fn reconcile_metadata(pool: &str) -> Result<u64, String> {
     Ok(blocks)
 }
 
-impl Reconciler for Pools {
-    type Obj = DiskPool;
+impl Reconciler<Spec> for Pools {
+    const KIND: &'static str = "DiskPool";
     const LABEL: &'static str = "operation=\"diskpool\"";
 
     async fn reconcile(&self, p: &DiskPool) -> Result<Value, String> {

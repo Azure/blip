@@ -1,6 +1,7 @@
 use super::*;
 
 use std::process::Stdio;
+use tenon_client::Meta;
 
 #[test]
 fn dual_backend_cannot_force_mshv() {

@@ -8,10 +8,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tenon_client::{Meta, Resource};
 
 use crate::cache;
-use crate::controller::Reconciler;
+use crate::controller::{Object, Reconciler};
 use crate::crypt::{self, Format};
 use crate::dependencies::{PoolCache, SnapshotCache};
 use crate::pool::{self, DiskPool};
@@ -23,21 +22,7 @@ use crate::{feed, run};
 pub(crate) mod state;
 use state::State;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Volume {
-    api_version: String,
-    kind: String,
-    pub metadata: Meta,
-    pub spec: Spec,
-    pub status: Value,
-}
-
-impl Resource for Volume {
-    fn meta(&self) -> &Meta {
-        &self.metadata
-    }
-}
+pub type Volume = Object<Spec>;
 
 impl Volume {
     pub fn uses(&self, snapshot: &str) -> bool {
@@ -78,8 +63,8 @@ pub struct Volumes {
     pub snapshots: Arc<SnapshotCache>,
 }
 
-impl Reconciler for Volumes {
-    type Obj = Volume;
+impl Reconciler<Spec> for Volumes {
+    const KIND: &'static str = "Volume";
     const LABEL: &'static str = "operation=\"volume\"";
 
     async fn reconcile(&self, v: &Volume) -> Result<Value, String> {

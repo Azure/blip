@@ -17,23 +17,10 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
+use crate::controller::Object;
 use crate::{API_VERSION, NODE, nvme, pool};
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Host {
-    pub api_version: String,
-    pub kind: String,
-    pub metadata: Meta,
-    pub spec: HostSpec,
-    pub status: Value,
-}
-
-impl Resource for Host {
-    fn meta(&self) -> &Meta {
-        &self.metadata
-    }
-}
+pub type Host = Object<HostSpec>;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]

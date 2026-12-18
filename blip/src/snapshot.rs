@@ -18,7 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::controller::{Reconciler, applied};
+use crate::controller::{Object, Reconciler, applied};
 use crate::dependencies::Completions;
 use crate::host::{self, Host};
 use crate::run;
@@ -26,7 +26,7 @@ use crate::volume::Volume;
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tenon_client::{Api, Informer, MERGE_PATCH, Meta, Resource};
+use tenon_client::{Api, Informer, MERGE_PATCH};
 use tokio::sync::Semaphore;
 
 use crate::crypt::{self, Format};
@@ -34,21 +34,7 @@ use crate::nvme;
 use crate::pool::{self, DiskPool};
 use crate::thin::{self, Dev, Thin, blocking};
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Snapshot {
-    api_version: String,
-    kind: String,
-    pub metadata: Meta,
-    pub(crate) spec: Spec,
-    pub status: Value,
-}
-
-impl Resource for Snapshot {
-    fn meta(&self) -> &Meta {
-        &self.metadata
-    }
-}
+pub type Snapshot = Object<Spec>;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
@@ -527,8 +513,8 @@ impl Snapshots {
     }
 }
 
-impl Reconciler for Snapshots {
-    type Obj = Snapshot;
+impl Reconciler<Spec> for Snapshots {
+    const KIND: &'static str = "Snapshot";
     const LABEL: &'static str = "operation=\"snapshot\"";
 
     async fn reconcile(&self, s: &Snapshot) -> Result<Value, String> {

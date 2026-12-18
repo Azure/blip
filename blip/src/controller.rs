@@ -7,56 +7,40 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tenon_client::{Api, Cached, Finalizer, MERGE_PATCH, Resource, finalizer, remove_finalizer};
+use tenon_client::{
+    Api, Cached, Finalizer, MERGE_PATCH, Meta, Resource, finalizer, remove_finalizer,
+};
 use tokio::sync::Notify;
 
 use crate::host::displaced;
 
 pub const FINALIZER: &str = "compute.tenon.io/blip";
 
-/// Borrow the watched status, including any large Snapshot block proofs.
-pub trait Managed: Resource {
-    fn observed(&self) -> (&'static str, &Value);
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Object<S> {
+    pub api_version: String,
+    pub kind: String,
+    pub metadata: Meta,
+    pub spec: S,
+    pub status: Value,
 }
 
-impl Managed for crate::pool::DiskPool {
-    fn observed(&self) -> (&'static str, &Value) {
-        ("DiskPool", &self.status)
+impl<S: Default + Serialize + DeserializeOwned + Send + Sync + 'static> Resource for Object<S> {
+    fn meta(&self) -> &Meta {
+        &self.metadata
     }
 }
 
-impl Managed for crate::volume::Volume {
-    fn observed(&self) -> (&'static str, &Value) {
-        ("Volume", &self.status)
-    }
-}
-
-impl Managed for crate::snapshot::Snapshot {
-    fn observed(&self) -> (&'static str, &Value) {
-        ("Snapshot", &self.status)
-    }
-}
-
-impl Managed for crate::iface::Iface {
-    fn observed(&self) -> (&'static str, &Value) {
-        ("NetworkInterface", &self.status)
-    }
-}
-
-impl Managed for crate::vm::Vm {
-    fn observed(&self) -> (&'static str, &Value) {
-        ("VirtualMachine", &self.status)
-    }
-}
-
-pub trait Reconciler: Send + Sync + 'static {
-    type Obj: Managed;
+pub trait Reconciler<S>: Send + Sync + 'static {
+    const KIND: &'static str;
     const LABEL: &'static str;
     /// Converges the host to a live object. Ok is its new status; Err becomes phase Failed.
-    fn reconcile(&self, obj: &Self::Obj) -> impl Future<Output = Result<Value, String>> + Send;
+    fn reconcile(&self, obj: &Object<S>) -> impl Future<Output = Result<Value, String>> + Send;
     /// Removes what reconcile made on the host. The finalizer is dropped once this succeeds.
-    fn finalize(&self, obj: &Self::Obj) -> impl Future<Output = Result<(), String>> + Send;
+    fn finalize(&self, obj: &Object<S>) -> impl Future<Output = Result<(), String>> + Send;
 }
 
 pub struct Controller<T: Resource, I = ()> {
@@ -67,10 +51,14 @@ pub struct Controller<T: Resource, I = ()> {
     pub cache: Cached<T, I>,
 }
 
-impl<T: Resource, I: tenon_client::Index<T> + Default> Controller<T, I> {
+impl<S, I> Controller<Object<S>, I>
+where
+    Object<S>: Resource,
+    I: tenon_client::Index<Object<S>> + Default,
+{
     /// Starts watching the objects that match `selector` in all namespaces. Only those labeled
     /// for `node` are reconciled; the others are there to read.
-    pub fn new(api: Api<T>, selector: &str, node: &str) -> Self {
+    pub fn new(api: Api<Object<S>>, selector: &str, node: &str) -> Self {
         Self {
             cache: tenon_client::Controller::indexed(&api, selector, I::default()),
             api,
@@ -79,7 +67,7 @@ impl<T: Resource, I: tenon_client::Index<T> + Default> Controller<T, I> {
         }
     }
 
-    pub fn replicas(api: Api<T>, node: &str) -> Self {
+    pub fn replicas(api: Api<Object<S>>, node: &str) -> Self {
         let key = format!("{}{node}", crate::HOSTS);
         let mut c = Self::new(api, &format!("{key}=true"), node);
         c.replica = Some(key);
@@ -88,7 +76,7 @@ impl<T: Resource, I: tenon_client::Index<T> + Default> Controller<T, I> {
 
     /// Runs `r` on up to `workers` objects at a time, and on all of them every `resync`. Any
     /// change to an object kicks the `dependents`.
-    pub async fn run<R: Reconciler<Obj = T>>(
+    pub async fn run<R: Reconciler<S>>(
         self,
         r: R,
         workers: usize,
@@ -121,13 +109,16 @@ impl<T: Resource, I: tenon_client::Index<T> + Default> Controller<T, I> {
 
 /// Handles one object with `finalizer`; with a `host`, its status is that host's entry.
 /// Returns true only after cleanup and finalizer removal both succeed.
-async fn handle<R: Reconciler>(
+async fn handle<S, R: Reconciler<S>>(
     r: &R,
-    api: &Api<R::Obj>,
-    obj: &R::Obj,
+    api: &Api<Object<S>>,
+    obj: &Object<S>,
     name: &str,
     host: Option<&str>,
-) -> Result<bool, String> {
+) -> Result<bool, String>
+where
+    Object<S>: Resource,
+{
     let m = obj.meta();
     let phase = finalizer(api, obj, name).await.map_err(|e| e.to_string())?;
     if displaced() {
@@ -161,8 +152,7 @@ async fn handle<R: Reconciler>(
         (Err(e), Some(h)) => json!({"hosts": {h: {"phase": "Failed", "message": e}}}),
     };
     // Only the returned fields count, so others (like other hosts' entries) are kept.
-    let (kind, observed) = obj.observed();
-    if displaced() || applied(&status, observed) {
+    if displaced() || applied(&status, &obj.status) {
         return Ok(false);
     }
     let mut patch = status_patch(&m.uid, status);
@@ -170,7 +160,7 @@ async fn handle<R: Reconciler>(
     // Redact the sent patch in place rather than cloning proofs for logging.
     let shown = &mut patch["status"];
     redact(shown);
-    eprintln!("{kind} {}/{}: {shown}", m.namespace, m.name);
+    eprintln!("{} {}/{}: {shown}", R::KIND, m.namespace, m.name);
     result.map(|_| false).map_err(|e| e.to_string())
 }
 
