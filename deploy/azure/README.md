@@ -215,6 +215,7 @@ and idle hosts. Rollouts and resizes use the same reconciliation path.
 make -C deploy/azure venv controllers workload-controllers
 PATH="$PWD/deploy/azure/.local/venv/bin:$PATH" make -C deploy/azure check test
 bash deploy/azure/tests/release-smoke.sh
+bash deploy/azure/tests/rollout-smoke.sh
 bash deploy/azure/tests/capacity-smoke.sh
 bash deploy/azure/tests/voter-smoke.sh
 ```
@@ -222,7 +223,9 @@ bash deploy/azure/tests/voter-smoke.sh
 The smoke scripts use local Tenon processes and require `jq`. The release
 test builds the actual artifacts, validates both publication and selection
 against a disposable API server, and checks that neither write persists. It
-uses synthetic guest pins and requires no Azure account. The capacity
+uses synthetic guest pins and requires no Azure account. The rollout test
+starts Mortise with 2,059 simulated bindings at the pool limits and checks
+that the first replacement fits in a Tenon transaction. The capacity
 test runs Mortise with synthetic Azure inventory and demand, hands off the
 bootstrap cluster and scales each pool from three to four and back to three
 using shortened stabilization windows. The voter test uses real consensus
