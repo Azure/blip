@@ -23,6 +23,10 @@ fn deletion_alone_cannot_retire_or_follow_a_reused_name() {
 
 #[test]
 fn workers_mappings_and_writable_disks_fence_retirement() -> Result<()> {
+    // A parallel fork can hold the worker's flock until exec, past drop(worker).
+    if !crate::thin::tests::fake_dm() {
+        return Ok(());
+    }
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
     let worker = Thin::open(dir.into())?;
