@@ -417,15 +417,15 @@ mod transactions {
     use super::*;
 
     fn job(script: &Script, tx: Transaction) -> Job {
+        let host = script.host();
         Job {
             thread: script.start().unwrap(),
             key: "p".into(),
-            shard: 0,
             transaction: Some(Box::new(tx)),
             req: None,
-            budget: None,
+            budget: host.budget.map(|_| 0),
             yielded: None,
-            io: (!script.host().streams.is_empty()).then(|| {
+            io: (!host.streams.is_empty()).then(|| {
                 Box::new(JobIo {
                     waker: Waker::noop().clone(),
                     lease: None,
@@ -442,6 +442,60 @@ mod transactions {
             Err(Failure::Other(m)) => panic!("{m}"),
             Err(Failure::Request(e)) => panic!("{e}"),
         }
+    }
+
+    #[tokio::test]
+    async fn interleaved_guest_jobs_keep_their_own_quota_and_restore_the_transaction_on_error() {
+        let (_, client, _) = crate::peer::peer().await;
+        let mut host = Host::new(vec!["jobs".into()]);
+        host.budget = Some(0);
+        let s = Script::new(
+            "jobs",
+            r#"
+            function reconcile(k)
+              if k == 'full' then
+                for i = 1,127 do expect('jobs', 'j'..i, i) end
+              end
+              get('jobs', k)
+              patch('jobs', k, {ready=true})
+              delete('jobs', 'other')
+            end"#,
+            host,
+            1 << 20,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let start = |key: &str| {
+            let mut tx = client.begin();
+            let api = Api::<Obj>::new(&client, "v1", "jobs");
+            tx.expect(&api, &(String::new(), "j1".into()), "1").unwrap();
+            let mut j = job(&s, tx);
+            j.key = key.into();
+            assert!(matches!(step(&s, &mut j, None), Step::Read(_)));
+            assert!(s.host().active.is_none());
+            j
+        };
+        let mut full = start("full");
+        let mut fresh = start("fresh");
+        assert!(full.budget.unwrap() > fresh.budget.unwrap());
+        let reply = || json!({"object":{"ready":false},"resourceVersion":"2"});
+        let result = Interpreter::step(
+            &s,
+            &mut full,
+            Some(Ok(&mut [reply()])),
+            &mut Effects::default(),
+        );
+        assert!(
+            matches!(result, Err(Failure::Other(e)) if e.contains("too many writes or expectations"))
+        );
+        assert_eq!(full.transaction.unwrap().intent_count(), 128);
+        assert!(s.host().active.is_none());
+        assert!(s.host().request.is_none());
+        let Step::Commit(tx) = step(&s, &mut fresh, Some(&mut [reply()])) else {
+            panic!()
+        };
+        assert_eq!(tx.intent_count(), 3);
+        assert!(s.host().active.is_none());
     }
 
     #[tokio::test]
@@ -470,7 +524,7 @@ mod transactions {
               assert(type(empty) == "table" and #empty == 0)
               assert(p.ready and vms[1].spec.n == 42)
             end"#,
-            Host::new(vec!["pools".into(), "vms".into()], vec![false; 2], false),
+            Host::new(vec!["pools".into(), "vms".into()]),
             32 << 20,
             Duration::from_secs(2),
         ).unwrap();
@@ -553,7 +607,7 @@ mod transactions {
             {"name":"logs","apiVersion":"tenon.io/v1","resource":"tenonstreams","passive":true}
         ]))
         .unwrap();
-        let mut host = Host::new(vec!["jobs".into(), "logs".into()], vec![false; 2], false);
+        let mut host = Host::new(vec!["jobs".into(), "logs".into()]);
         host.bind_subresources(&watches, &client);
         let mut tx = client.begin();
         let api =

@@ -309,13 +309,7 @@ impl Transaction {
 
     pub fn create<T: Resource>(&mut self, api: &Api<T>, obj: &T) -> Result<()> {
         let w = self.index(&api.client, &api.api_version, &api.plural)?;
-        self.tx
-            .create(
-                w,
-                serde_json::to_value(obj).map_err(invalid)?,
-                self.shard,
-                self.watches[w].scoped,
-            )
+        self.create_at(w, serde_json::to_value(obj).map_err(invalid)?)
             .map_err(invalid)
     }
 
@@ -329,15 +323,14 @@ impl Transaction {
 
     pub fn delete<T>(&mut self, api: &Api<T>, key: &Key) -> Result<()> {
         let w = self.index(&api.client, &api.api_version, &api.plural)?;
-        self.tx.delete(w, key_of(&key.0, &key.1));
+        self.delete_at(w, key_of(&key.0, &key.1));
         Ok(())
     }
 
     /// Condition a write transaction on a version obtained outside this transaction.
     pub fn expect<T>(&mut self, api: &Api<T>, key: &Key, rv: &str) -> Result<()> {
         let w = self.index(&api.client, &api.api_version, &api.plural)?;
-        self.tx
-            .expect(w, key_of(&key.0, &key.1), rv.into())
+        self.expect_at(w, key_of(&key.0, &key.1), rv.into())
             .map_err(invalid)
     }
 
@@ -374,6 +367,32 @@ impl Transaction {
     #[doc(hidden)]
     pub fn buffer(&mut self) -> &mut Tx {
         &mut self.tx
+    }
+
+    // Interpreter writes use the same watch indices and shard as transaction reads.
+    #[doc(hidden)]
+    pub fn create_at(&mut self, w: usize, obj: Value) -> Result<(), String> {
+        self.tx.create(w, obj, self.shard, self.watches[w].scoped)
+    }
+
+    #[doc(hidden)]
+    pub fn patch_at(&mut self, w: usize, key: String, patch: Value) -> Result<(), String> {
+        self.tx.patch(w, &self.watches[w].name, key, patch)
+    }
+
+    #[doc(hidden)]
+    pub fn delete_at(&mut self, w: usize, key: String) {
+        self.tx.delete(w, key);
+    }
+
+    #[doc(hidden)]
+    pub fn expect_at(&mut self, w: usize, key: String, rv: String) -> Result<(), String> {
+        self.tx.expect(w, key, rv)
+    }
+
+    #[doc(hidden)]
+    pub fn intent_count(&self) -> usize {
+        self.tx.writes.len() + self.tx.expected.len()
     }
 
     #[doc(hidden)]

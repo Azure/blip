@@ -1,6 +1,46 @@
 use super::*;
 use serde_json::json;
-use tenon_client::{SHARD, runtime::Op};
+use tenon_client::{
+    Config,
+    runtime::{Op, Tx},
+};
+
+impl Host {
+    fn activate(&mut self) {
+        static CLIENT: std::sync::LazyLock<Client> = std::sync::LazyLock::new(|| {
+            let ca = "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout /dev/null -subj /CN=ca -days 1";
+            let pem = std::process::Command::new("openssl")
+                .args(ca.split_whitespace())
+                .output()
+                .unwrap();
+            Client::new(&Config {
+                servers: vec!["localhost:1".into()],
+                ca: String::from_utf8(pem.stdout).unwrap(),
+                ..Default::default()
+            })
+            .unwrap()
+        });
+        let mut tx = CLIENT.begin();
+        // Seed the same watch indices the runtime supplies to the interpreter.
+        for watch in &self.watches {
+            let api = Api::<Obj>::new(&CLIENT, "v1", watch);
+            tx.delete(&api, &(String::new(), "seed".into())).unwrap();
+        }
+        tx.buffer().writes.clear();
+        self.active = Some(Box::new(tx));
+    }
+
+    fn buffer(&mut self) -> &mut Tx {
+        self.active.as_mut().unwrap().buffer()
+    }
+
+    fn batch(&mut self) -> ReadBatch {
+        let Some(Request::Read(batch, None)) = self.request.take() else {
+            panic!("expected a batch without a stream");
+        };
+        batch
+    }
+}
 
 impl Script {
     fn resume(&self, t: &Thread, vals: &[Option<Value>]) -> Result<bool, String> {
@@ -23,7 +63,7 @@ impl Script {
 }
 
 fn script(source: &str) -> Result<Script, String> {
-    let host = Host::new(vec!["a".into(), "b".into()], vec![true, false], true);
+    let host = Host::new(vec!["a".into(), "b".into()]);
     Script::new("t", source, host, 16 << 20, Duration::from_secs(1))
 }
 
@@ -121,7 +161,7 @@ fn sandbox() {
     assert!(e.contains("only work in reconcile"), "{e}");
     let e = s.changed("a", &Meta::default()).unwrap_err();
     assert!(e.contains("only work in reconcile"), "{e}");
-    s.host().reconciling = true;
+    s.host().activate();
     let e = reconcile(&s, "bad").unwrap_err();
     assert_eq!(e, "t:6: no watch named \"nope\"");
     let e = reconcile(&s, "get").unwrap_err();
@@ -171,7 +211,7 @@ fn reentrant_reads() {
         end"#,
     )
     .unwrap();
-    s.host().reconciling = true;
+    s.host().activate();
     let e = reconcile(&s, "k").unwrap_err();
     assert!(e.contains("reads: item 1"), "{e}");
     assert!(s.host().queued.is_empty(), "the metamethod did not run");
@@ -218,19 +258,19 @@ fn batched_reads() {
         end"#,
     )
     .unwrap();
-    s.host().reconciling = true;
+    s.host().activate();
     let t = s.start().unwrap();
     assert_eq!(s.resume_read(&t, "p"), Ok(false));
     let mut batch = ReadBatch::with_capacity(3);
     batch.get(0, "p".into(), true);
     batch.list(1, "by-owner".into(), vec!["p".into(), 2.into()], true);
     batch.get(0, "missing".into(), true);
-    assert_eq!(s.host().req.take(), Some(batch));
+    assert_eq!(s.host().batch(), batch);
     let p = json!({"metadata": {"name": "p", "resourceVersion": "5"}, "spec": {"n": 7}});
     let items = json!([{"metadata": {"name": "old"}, "spec": {"n": 2}}]);
     let vals = vec![Some(p), Some(items), None];
     assert_eq!(s.resume(&t, &vals), Ok(true));
-    let writes = std::mem::take(&mut s.host().tx.writes);
+    let writes = std::mem::take(&mut s.host().buffer().writes);
     match &writes[&(0, "p".to_string())] {
         Op::Patch(p) => {
             assert_eq!(p, &json!({"status": {"n": 1, "have": true, "none": true}}));
@@ -249,9 +289,9 @@ fn expects_a_version() {
         end"#,
     )
     .unwrap();
-    s.host().reconciling = true;
+    s.host().activate();
     assert_eq!(reconcile(&s, "p"), Ok(true));
-    let expected = std::mem::take(&mut s.host().tx.expected);
+    let expected = std::mem::take(&mut s.host().buffer().expected);
     assert_eq!(expected[&(0, "p".to_string())], "7");
     // Outside a reconcile it is part of the commit, so it fails like a write.
     let s = script("function reconcile(k) end").unwrap();
@@ -264,18 +304,18 @@ fn expects_a_version() {
         .unwrap_err();
     assert!(e.to_string().contains("only work in reconcile"), "{e}");
     let s = script("function reconcile(k) expect('a', k, '') end").unwrap();
-    s.host().reconciling = true;
+    s.host().activate();
     let e = reconcile(&s, "p").unwrap_err();
     assert!(e.contains("resourceVersion"), "{e}");
     // A version is a decimal number; a number is taken as one.
     let s = script("function reconcile(k) expect('a', k, 'x') end").unwrap();
-    s.host().reconciling = true;
+    s.host().activate();
     let e = reconcile(&s, "p").unwrap_err();
     assert!(e.contains("decimal number"), "{e}");
     let s = script("function reconcile(k) expect('a', k, 7) end").unwrap();
-    s.host().reconciling = true;
+    s.host().activate();
     assert_eq!(reconcile(&s, "p"), Ok(true));
-    assert_eq!(s.host().tx.expected[&(0, "p".to_string())], "7");
+    assert_eq!(s.host().buffer().expected[&(0, "p".to_string())], "7");
     // A second version for the same key is an error, not silently ignored.
     let s = script(
         r#"
@@ -285,7 +325,7 @@ fn expects_a_version() {
         end"#,
     )
     .unwrap();
-    s.host().reconciling = true;
+    s.host().activate();
     let e = reconcile(&s, "p").unwrap_err();
     assert!(e.contains("already expects version 7"), "{e}");
     // The same version again is fine.
@@ -297,9 +337,9 @@ fn expects_a_version() {
         end"#,
     )
     .unwrap();
-    s.host().reconciling = true;
+    s.host().activate();
     assert_eq!(reconcile(&s, "p"), Ok(true));
-    assert_eq!(s.host().tx.expected.len(), 1);
+    assert_eq!(s.host().buffer().expected.len(), 1);
 }
 
 #[test]
@@ -312,10 +352,10 @@ fn empty_and_bad_reads() {
         end"#,
     )
     .unwrap();
-    s.host().reconciling = true;
+    s.host().activate();
     assert_eq!(reconcile(&s, "p"), Ok(true));
-    assert!(s.host().req.is_none(), "an empty batch sends nothing");
-    let writes = std::mem::take(&mut s.host().tx.writes);
+    assert!(s.host().request.is_none(), "an empty batch sends nothing");
+    let writes = std::mem::take(&mut s.host().buffer().writes);
     match &writes[&(0, "p".to_string())] {
         Op::Patch(p) => assert_eq!(p, &json!({"status": {"none": true}})),
         _ => panic!("not a patch"),
@@ -344,7 +384,7 @@ fn empty_and_bad_reads() {
         ),
     ] {
         let s = script(src).unwrap();
-        s.host().reconciling = true;
+        s.host().activate();
         let e = reconcile(&s, "k").unwrap_err();
         assert!(e.contains(want), "{e:?}");
     }
@@ -361,7 +401,6 @@ fn reads_and_writes() {
           if w == "b" then resync() end
         end
         function reconcile(k)
-          if k == "q" then return create("a", {metadata = {name = "q", labels = {["tenon.io/shard"] = "9"}}}) end
           local p, missing = get("a", k, "b", "missing")
           assert(missing == nil)
           local n = 0
@@ -381,7 +420,6 @@ fn reads_and_writes() {
         end"#,
     )
     .unwrap();
-    s.host().shard = 3;
     let meta = |name: &str| Meta {
         name: name.into(),
         namespace: "ns".into(),
@@ -396,7 +434,7 @@ fn reads_and_writes() {
     );
     assert!(std::mem::take(&mut host.resync));
     host.queued.clear();
-    host.reconciling = true;
+    host.activate();
     drop(host);
 
     let t = s.start().unwrap();
@@ -404,27 +442,27 @@ fn reads_and_writes() {
     let mut batch = ReadBatch::with_capacity(2);
     batch.get(0, "p".into(), true);
     batch.get(1, "missing".into(), true);
-    assert_eq!(s.host().req.take(), Some(batch));
-    let p = json!({"metadata": {"name": "p", "resourceVersion": "5", "labels": {SHARD: "3"}},
+    assert_eq!(s.host().batch(), batch);
+    let p = json!({"metadata": {"name": "p", "resourceVersion": "5"},
         "spec": {"n": 7, "l": []}, "status": {"gone": true}});
     let mut host = s.host();
-    host.tx.seen.insert((0, "p".into()), Some(p.clone()));
-    host.tx.seen.insert((1, "missing".into()), None);
+    host.buffer().seen.insert((0, "p".into()), Some(p.clone()));
+    host.buffer().seen.insert((1, "missing".into()), None);
     drop(host);
     assert_eq!(s.resume(&t, &[Some(p), None]), Ok(false));
     let mut batch = ReadBatch::with_capacity(1);
     batch.list(1, "by-owner".into(), vec!["p".into(), 2.into()], true);
-    assert_eq!(s.host().req.take(), Some(batch));
+    assert_eq!(s.host().batch(), batch);
     let old = json!({"metadata": {"name": "old"}, "spec": {"n": 3}});
     s.host()
-        .tx
+        .buffer()
         .seen
         .insert((1, "old".into()), Some(old.clone()));
     let items = json!([{"spec": {"n": 2}},old]);
     assert_eq!(s.resume(&t, &[Some(items)]), Ok(true));
 
     let mut host = s.host();
-    let writes = std::mem::take(&mut host.tx.writes);
+    let writes = std::mem::take(&mut host.buffer().writes);
     let ops: Vec<(usize, &str, String)> = writes
         .iter()
         .map(|((w, k), op)| {
@@ -436,7 +474,7 @@ fn reads_and_writes() {
             (*w, k.as_str(), op)
         })
         .collect();
-    let child = json!({"metadata": {"name": "p-child", "labels": {"x": "y", SHARD: "3"}},
+    let child = json!({"metadata": {"name": "p-child", "labels": {"x": "y"}},
         "spec": {"n": 1, "m": 2}});
     assert_eq!(
         ops,
@@ -460,7 +498,7 @@ fn reads_and_writes() {
                 "global",
                 format!(
                     "create {}",
-                    json!({"metadata": {"name": "global", "labels": {SHARD: "3"}}, "spec": {"n": 0}})
+                    json!({"metadata": {"name": "global"}, "spec": {"n": 0}})
                 )
             ),
             (1, "old", "delete".into()),
@@ -468,9 +506,6 @@ fn reads_and_writes() {
     );
     assert_eq!(host.queued, [("p".to_string(), 5.0)]);
     drop(host);
-    // A shard watch creates only in the reconciled key's shard.
-    let e = reconcile(&s, "q").unwrap_err();
-    assert!(e.contains("a shard watch only creates"), "{e}");
     let seen: Vec<String> = s.lua.globals().get::<Vec<String>>("seen").unwrap();
     assert_eq!(seen, ["a ns/x", "b ns/y"]);
 }
@@ -501,11 +536,7 @@ async fn only_explicit_local_intents_reach_the_extension() {
         {"name":"inventory","apiVersion":"compute.tenon.io/v1alpha1","resource":"sandboxes","platform":true},
         {"name":"other","apiVersion":"example.org/v1","resource":"sandboxes"}
     ])).unwrap();
-    let mut host = Host::new(
-        watches.iter().map(|w| w.name.clone()).collect(),
-        vec![false; 3],
-        false,
-    );
+    let mut host = Host::new(watches.iter().map(|w| w.name.clone()).collect());
     host.bind_subresources(&watches, &client.tenant("t"));
     let script = Script::new("test", r#"
         local box = 'default/b'
@@ -544,13 +575,13 @@ async fn only_explicit_local_intents_reach_the_extension() {
           assert(not r and code == test and #message > 0)
         end
     "#, host, 1 << 20, Duration::from_secs(1)).unwrap();
-    script.host().reconciling = true;
+    script.host().activate();
     assert!(
         script
             .resume_read(&script.start().unwrap(), "invalid")
             .unwrap()
     );
-    script.host().tx = Default::default();
+    script.host().activate();
     for (status, body, code) in [
         (409, "turn is not active", 409),
         (403, "denied", 403),
@@ -559,7 +590,9 @@ async fn only_explicit_local_intents_reach_the_extension() {
     ] {
         let thread = script.start().unwrap();
         assert!(!script.resume_read(&thread, code).unwrap());
-        let req = script.host().steer.take().unwrap();
+        let Some(Request::Steer(req)) = script.host().request.take() else {
+            panic!("expected a steering request");
+        };
         let api = async {
             let (req, reply) = calls.recv().await.unwrap();
             let data = req.into_body().collect().await.unwrap().to_bytes();

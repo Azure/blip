@@ -2,7 +2,7 @@
 //! Controller workers; the client batches reads and commits on the process runtime.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod guest;
-use crate::lua::{Host, Script, StreamRead};
+use crate::lua::{Host, Request, Script, StreamRead};
 use crate::spec::{Mode, Spec, Tenant, parse};
 use crate::{API_VERSION, Obj, fleet, stream};
 use mlua::Thread;
@@ -465,14 +465,8 @@ fn script(
     timeout: Duration,
     bounded: bool,
 ) -> Result<Script, String> {
-    let sharded = spec.sharded();
     let names = spec.watches.iter().map(|w| w.name.clone()).collect();
-    let scoped = spec
-        .watches
-        .iter()
-        .map(|w| sharded && w.scope != "all")
-        .collect();
-    let mut host = Host::new(names, scoped, sharded);
+    let mut host = Host::new(names);
     host.budget = bounded.then_some(0);
     Script::new(name, &spec.script, host, memory, timeout)
 }
@@ -504,7 +498,6 @@ struct Job {
     budget: Option<usize>,
     yielded: Option<Instant>,
     thread: Thread,
-    shard: u32,
     key: String,
     transaction: Option<Box<Transaction>>,
     req: Option<ReadBatch>,
@@ -600,7 +593,6 @@ impl Program for Interpreter {
             budget: host.budget.map(|_| 0),
             yielded: None,
             thread,
-            shard: start.shard,
             key: start.key.into(),
             transaction: Some(Box::new(start.transaction)),
             req: None,
@@ -755,20 +747,24 @@ impl Interpreter {
             Some(IoBatch::Steer(vals)) => script.read_args(&vals, None)?,
             None => script.read_args(&[Some(std::mem::take(&mut job.key).into())], None)?,
         };
-        let mut h = script.host();
-        (h.shard, h.reconciling) = (job.shard, true);
-        std::mem::swap(&mut h.budget, &mut job.budget);
-        std::mem::swap(&mut h.tx, tx.buffer());
-        drop(h);
+        // No other coroutine runs during resume. Return the transaction to its
+        // job and clear the request even if Lua raised after a protected yield.
+        {
+            let mut h = script.host();
+            h.active = job.transaction.take();
+            h.budget = job.budget;
+        }
         let r = script.resume_read(&job.thread, args);
         let mut h = script.host();
-        h.reconciling = false;
-        std::mem::swap(&mut h.budget, &mut job.budget);
-        std::mem::swap(&mut h.tx, tx.buffer());
+        job.transaction = h.active.take();
+        job.budget = h.budget;
+        let request = h.request.take();
         drain(&mut h, q);
-        match (r?, h.steer.take()) {
-            (true, _) => Ok(Step::Commit(job.transaction.take().unwrap())),
-            (false, Some(request)) => {
+        if r? {
+            return Ok(Step::Commit(job.transaction.take().unwrap()));
+        }
+        match request.ok_or_else(|| "the script yielded".to_string())? {
+            Request::Steer(request) => {
                 let io = job.io.as_mut().unwrap();
                 let lease = io
                     .lease
@@ -784,13 +780,9 @@ impl Interpreter {
                 io.waker.wake_by_ref();
                 Ok(Step::Pending)
             }
-            (false, None) => {
-                let req = h
-                    .req
-                    .take()
-                    .ok_or_else(|| "the script yielded".to_string())?;
-                let items = tx.items(&req);
-                if let Some(read) = h.stream.take() {
+            Request::Read(req, stream) => {
+                let items = job.transaction.as_ref().unwrap().items(&req);
+                if let Some(read) = stream {
                     if let Some(bytes) = &mut job.budget {
                         Host::charge(bytes, read.options.uid.len())?;
                     }

@@ -1,7 +1,7 @@
 //! The script sandbox: one Lua 5.4 state per Controller, and the functions scripts call.
 //! `reconcile` runs as a coroutine: `get` and `list` yield until the runtime has read for it,
-//! and its writes are buffered in a [`Tx`] the runtime commits once it returns. The [`Host`], the
-//! state's app data, holds what the call running works with.
+//! and its writes are buffered in a [`Transaction`] the runtime commits once it returns.
+//! The [`Host`] holds the transaction only while the coroutine runs.
 
 use std::future::poll_fn;
 use std::sync::{Arc, Mutex};
@@ -16,8 +16,8 @@ use mlua::{
 };
 use serde_json::Value;
 use tenon_client::{
-    Api, Client, Key, Meta, rfc3339,
-    runtime::{ReadBatch, Tx, WatchSpec},
+    Api, Client, Key, Meta, Transaction, rfc3339,
+    runtime::{ReadBatch, WatchSpec},
     stream::Read as RecordRead,
     valid_name,
 };
@@ -100,44 +100,33 @@ pub struct StreamRead {
     pub options: RecordRead,
 }
 
+pub enum Request {
+    Read(ReadBatch, Option<StreamRead>),
+    Steer(steer::Request),
+}
+
+#[derive(Default)]
 pub struct Host {
     pub watches: Vec<String>,
-    /// Whether each watch covers one shard rather than all.
-    pub scoped: Vec<bool>,
-    pub sharded: bool,
-    /// The shard of the key being reconciled, or of the watch whose event `changed` sees.
+    /// The shard of the watch whose event `changed` sees.
     pub shard: u32,
-    pub reconciling: bool,
-    pub tx: Tx,
+    /// Only set during the synchronous resume of a reconcile coroutine.
+    pub active: Option<Box<Transaction>>,
     /// Guest transaction buffers live outside Lua's own memory limit.
     pub budget: Option<usize>,
-    pub req: Option<ReadBatch>,
+    pub request: Option<Request>,
     pub streams: Vec<(usize, WatchSpec, Api<Obj>)>,
-    pub stream: Option<StreamRead>,
     pub sandboxes: Vec<(WatchSpec, Client)>,
-    pub steer: Option<steer::Request>,
     /// `(key, seconds)`
     pub queued: Vec<(String, f64)>,
     pub resync: bool,
 }
 
 impl Host {
-    pub fn new(watches: Vec<String>, scoped: Vec<bool>, sharded: bool) -> Host {
+    pub fn new(watches: Vec<String>) -> Host {
         Host {
             watches,
-            scoped,
-            sharded,
-            shard: 0,
-            reconciling: false,
-            tx: Tx::default(),
-            budget: None,
-            req: None,
-            streams: Vec::new(),
-            stream: None,
-            sandboxes: Vec::new(),
-            steer: None,
-            queued: Vec::new(),
-            resync: false,
+            ..Self::default()
         }
     }
 
@@ -174,20 +163,24 @@ impl Host {
         Ok(())
     }
 
-    fn writable(&mut self, key: &str, value: Option<&Value>) -> mlua::Result<()> {
+    fn writable(
+        &mut self,
+        name: &str,
+        key: &str,
+        value: Option<&Value>,
+    ) -> mlua::Result<(&mut Transaction, usize)> {
+        let w = self.watch(name);
+        let tx = self.active.as_deref_mut().ok_or_else(|| {
+            mlua::Error::runtime("create, patch, delete and expect only work in reconcile")
+        })?;
         if let Some(bytes) = &mut self.budget {
-            if self.tx.writes.len() + self.tx.expected.len() >= 128 {
+            if tx.intent_count() >= 128 {
                 return Err(mlua::Error::runtime("too many writes or expectations"));
             }
             let size = value.map_or(0, |v| v.to_string().len());
             Self::charge(bytes, key.len() + size).map_err(mlua::Error::runtime)?;
         }
-        match self.reconciling {
-            true => Ok(()),
-            false => Err(mlua::Error::runtime(
-                "create, patch, delete and expect only work in reconcile",
-            )),
-        }
+        Ok((tx, w?))
     }
 }
 
@@ -577,20 +570,17 @@ fn install(lua: &Lua, name: &str, budget: Arc<Budget>) -> mlua::Result<()> {
         "read",
         lua.create_function(|lua, (kind, args): (String, Variadic<Lv>)| {
             let mut host = host(lua)?;
-            if !host.reconciling {
+            let Some(tx) = &host.active else {
                 return Err(mlua::Error::runtime(
                     "get, list, reads and steer only work in reconcile",
                 ));
-            }
+            };
             if host.budget.is_some() && args.len() > 128 {
                 return Err(mlua::Error::runtime("too many read arguments"));
             }
-            // A previous yield may have failed inside a protected Lua call.
-            host.stream = None;
-            host.steer = None;
-            match kind.as_str() {
+            host.request = Some(match kind.as_str() {
                 "steer" => {
-                    if !host.tx.writes.is_empty() || !host.tx.expected.is_empty() {
+                    if tx.intent_count() != 0 {
                         return Err(mlua::Error::runtime(
                             "steer: commit intent in a previous reconcile before steering",
                         ));
@@ -599,8 +589,7 @@ fn install(lua: &Lua, name: &str, budget: Arc<Budget>) -> mlua::Result<()> {
                     if let Some(bytes) = &mut host.budget {
                         Host::charge(bytes, request.bytes()).map_err(mlua::Error::runtime)?;
                     }
-                    host.req = None;
-                    host.steer = Some(request);
+                    Request::Steer(request)
                 }
                 "reads" => {
                     // No items: no request, and the script goes on with the call's nil values.
@@ -659,16 +648,15 @@ fn install(lua: &Lua, name: &str, budget: Arc<Budget>) -> mlua::Result<()> {
                             e => e,
                         })?;
                     }
-                    host.stream = stream;
-                    host.req = Some(batch);
+                    Request::Read(batch, stream)
                 }
                 _ => {
                     let n = if kind == "get" { args.len() / 2 } else { 1 };
                     let mut batch = ReadBatch::with_capacity(n);
                     add_read(lua, &host, &mut batch, &kind, &args, true)?;
-                    host.req = Some(batch);
+                    Request::Read(batch, None)
                 }
-            }
+            });
             Ok(())
         })?,
     )?;
@@ -680,14 +668,8 @@ fn install(lua: &Lua, name: &str, budget: Arc<Budget>) -> mlua::Result<()> {
                 .map_err(|e| mlua::Error::runtime(format!("create: {e}")))?;
             let mut host = host(lua)?;
             let obj = serde_json::to_value(&obj).map_err(mlua::Error::runtime)?;
-            host.writable("", Some(&obj))?;
-            let w = host.watch(&w)?;
-
-            let shard = host.sharded.then_some(host.shard);
-            let scoped = host.scoped[w];
-            host.tx
-                .create(w, obj, shard, scoped)
-                .map_err(mlua::Error::runtime)
+            let (tx, w) = host.writable(&w, "", Some(&obj))?;
+            tx.create_at(w, obj).map_err(mlua::Error::runtime)
         })?,
     )?;
     g.set(
@@ -695,22 +677,16 @@ fn install(lua: &Lua, name: &str, budget: Arc<Budget>) -> mlua::Result<()> {
         lua.create_function(|lua, (w, key, patch): (String, String, Lv)| {
             let patch = json(lua, patch)?;
             let mut host = host(lua)?;
-            host.writable(&key, Some(&patch))?;
-
-            let i = host.watch(&w)?;
-            host.tx
-                .patch(i, &w, key, patch)
-                .map_err(mlua::Error::runtime)
+            let (tx, w) = host.writable(&w, &key, Some(&patch))?;
+            tx.patch_at(w, key, patch).map_err(mlua::Error::runtime)
         })?,
     )?;
     g.set(
         "delete",
         lua.create_function(|lua, (w, key): (String, String)| {
             let mut host = host(lua)?;
-            host.writable(&key, None)?;
-
-            let i = host.watch(&w)?;
-            host.tx.delete(i, key);
+            let (tx, w) = host.writable(&w, &key, None)?;
+            tx.delete_at(w, key);
             Ok(())
         })?,
     )?;
@@ -727,10 +703,8 @@ fn install(lua: &Lua, name: &str, budget: Arc<Budget>) -> mlua::Result<()> {
                 }
             };
             let mut host = host(lua)?;
-            host.writable(&key, None)?;
-            let w = host.watch(&w)?;
-
-            host.tx.expect(w, key, rv).map_err(mlua::Error::runtime)
+            let (tx, w) = host.writable(&w, &key, None)?;
+            tx.expect_at(w, key, rv).map_err(mlua::Error::runtime)
         })?,
     )?;
     g.set(

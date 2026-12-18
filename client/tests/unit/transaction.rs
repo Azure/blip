@@ -69,6 +69,27 @@ fn done(tx: &mut Transaction, batch: ReadBatch, rows: &mut [Value]) -> ReadResul
 }
 
 #[test]
+fn indexed_creates_use_the_transactions_shard_and_watch_scope() {
+    let mut local = watch("a");
+    local.scoped = true;
+    let mut tx = txn(vec![local, watch("b")]);
+    tx.shard = Some(3);
+    let other = json!({"metadata":{"name":"other","labels":{SHARD:"9"}}});
+    let err = tx.create_at(0, other.clone()).unwrap_err();
+    assert!(err.contains("a shard watch only creates"), "{err}");
+    tx.create_at(1, other).unwrap();
+    for w in 0..2 {
+        tx.create_at(w, json!({"metadata":{"name":"child"}}))
+            .unwrap();
+    }
+    let (commit, _) = tx.prepare("").unwrap().unwrap();
+    let writes = &commit["writes"];
+    assert_eq!(writes[0]["object"]["metadata"]["labels"][SHARD], "3");
+    assert_eq!(writes[1]["object"]["metadata"]["labels"][SHARD], "3");
+    assert_eq!(writes[2]["object"]["metadata"]["labels"][SHARD], "9");
+}
+
+#[test]
 fn passive_reads_condition_other_writes_but_are_read_only() {
     let mut volume = watch("volumes");
     volume.passive = true;
