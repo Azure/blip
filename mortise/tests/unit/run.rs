@@ -303,10 +303,10 @@ fn timings_only_report_busy_or_delayed_intervals_and_conflicts() {
 #[tokio::test(start_paused = true)]
 async fn reporter_throttles_changes_but_not_clears_or_new_ownership() {
     let (client, _, _) = crate::peer::peer().await;
-    let (tx, rx) = watch::channel(Status {
-        rv: "10".into(),
-        errors: json!({"2":"old", "3":"another worker", "t/2":"another instance"}),
-    });
+    let (tx, rx) = watch::channel(Status::new(
+        "10".into(),
+        json!({"2":"old", "3":"another worker", "t/2":"another instance"}),
+    ));
     let mut reporter = Reporter::new(
         &Handle::current(),
         1,
@@ -330,10 +330,10 @@ async fn reporter_throttles_changes_but_not_clears_or_new_ownership() {
             })
         ))
     );
-    tx.send_replace(Status {
-        rv: "11".into(),
-        errors: json!({"1":"a: first (and 1 more)"}),
-    });
+    tx.send_replace(Status::new(
+        "11".into(),
+        json!({"1":"a: first (and 1 more)"}),
+    ));
     failing.remove("z");
     assert!(reporter.patch(held, &failing).is_none());
     tokio::time::advance(RESEND).await;
@@ -354,9 +354,14 @@ async fn home_reporter_retries_conflicted_tenant_slots_from_latest_rv() {
     use hyper::Response;
 
     let (client, _, mut calls) = crate::peer::peer().await;
-    let snapshot = |rv: &str| Status {
-        rv: rv.into(),
-        errors: json!({"t/63":"old shard", "other/63":"untouched", "7":"platform"}),
+    let snapshot = |rv: &str| {
+        Status::new(
+            rv.into(),
+            json!({
+                "t/63":"old shard", "other/63":"untouched", "7":"platform",
+                "t/64":"out of range", "t/03":"noncanonical", "t/4":false, "tt/1":"other tenant"
+            }),
+        )
     };
     let (tx, rx) = watch::channel(snapshot("41"));
     let mut reporter = Reporter::new(

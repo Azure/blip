@@ -103,7 +103,35 @@ async fn provision(client: &Client, uid: &str) -> Result<(), String> {
 
 struct Status {
     rv: String,
-    errors: Value,
+    errors: HashMap<String, HashMap<u32, String>>,
+}
+
+fn error_slot(tenant: &str, shard: u32) -> String {
+    if tenant.is_empty() {
+        shard.to_string()
+    } else {
+        format!("{tenant}/{shard}")
+    }
+}
+
+impl Status {
+    // Index one discovery snapshot for all workers. An error in another tenant
+    // should cost an idle reporter just a lookup, even for an all-shard lease.
+    fn new(rv: String, raw: Value) -> Self {
+        let mut errors = HashMap::<String, HashMap<u32, String>>::new();
+        if let Value::Object(slots) = raw {
+            for (slot, value) in slots {
+                let (tenant, shard) = slot.rsplit_once('/').unwrap_or(("", &slot));
+                if let (Ok(s), Value::String(message)) = (shard.parse::<u32>(), value)
+                    && s < SHARDS
+                    && slot == error_slot(tenant, s)
+                {
+                    errors.entry(tenant.into()).or_default().insert(s, message);
+                }
+            }
+        }
+        Self { rv, errors }
+    }
 }
 
 struct Running {
@@ -225,10 +253,10 @@ pub async fn run(
 ) {
     let api = Api::<Obj>::new(&client, API_VERSION, "controllers");
     let mut definitions = discover(api, String::new(), |mut o| {
-        let status = Status {
-            rv: o.metadata.resource_version,
-            errors: o.rest.remove("status").unwrap_or_default()["errors"].take(),
-        };
+        let status = Status::new(
+            o.metadata.resource_version,
+            o.rest.remove("status").unwrap_or_default()["errors"].take(),
+        );
         Some((
             o.metadata.uid,
             o.rest.remove("spec").unwrap_or_default(),
@@ -856,21 +884,23 @@ impl Reporter {
         let trusted = held & !self.failed.swap(0, Ordering::Relaxed);
         self.sent.retain(|&s, _| trusted & (1 << s) != 0);
         let status = self.status.borrow();
-        let errors = status.errors.as_object();
+        let errors = status.errors.get(&self.tenant);
         if errors.is_none() && self.fatal.is_none() && failing.is_empty() {
             return None;
         }
         let (mut patch, mut shards, now) = (Map::new(), 0u64, Instant::now());
         let mut summaries = self.summaries(failing);
-        for s in (0..SHARDS).filter(|&s| held & (1 << s) != 0) {
+        // Both new failures and previously reported errors can require a patch.
+        let mut candidates = summaries
+            .keys()
+            .chain(errors.into_iter().flat_map(HashMap::keys))
+            .fold(0u64, |mask, &s| mask | (1 << s))
+            & held;
+        while candidates != 0 {
+            let s = candidates.trailing_zeros();
+            candidates &= candidates - 1;
             let want = summaries.remove(&s);
-            let slot = if self.tenant.is_empty() {
-                s.to_string()
-            } else {
-                format!("{}/{s}", self.tenant)
-            };
-            let have = errors.and_then(|e| e.get(&slot)).and_then(Value::as_str);
-            if have == want.as_deref() {
+            if errors.and_then(|e| e.get(&s)) == want.as_ref() {
                 continue;
             }
             // At most once per RESEND, unless errors appear or clear: counts of failures that
@@ -883,7 +913,10 @@ impl Reporter {
             }
             shards |= 1 << s;
             self.sent.insert(s, (want.is_some(), now));
-            patch.insert(slot, want.map_or(Value::Null, Value::String));
+            patch.insert(
+                error_slot(&self.tenant, s),
+                want.map_or(Value::Null, Value::String),
+            );
         }
         if patch.is_empty() {
             return None;
