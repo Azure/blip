@@ -31,8 +31,13 @@ impl Readers {
         })
     }
 
-    pub(super) fn peer(self: &Arc<Self>, read: impl FnMut(usize, Reply) + Send + 'static) -> Peer {
+    pub(super) fn peer(
+        self: &Arc<Self>,
+        owner: Arc<()>,
+        read: impl FnMut(usize, Reply) + Send + 'static,
+    ) -> Peer {
         Peer {
+            _owner: owner,
             readers: self.clone(),
             queue: Arc::new(Mutex::new(Queue {
                 read: Some(Box::new(read)),
@@ -49,9 +54,11 @@ impl Readers {
         if *started == MAX_READERS {
             return Ok(());
         }
-        let slot = THREADS
-            .try_acquire()
-            .map_err(|_| "stripe reader limit reached")?;
+        let slot = match THREADS.try_acquire() {
+            Ok(slot) => slot,
+            Err(_) if *started != 0 => return Ok(()), // reuse this job's workers
+            Err(_) => return Err("stripe reader limit reached".into()),
+        };
         let work = self.work.clone();
         thread::Builder::new()
             .spawn(move || {
@@ -76,6 +83,9 @@ impl Readers {
 }
 
 pub(super) struct Peer {
+    // A detached reader must not retain its own NVMe generation, or keep
+    // another peer's registration alive while it initializes its own.
+    _owner: Arc<()>,
     readers: Arc<Readers>,
     queue: Arc<Mutex<Queue>>,
 }

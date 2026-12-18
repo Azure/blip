@@ -54,7 +54,7 @@ impl Copy {
 impl Readers {
     pub(super) fn channel(self: &Arc<Self>) -> (Peer, mpsc::Receiver<(usize, Reply)>) {
         let (send, requests) = mpsc::sync_channel(COPY_WORKERS);
-        let peer = self.peer(move |i, reply| send.send((i, reply)).unwrap());
+        let peer = self.peer(Arc::new(()), move |i, reply| send.send((i, reply)).unwrap());
         (peer, requests)
     }
 }
@@ -342,14 +342,20 @@ fn stalled_peer_cannot_consume_the_mirrors_workers_or_grow_unbounded() {
     let (blocked, started) = mpsc::channel();
     let (release, wait) = mpsc::channel();
     let (finished, done) = mpsc::channel();
-    let slow = readers.peer(move |i, reply| {
+    let owner = Arc::new(());
+    let current = Arc::downgrade(&owner);
+    let slow = readers.peer(owner, move |i, reply| {
         if i == 0 {
             blocked.send(()).unwrap();
             wait.recv_timeout(WATCHDOG).unwrap();
-            finished.send(reply.expired()).unwrap();
+            finished
+                .send(reply.expired() && current.upgrade().is_none())
+                .unwrap();
         }
     });
-    let fast = readers.peer(|_, reply| reply.send(Ok(single_block(9))).unwrap());
+    let fast = readers.peer(Arc::new(()), |_, reply| {
+        reply.send(Ok(single_block(9))).unwrap()
+    });
     let waiting = Arc::new(());
     let request = |i| {
         slow.request(
@@ -621,7 +627,7 @@ impl Sim {
         let readers = Readers::new();
         let peer = |file: Option<File>| {
             let map = vec![if full { u64::MAX } else { 1 }; chunks];
-            readers.peer(move |chunk, reply| {
+            readers.peer(Arc::new(()), move |chunk, reply| {
                 let result = if interrupt && chunk >= chunks - 6 {
                     Err("interrupted".into())
                 } else if let Some(f) = &file {
@@ -917,7 +923,9 @@ fn reusable_seed_columns_publish_receipts_without_starting_a_reader() {
         slot: Some(0),
         width: 3,
         source: CopySource::Seed {
-            peer: readers.peer(|_, reply| reply.send(Err("seed offline".into())).unwrap()),
+            peer: readers.peer(Arc::new(()), |_, reply| {
+                reply.send(Err("seed offline".into())).unwrap()
+            }),
             parent: Some(Box::new((parent, map))),
         },
     };
@@ -954,7 +962,7 @@ fn lazy_readers_scale_with_missing_columns_and_bound_full_hydration() {
             .map(|i| {
                 let requests = requests.clone();
                 supplies(i, slot, WIDTH).then(|| {
-                    readers.peer(move |chunk, reply| {
+                    readers.peer(Arc::new(()), move |chunk, reply| {
                         assert!(i == chunk % WIDTH || i == (chunk + 1) % WIDTH);
                         requests.lock().unwrap().insert(i);
                         reply.send(Ok(single_block(7))).unwrap();
@@ -1170,7 +1178,7 @@ fn concurrent_backfills_keep_durable_shards_across_peer_changes() {
                 })
             })
             .collect();
-        worker_generation(1, [true, true, false], &None, &peers)
+        worker_generation(1, [true, true], None, None, &peers)
     };
     // Pause all three readers after a committed fill. First d starts
     // exporting to them, then its slot is repaired onto a spare.
@@ -1232,6 +1240,31 @@ fn concurrent_backfills_keep_durable_shards_across_peer_changes() {
             assert_eq!(byte, [i as u8 + 1]);
         }
     }
+}
+
+#[test]
+fn demand_path_changes_only_restart_repairs_that_use_the_peer() {
+    let mut peers: Vec<_> = (0..6)
+        .map(|i| {
+            Some(Source {
+                id: format!("shard-{i}"),
+                addr: vec![],
+                public: String::new(),
+            })
+        })
+        .collect();
+    let generation =
+        |slot, peers: &[Option<Source>]| worker_generation(3, [true, true], slot, None, peers);
+    let repair = generation(Some(0), &peers);
+    let hydrate = generation(None, &peers);
+    peers[3] = None;
+    assert_eq!(generation(Some(0), &peers), repair);
+    assert_ne!(generation(None, &peers), hydrate);
+    peers[5].as_mut().unwrap().public = "replacement".into();
+    assert_ne!(generation(Some(0), &peers), repair);
+    peers[5].as_mut().unwrap().public.clear();
+    peers[1] = None;
+    assert_ne!(generation(Some(0), &peers), repair);
 }
 
 #[test]

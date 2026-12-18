@@ -260,24 +260,20 @@ impl Source {
         nvme::connect(thin, node, &self.id, (&self.addr, &self.public))
     }
 
-    fn reader(
-        self,
-        readers: &Arc<Readers>,
-        thin: Arc<Thin>,
-        node: String,
-        count: usize,
-        owner: &Arc<()>,
-    ) -> Peer {
-        let owner = Arc::downgrade(owner);
+    fn reader(self, readers: &Arc<Readers>, thin: Arc<Thin>, node: String, count: usize) -> Peer {
+        let owner = Arc::new(());
+        let current = Arc::downgrade(&owner);
         let mut reader = None;
         let mut disk = None;
-        readers.peer(move |chunk, reply| {
+        readers.peer(owner, move |chunk, reply| {
             // A stalled connect or splice can outlive the entire queue.
             if reply.expired() {
                 return;
             }
             if reader.is_none() {
-                let Some(owner) = owner.upgrade() else { return };
+                let Some(owner) = current.upgrade() else {
+                    return;
+                };
                 reader = Some(nvme::StripeReader::new(&self.id, &node, &owner));
             }
             let reader = reader.as_ref().unwrap();
@@ -1438,19 +1434,28 @@ fn mounted_reader(
 
 fn worker_generation(
     version: u64,
-    flags: [bool; 3],
-    seed: &Option<Source>,
+    flags: [bool; 2],
+    slot: Option<usize>,
+    seed: Option<&Source>,
     peers: &[Option<Source>],
 ) -> u64 {
+    // A mounted demand reader can use more peers than the repair. Changes
+    // to those routes must not repeatedly interrupt the two-column copy.
+    let sources = peers
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| supplies(*i, slot, peers.len()))
+        .map(|(_, peer)| peer.as_ref());
     crate::fnv1a(
         version
             .to_le_bytes()
             .into_iter()
             .chain(flags.map(u8::from))
+            .chain(slot.map_or(0, |s| s as u64 + 1).to_le_bytes())
             .chain(
                 std::iter::once(seed)
-                    .chain(peers)
-                    .flat_map(|src| src.as_ref().map_or(0, Source::version).to_le_bytes()),
+                    .chain(sources)
+                    .flat_map(|src| src.map_or(0, Source::version).to_le_bytes()),
             ),
     )
     .max(2)
@@ -2032,8 +2037,9 @@ impl Snapshots {
             .collect();
         let generation = worker_generation(
             layout["generation"].as_u64().unwrap_or(1),
-            [durable, read || warm, missing.is_some()],
-            &seed,
+            [durable, read || warm],
+            missing,
+            seed.as_ref(),
             &peers,
         );
         if let Some(j) = job
@@ -2078,11 +2084,13 @@ impl Snapshots {
                 cache::warm_boot(&local, gib);
             }
         }
-        if !backfill {
-            let keep: Vec<_> = peers
+        if job.is_none() {
+            // Keep all demand paths, including those outside the repair.
+            // Retire obsolete paths even while waiting for a missing mirror.
+            let keep: Vec<_> = seed
                 .iter()
-                .flatten()
-                .filter(|_| remote_read)
+                .filter(|_| backfill)
+                .chain(peers.iter().flatten())
                 .map(|p| p.id.clone())
                 .collect();
             nvme::disconnect_stripes(shared, node, &keep);
@@ -2114,15 +2122,8 @@ impl Snapshots {
                 entry["message"] = "waiting for stripe worker".into();
                 return Ok(status);
             };
-            let keep: Vec<_> = seed
-                .iter()
-                .chain(peers.iter().flatten())
-                .map(|p| p.id.clone())
-                .collect();
-            let owner = Arc::new(());
             let readers = Readers::new();
-            let remote =
-                |src: Source| src.reader(&readers, thin.clone(), node.clone(), count, &owner);
+            let remote = |src: Source| src.reader(&readers, thin.clone(), node.clone(), count);
             let source = if durable {
                 CopySource::Ring(
                     peers
@@ -2165,13 +2166,11 @@ impl Snapshots {
             if copy.needed(&dst.have).next().is_none() {
                 return Ok(status);
             }
-            nvme::disconnect_stripes(shared, node, &keep);
             // The ring may have become durable while this worker was down.
             // Peer repairs skip holes just like the initial seed copy.
             let resume = existing && !s.spec.volume.is_empty();
             self.start(uid, generation, move |_, job| {
                 let _permit = permit;
-                let _owner = owner;
                 if resume {
                     // Flush buffered writes before inspecting committed mappings.
                     dst.raw.sync_data().map_err(io)?;
