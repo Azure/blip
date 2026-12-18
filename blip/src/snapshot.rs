@@ -953,8 +953,7 @@ pub(crate) fn map(
         return Ok(file);
     }
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let xml = metadata_xml_locked(d, base.as_ref().map(|(_, b)| b))?;
-    drop(guard);
+    let xml = metadata_xml_locked(d, base.as_ref().map(|(_, b)| b), guard)?;
     // Stream the translation: a fragmented dump can already occupy GiBs.
     // Never expose a prefix, even when the last XML tag or the flush fails.
     let error = |e| format!("{}: {e}", file.display());
@@ -985,11 +984,14 @@ pub(crate) fn map(
 
 pub(crate) fn metadata_xml(d: &Dev, base: Option<&Dev>) -> Result<String, String> {
     let lock = thin::dm_lock(&d.pool);
-    let _dm = lock.lock().unwrap();
-    metadata_xml_locked(d, base)
+    metadata_xml_locked(d, base, lock.lock().unwrap())
 }
 
-fn metadata_xml_locked(d: &Dev, base: Option<&Dev>) -> Result<String, String> {
+fn metadata_xml_locked(
+    d: &Dev,
+    base: Option<&Dev>,
+    guard: std::sync::MutexGuard<'_, ()>,
+) -> Result<String, String> {
     let (pool, meta) = (
         format!("blip-{}", d.pool),
         format!("/dev/mapper/blip-{}-meta", d.pool),
@@ -999,14 +1001,16 @@ fn metadata_xml_locked(d: &Dev, base: Option<&Dev>) -> Result<String, String> {
     // Reads the pool's metadata as committed, while the pool goes on.
     run("dmsetup", &["message", &pool, "0", "reserve_metadata_snap"])?;
     let xml = match base {
-        Some(b) => run(
+        Some(b) => crate::feed_bytes(
             "thin_delta",
             &["-m", "--snap1", &b.id.to_string(), "--snap2", &id, &meta],
+            "",
         ),
-        None => run("thin_dump", &["-m", "--dev-id", &id, &meta]),
+        None => crate::feed_bytes("thin_dump", &["-m", "--dev-id", &id, &meta], ""),
     };
     run("dmsetup", &["message", &pool, "0", "release_metadata_snap"])?;
-    xml
+    drop(guard);
+    String::from_utf8(xml?).map_err(|e| format!("invalid thin metadata: {}", e.utf8_error()))
 }
 
 /// Visit ordered, disjoint thin extents without materializing another copy of a

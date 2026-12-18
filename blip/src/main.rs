@@ -594,6 +594,13 @@ pub fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
 
 /// Like `run`, writing `input` to the command's stdin.
 pub fn feed(cmd: &str, args: &[&str], input: &str) -> Result<String, String> {
+    let bytes = feed_bytes(cmd, args, input)?;
+    Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+}
+
+// Thin metadata can be GiBs. Hand off the original stdout buffer so its
+// consumer can release the pool lock before decoding or parsing it.
+fn feed_bytes(cmd: &str, args: &[&str], input: &str) -> Result<Vec<u8>, String> {
     let e = |e: std::io::Error| format!("{cmd}: {e}");
     let mut child = Command::new(cmd)
         .args(args)
@@ -612,7 +619,7 @@ pub fn feed(cmd: &str, args: &[&str], input: &str) -> Result<String, String> {
         let line = err.lines().next().unwrap_or_default();
         return Err(format!("{cmd} {}: {} {line}", args.join(" "), out.status));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Ok(out.stdout)
 }
 
 pub fn fnv1a(b: impl IntoIterator<Item = u8>) -> u64 {
