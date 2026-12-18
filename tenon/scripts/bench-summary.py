@@ -13,7 +13,7 @@ for line in open(path, errors="replace"):
     line = line.rstrip("\n")
     if line.startswith("### "):
         cur = line[4:].strip()
-        blocks.setdefault(cur, []).append({"res": None, "nodes": [], "watch": None, "items": None})
+        blocks.setdefault(cur, []).append({"res": None, "nodes": [], "watch": None, "items": None, "peak": []})
         continue
     if cur is None:
         continue
@@ -22,6 +22,8 @@ for line in open(path, errors="replace"):
         b["res"] = dict(kv.split("=", 1) for kv in line.split()[1:] if "=" in kv)
     elif line.startswith("SERVER_NODE "):
         b["nodes"].append(dict(kv.split("=", 1) for kv in line.split()[1:] if "=" in kv))
+    elif line.startswith("PEAK_RSS "):
+        b["peak"].append(float(dict(kv.split("=", 1) for kv in line.split()[1:])["mb"]))
     elif line.startswith("WATCH "):
         b["watch"] = dict(kv.split("=", 1) for kv in line.split()[1:] if "=" in kv)
     elif line.startswith("ITEMS "):
@@ -46,7 +48,7 @@ def ok_rate(r):
 
 
 failed = False
-print(f"{'phase':>22} {'runs':>4} {'ok/s':>10} {'p50us':>9} {'p99us':>10} {'cores':>6} "
+print(f"{'phase':>22} {'runs':>4} {'ok/s':>10} {'p50us':>9} {'p99us':>10} {'p99.9us':>10} {'peakMiB':>8} {'cores':>6} "
       f"{'wB/ok':>8} {'amp':>6} {'err':>5} {'watch totals / items':>20}")
 for label, runs in blocks.items():
     if only and not label.startswith(only):
@@ -62,6 +64,8 @@ for label, runs in blocks.items():
     ops = median([ok_rate(r) for r in res])
     p50 = median([float(r["p50_us"]) for r in res])
     p99 = median([float(r["p99_us"]) for r in res])
+    p999 = [float(r["p999_us"]) for r in res if "p999_us" in r]
+    peaks = [max(r["peak"]) for r in complete if r["peak"]]
     cores = median([sum(float(n["cores"]) for n in r["nodes"]) for r in complete if r["nodes"]])
     writes, amps = [], []
     for r in complete:
@@ -83,7 +87,8 @@ for label, runs in blocks.items():
     it = [r["items"] for r in complete if r["items"]]
     if it:
         extra = f"{fmt(median([float(x['items_s']) for x in it]))} items/s"
-    print(f"{label:>22} {len(res):>4} {fmt(ops):>10} {fmt(p50):>9} {fmt(p99):>10} {cores:>6.2f} "
+    print(f"{label:>22} {len(res):>4} {fmt(ops):>10} {fmt(p50):>9} {fmt(p99):>10} "
+          f"{fmt(median(p999)) if p999 else '-':>10} {fmt(median(peaks), 1) if peaks else '-':>8} {cores:>6.2f} "
           f"{fmt(median(writes)) if writes else '-':>8} {fmt(median(amps), 2) if amps else '-':>6} {fmt(err):>5} {extra}")
 
 sys.exit(int(failed))

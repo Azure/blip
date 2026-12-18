@@ -464,10 +464,12 @@ python3 scripts/tenant_load.py --quick
 [bench.sh](scripts/bench.sh) builds the release server and load generator.
 It measures create, get, update, patch, list and watch. `--only all` compares
 standalone (`dev`, the default), all cluster endpoints (`cluster`) and one
-cluster endpoint (`one`).
+cluster endpoint (`one`). Use `--concurrency N` and `--size BYTES` to vary the
+load (defaults: 4 concurrent requests, 1024 bytes).
 
-The table shows medians across runs: successes/s, p50 and p99 in µs, CPU cores
-and bytes written per success across **all storage nodes**. Watch rate counts
+The table shows medians across runs: successes/s, p50, p99 and p99.9 in µs,
+the largest single node's peak RSS (MiB), CPU cores and bytes written per
+success across **all storage nodes**. Watch rate counts
 creates and latency measures event delivery. Errors and watch counts are totals.
 Incomplete runs, failed requests or watchers, missing events and duplicates
 fail the run. Check `raw.txt` for attempts (`ops_s`) vs successes (`ok_s`) and

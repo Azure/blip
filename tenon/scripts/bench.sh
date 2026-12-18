@@ -8,23 +8,27 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 usage() {
   cat <<'EOF'
-Usage: scripts/bench.sh [--only dev|cluster|one|all] [--runs N] [--nodes N] [--quick] [--keep-data]
+Usage: scripts/bench.sh [--only dev|cluster|one|all] [--runs N] [--nodes N]
+                        [--concurrency N] [--size BYTES] [--quick] [--keep-data]
   dev      standalone node (default)
   cluster  distribute requests across all nodes in a local cluster
   one      send requests to one endpoint of a local cluster
   all      compare all three configurations
 
-Default: 3 runs per configuration, 3 storage nodes per cluster.
+Default: 3 runs per configuration, 3 storage nodes, concurrency 4, 1024 bytes.
 Use --quick for one short run or --keep-data to retain the node data.
 EOF
 }
 
 RUNS=3; ONLY=dev; QUICK=0; KEEP=0; NODES=3
+CONCURRENCY=4; SIZE=1024
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --runs) RUNS="${2:?}"; shift ;;
     --only) ONLY="${2:?}"; shift ;;
     --nodes) NODES="${2:?}"; shift ;;
+    --concurrency) CONCURRENCY="${2:?}"; shift ;;
+    --size) SIZE="${2:?}"; shift ;;
     --quick) QUICK=1 ;;
     --keep-data) KEEP=1 ;;
     -h|--help) usage; exit 0 ;;
@@ -37,8 +41,9 @@ case "$ONLY" in
   all) configs=(dev cluster one) ;;
   *) usage >&2; exit 2 ;;
 esac
-if ! [[ "$NODES" =~ ^[0-9]+$ && "$RUNS" =~ ^[0-9]+$ ]] || ! ((NODES >= 3 && NODES < 100 && RUNS > 0)); then
-  echo 'nodes must be 3..99; runs must be positive' >&2; exit 2;
+if ! [[ "$NODES" =~ ^([3-9]|[1-9][0-9])$ && "$RUNS" =~ ^[1-9][0-9]*$ &&
+        "$CONCURRENCY" =~ ^[1-9][0-9]*$ && "$SIZE" =~ ^[1-9][0-9]*$ ]]; then
+  echo 'nodes must be 3..99; runs, concurrency and size must be positive' >&2; exit 2;
 fi
 if [ "$QUICK" = 1 ]; then RUNS=1; fi
 WORK="$(tenon_tmp "${BENCH_DIR:-${TMPDIR:-/tmp}}" tenon-bench)"
@@ -118,7 +123,7 @@ for config in "${configs[@]}"; do
     for mode in create get update patch list watch; do
       n="$total"
       if [ "$mode" = list ]; then n=20; fi
-      phase "$mode" --mode "$mode" --concurrency 4 --total "$n" --objects "$objects" --size 1024
+      phase "$mode" --mode "$mode" --concurrency "$CONCURRENCY" --total "$n" --objects "$objects" --size "$SIZE"
     done
     tenon_stop "${PIDS[@]}"; PIDS=()
   done
