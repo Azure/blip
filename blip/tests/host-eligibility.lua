@@ -1,5 +1,6 @@
 -- lua blip/tests/host-eligibility.lua
 local controllers = (arg[0]:match("^(.*/)") or "") .. "../controllers/"
+dofile(controllers .. "lib/naming.lua")
 dofile(controllers .. "vm-pools.lua")
 
 local hosts, queued, probes, lists, parks = {}, {}, 0, 0, {}

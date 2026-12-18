@@ -934,18 +934,10 @@ local function snapshots(ns, disks, cloning, r)
   return snaps, v
 end
 
--- The last dash separates simple names. The dotted suffix is disjoint from those
--- (serials cannot contain dots), including serials starting or ending with a dash.
 -- Claim labels are at most 63 bytes and serials 20: at most 95 of Tenon's 253 bytes.
 local function disk_names(c)
   local disks, prefix = copy(c.spec.disks), c.metadata.name
-  for _, d in ipairs(disks) do
-    if d.name:match("%-") then
-      d.volume = prefix .. ".disk-" .. d.name .. "-v.vol"
-    else
-      d.volume = prefix .. "-" .. d.name
-    end
-  end
+  for _, d in ipairs(disks) do d.volume = naming.volume(prefix, d.name) end
   return disks
 end
 
