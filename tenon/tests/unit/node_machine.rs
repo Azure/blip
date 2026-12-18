@@ -136,7 +136,7 @@ fn deletes_budget_old_objects_before_preparing_or_deciding() {
     assert!(!m.rows.keys().any(|k| matches!(k[4], b't' | b'x')));
     assert!(m.overlay.values().all(|r| !r.is_tombstone()));
     let lock = stage(&mut m, 5, prepare(), vec![delete("a")]);
-    assert!(events(&lock).is_empty() && lock.len() < 500);
+    assert!(events(&lock).len() == 0 && lock.len() < 500);
     let keys = vec![key("a").data().into()];
     stage(&mut m, 6, decide(keys.clone()), vec![create("primary", 0)]);
     let step = Step::Finish { tx: 7, at: 6, keys };
@@ -326,11 +326,11 @@ fn committed_decode_never_skips_a_bad_entry_or_publishes_its_prefix() {
     assert!(m.try_apply(0, &none, &mut rows));
     let empty = repl::encode(&Batch { e: 0, fx: vec![], muts: vec![] });
     m.apply(1, &empty);
-    assert!(events(&empty).is_empty());
+    assert_eq!(events(&empty).len(), 0);
     assert!(m.try_apply(0, &Entry { rev: 1, data: Some(empty) }, &mut rows));
     assert!(rows.is_empty());
     let seal = core::seal_data(0, 2);
-    assert!(events(&seal).is_empty());
+    assert_eq!(events(&seal).len(), 0);
     m.apply(2, &seal);
     assert_eq!(m.sealed, 2);
     let entry = Entry { rev: 2, data: Some(seal.clone().into()) };
@@ -341,7 +341,7 @@ fn committed_decode_never_skips_a_bad_entry_or_publishes_its_prefix() {
     assert_eq!(rows.len(), 1);
     m.reset();
     let d = stage(&mut m, 3, Step::One, vec![create("a", 0), create("b", 0)]);
-    assert_eq!(events(&d).iter().map(|e| e.0).collect::<Vec<_>>(), [3, 4]);
+    assert_eq!(events(&d).map(|e| e.0).collect::<Vec<_>>(), [3, 4]);
     m.reset();
     let mut bad = repl::decode::<Batch>(&d).unwrap();
     bad.fx[1].new.truncate(10);

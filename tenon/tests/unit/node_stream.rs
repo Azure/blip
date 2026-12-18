@@ -64,16 +64,44 @@ fn compiled_scopes_filter_fleet_replay_and_live_but_keep_private_and_cache() {
     let typ = format!("{},x.io/items!/ns,x.io/items!b", obj::TRD_TYPE);
     let mut subs = Subs::<u32>::default();
     let sub = |sid| Sub { sid, g: 0, typ: typ.clone(), from: Some(0), n: 1 };
-    let replay =
-        |_| Some(batch.iter().filter(|e| wants(&typ, &e.0)).map(|e| (e.1, e.2.clone())).collect());
+    let replay = |from, scopes: &Scopes| {
+        let wanted = batch.iter().filter(|e| e.1 > from && scopes.matches(&e.0, &e.2));
+        Some(wanted.map(|e| (e.1, e.2.clone())).collect())
+    };
     let first = subs.sub(0, 1, sub(1), 9, replay).unwrap();
-    subs.sub(0, 2, sub(2), 0, |_| Some(Vec::<(u64, Bytes)>::new())).unwrap();
+    subs.sub(0, 2, sub(2), 0, |_, _| Some(Vec::<(u64, Bytes)>::new())).unwrap();
     let out = subs.on_committed(1, 0, &batch, |_| 9);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].0, 2);
     assert!(Arc::ptr_eq(&first.typ, &out[0].1.typ));
     assert_eq!(first.events, out[0].1.events);
     assert_eq!(first.events.iter().map(|e| e.0).collect::<Vec<_>>(), [2, 3, 5, 7]);
+}
+
+#[test]
+fn replay_reuses_large_scope_sets_on_resubscribe_and_across_groups() {
+    let mut subs = Subs::default();
+    let typ = (0..512).map(|n| format!("x.io/items!t{n}/ns")).collect::<Vec<_>>().join(",");
+    let names = ["x.io/items!t511/ns", "x.io/items!t1/no", "x.io/items!t10/ns", "x.io/other!t1/ns"];
+    let expected: Vec<_> = names.iter().copied().filter(|t| wants(&typ, t)).collect();
+    let mut shared = None;
+    for (sid, g) in [(1, 0), (2, 0), (3, 1)] {
+        let s = Sub { sid, g, typ: typ.clone(), from: Some(0), n: 2 };
+        let frame = subs
+            .sub::<()>(0, 1, s, 0, |_, scopes| {
+                if let Some(old) = &shared {
+                    assert!(std::ptr::eq(Arc::as_ref(old), scopes));
+                }
+                let got: Vec<_> =
+                    names.iter().copied().filter(|t| scopes.matches(t, &[])).collect();
+                assert_eq!(got, expected);
+                Some(vec![])
+            })
+            .unwrap();
+        let live = &subs.subs.last().unwrap().scopes;
+        assert!(Arc::ptr_eq(&frame.typ, &live.typ));
+        shared = Some(live.clone());
+    }
 }
 
 #[test]
@@ -134,7 +162,7 @@ fn subs_capped_per_peer_group() {
     let mut subs = Subs::<u32>::default();
     for sid in 0..100 {
         let s = Sub { sid, g: 3, typ: "t".into(), from: None, n: 1 };
-        let _ = subs.sub(0, 7, s, 0, |_| Some(Vec::<(u64, ())>::new()));
+        let _ = subs.sub(0, 7, s, 0, |_, _| Some(Vec::<(u64, ())>::new()));
     }
     assert_eq!(subs.subs.len(), 1);
     assert_eq!(subs.subs[0].sid, 99);
@@ -153,7 +181,7 @@ fn remote_cache_miss_scans_the_batch_once() {
     for dest in 0..96 {
         let typ = crate::api::CACHE_TYPES[dest as usize % 2].to_owned();
         let s = Sub { sid: 1, g: 0, typ, from: None, n: 1 };
-        subs.sub(0, dest, s, 0, |_| Some(Vec::<(u64, ())>::new())).unwrap();
+        subs.sub(0, dest, s, 0, |_, _| Some(Vec::<(u64, ())>::new())).unwrap();
     }
     let batch = [(Record(0.into()), 1, ()), (Record(0.into()), 2, ())];
     assert!(subs.on_committed(1, 0, &batch, |_| 2).is_empty());
@@ -172,7 +200,7 @@ fn large_cache_paces_only_consecutive_remote_progress() {
     for (dest, n) in [(1, 512), (2, 512), (3, 512), (4, 510), (5, 511)] {
         let typ = if dest == 2 { format!("{cache},other") } else { cache.clone() };
         let s = Sub { sid: 1, g: 0, typ, from: None, n };
-        let start = subs.sub::<()>(0, dest, s, 0, |_| Some(vec![])).unwrap();
+        let start = subs.sub::<()>(0, dest, s, 0, |_, _| Some(vec![])).unwrap();
         assert_eq!(start.start, Some(0));
     }
     let tick = |subs: &mut Subs<u32>, i, rev| {
@@ -199,7 +227,7 @@ fn cache_watermarks_coalesce_without_delaying_events_or_other_watches() {
     let cache = crate::api::CACHE_TYPES.join(",");
     for (dest, typ) in [(1, cache.clone()), (2, format!("{cache},other")), (3, cache)] {
         let s = Sub { sid: 1, g: 0, typ, from: None, n: 1 };
-        subs.sub(0, dest, s, 0, |_| Some(Vec::<(u64, ())>::new())).unwrap();
+        subs.sub(0, dest, s, 0, |_, _| Some(Vec::<(u64, ())>::new())).unwrap();
     }
     for rev in 1..PERIOD {
         let out = subs.on_committed(rev, 0, &[("records", rev, ())], |_| rev);

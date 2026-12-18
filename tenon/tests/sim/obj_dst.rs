@@ -1991,10 +1991,10 @@ pub(super) mod watch_dst {
             for e in h.w.glog(g) {
                 let Some(d) = e.data.as_deref() else { continue };
                 // Events ship per effect, without the mutations.
-                for (rev, head) in crate::node::events(d) {
+                for (rev, head, _) in crate::node::events(d) {
                     group.insert(rev, g as u32);
                     for (w, typ) in want.iter_mut().zip(TYP) {
-                        if wants(typ, &typ_of(head).unwrap_or_default()) {
+                        if wants(typ, typ_of(head).unwrap_or_default()) {
                             w.insert(rev, head);
                         }
                     }
@@ -2178,7 +2178,7 @@ pub(super) mod stream_dst {
     //! and "a,b" (`Merger::retype`), lossy reordering network; `stream_explore` explores small scopes
     //! exhaustively.
 
-    use crate::node::stream::{Events, Gone, Merger, Out, PERIOD, Sub, Subs, Unsub, wants};
+    use crate::node::stream::{Events, Gone, Merger, Out, PERIOD, Scopes, Sub, Subs, Unsub};
     use crate::repl::Rng;
     use crate::sim::cluster_dst::check_mutants;
     use crate::sim::{explore, fingerprint, for_seeds};
@@ -2407,12 +2407,12 @@ pub(super) mod stream_dst {
             match m {
                 M::Sub(s) => {
                     let dest = MERGER + (s.sid >> 40) as usize;
-                    let (log, c, floor, typ) = (&grp.log, rep.c, rep.floor, s.typ.clone());
-                    let replay = |from: u64| {
+                    let (log, c, floor) = (&grp.log, rep.c, rep.floor);
+                    let replay = |from: u64, scopes: &Scopes| {
                         (from >= floor).then(|| {
                             log[..c]
                                 .iter()
-                                .filter(|e| wants(&typ, &e.0) && e.1 > from)
+                                .filter(|e| e.1 > from && scopes.matches(&e.0, &[]))
                                 .map(|e| (e.1, e.1 * 7))
                                 .collect()
                         })

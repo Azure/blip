@@ -1,7 +1,7 @@
 //! Storage core: one thread owning one LSM and a `Host<ObjMachine>` for the groups `g % C == k`.
 //! Loop: drain ready cells, sync their shared WAL, then perform the dependent actions.
 
-use super::stream::Subs;
+use super::stream::{Scopes, Subs};
 use super::{Rows, Tx, in_group, not_leader};
 use crate::error::ApiError;
 use crate::obj::{self, Outcome};
@@ -820,10 +820,8 @@ pub(crate) struct Src {
     subs: Subs<NodeId>,
     /// Last emitted wm per group.
     wm: HashMap<u32, u64>,
-    /// Emitted Seals (epoch, rev) per group, in rev order: apply may hold the last back from
-    /// the LSM, which keeps only the last one anyway (a merger lacking the group an older one
-    /// split off must stop at that older one).
-    seal: HashMap<u32, Vec<(u64, u64)>>,
+    /// Highest emitted Seal epoch per group, including those held back from the LSM.
+    seal: HashMap<u32, u64>,
     /// End (slot) of the last emitted batch per group.
     end: HashMap<u32, usize>,
     /// `past` per group, for the newest epoch and `end` it was read at: the seal row changes
@@ -835,14 +833,6 @@ pub(crate) struct Src {
 type Past = RefCell<HashMap<u32, ((u64, Option<usize>), bool)>>;
 
 use super::Ev;
-
-/// Borrowed `typ_of`: "type/namespace" of a stream event (its effect's data key), without
-/// allocating the key or the type.
-fn typ_of_ref(data: &[u8]) -> Option<&str> {
-    let ((_, key), _) = crate::repl::decode_prefix::<(u64, &serde_bytes::Bytes)>(data)?;
-    let k = std::str::from_utf8(key.strip_prefix(&[0, 0, 0, 0, b'd'])?).ok()?;
-    Some(k.rsplit_once('/')?.0)
-}
 
 impl Src {
     pub(crate) fn frame(
@@ -864,22 +854,20 @@ impl Src {
         self.sync(host, s.g, &mut send);
         let wm = wm_of(&self.wm, host, s.g);
         // Held: not past the merger's position (a new merger's S covers its start).
-        let wm = match held(&host.lsm.borrow(), t, s.g, s.n, seals(&self.seal, s.g)) {
+        let wm = match held(&host.lsm.borrow(), t, s.g, s.n, emitted(&self.seal, s.g)) {
             true => wm.min(s.from.unwrap_or(u64::MAX)),
             false => wm,
         };
         // None (-> Gone) once the log is truncated above `from`.
-        let typ = s.typ.clone();
-        let wanted = |d: &[u8]| {
-            typ.is_empty() || super::stream::wants(&typ, typ_of_ref(d).unwrap_or_default())
-        };
         // `since` may start with an entry at or below `from` whose later effects are above it.
-        let replay = |from: u64| {
+        let replay = |from: u64, scopes: &Scopes| {
             let mut out = vec![];
             for d in gr.since(from)?.into_iter().filter_map(|e| e.data) {
-                let evs = super::events(&d).into_iter();
-                let evs = evs.filter(|e| e.0 > from && wanted(e.1));
-                out.extend(evs.map(|(r, h)| (r, d.slice_ref(h))));
+                for (rev, head, typ) in super::events(&d) {
+                    if rev > from && scopes.matches(typ, head) {
+                        out.push((rev, d.slice_ref(head)));
+                    }
+                }
             }
             Some(out)
         };
@@ -907,11 +895,10 @@ impl Src {
         if end.is_some_and(|e| e != from) && !bug(94) {
             self.reset(g, &mut send);
         }
-        for s in ents.iter().filter_map(|x| Some((seal_of(x.data.as_deref()?)?.0, x.rev))) {
-            let v = self.seal.entry(g).or_default();
-            if v.last().is_none_or(|l| *l < s) {
-                v.push(s);
-            }
+        if let Some(epoch) = ents.iter().filter_map(|x| Some(seal_of(x.data.as_deref()?)?.0)).max()
+        {
+            let highest = self.seal.entry(g).or_default();
+            *highest = (*highest).max(epoch);
         }
         let w = self.wm.entry(g).or_insert(0);
         *w = (*w).max(wm).max(ents.last().map_or(0, |e| e.rev));
@@ -922,15 +909,11 @@ impl Src {
         // Subscribers get no mutations: per effect, its rev and the key and records.
         let evs: Vec<_> = (ents.iter())
             .filter_map(|e| e.data.as_ref())
-            .flat_map(|d| {
-                super::events(d)
-                    .into_iter()
-                    .map(move |(r, h)| (typ_of_ref(h).unwrap_or_default(), r, d.slice_ref(h)))
-            })
+            .flat_map(|d| super::events(d).map(move |(r, h, typ)| (typ, r, d.slice_ref(h))))
             .collect();
         // Held: wm 0, the merger keeps its own.
         let (p, e) = (&self.past, self.end.get(&g).copied());
-        let held = |n| n < t.1.len() as u32 || cached(p, e, l, t, g, seals(&self.seal, g));
+        let held = |n| n < t.1.len() as u32 || cached(p, e, l, t, g, emitted(&self.seal, g));
         let wm = |n| if held(n) { 0 } else { wm };
         for (to, e) in self.subs.on_committed(now, g, &evs, wm) {
             send(to, Frame::Events(e));
@@ -975,7 +958,7 @@ impl Src {
         let l = host.lsm.borrow();
         let wm = |g, n| {
             let e = self.end.get(&g).copied();
-            match n < t.1.len() as u32 || cached(&self.past, e, &l, t, g, seals(&self.seal, g)) {
+            match n < t.1.len() as u32 || cached(&self.past, e, &l, t, g, emitted(&self.seal, g)) {
                 true => 0,
                 false => wm_of(&self.wm, host, g),
             }
@@ -1013,9 +996,9 @@ fn split(mut e: super::stream::Events<Ev>) -> Vec<super::stream::Events<Ev>> {
     out
 }
 
-/// g's Seals emitted here (`Src.seal`).
-fn seals(seal: &HashMap<u32, Vec<(u64, u64)>>, g: u32) -> &[(u64, u64)] {
-    seal.get(&g).filter(|_| !bug(87)).map_or(&[], |v| &v[..])
+/// Highest Seal epoch emitted here, even if the apply gate still holds it.
+fn emitted(seal: &HashMap<u32, u64>, g: u32) -> u64 {
+    seal.get(&g).copied().filter(|_| !bug(87)).unwrap_or(0)
 }
 
 /// Whether g's stream holds its wm for a merger of `n` groups: the merger lacks a group this
@@ -1024,14 +1007,14 @@ fn seals(seal: &HashMap<u32, Vec<(u64, u64)>>, g: u32) -> &[(u64, u64)] {
 /// (RP-8), but this core may not know that Seal: g may have split more than once (seed 84144),
 /// its epoch may be retired from `t` (split, merge back: seed 253860), and a restart or snapshot
 /// install leaves only the last one (the `e g` row; seed 20291268). So the merger gets no wm
-/// past what it was sent until it regroups. `emitted`: g's Seals emitted here, the last
-/// possibly not yet applied to `l`.
-fn held(l: &Lsm, t: &TopoV, g: u32, n: u32, emitted: &[(u64, u64)]) -> bool {
+/// past what it was sent until it regroups. Only the maximum epoch matters: any Seal
+/// ahead of the topology holds the watermark, regardless of its revision.
+fn held(l: &Lsm, t: &TopoV, g: u32, n: u32, emitted: u64) -> bool {
     n < t.1.len() as u32 || past(l, t, g, emitted)
 }
 
 /// `past`, cached in `c` for the newest epoch and g's `end` (`Src.past`).
-fn cached(c: &Past, end: Option<usize>, l: &Lsm, t: &TopoV, g: u32, s: &[(u64, u64)]) -> bool {
+fn cached(c: &Past, end: Option<usize>, l: &Lsm, t: &TopoV, g: u32, s: u64) -> bool {
     let at = (t.0.last().map_or(0, |x| x.e), end);
     let mut m = c.borrow_mut();
     match m.get(&g) {
@@ -1045,10 +1028,9 @@ fn cached(c: &Past, end: Option<usize>, l: &Lsm, t: &TopoV, g: u32, s: &[(u64, u
 }
 
 /// The Seal half of `held` (independent of the merger).
-fn past(l: &Lsm, t: &TopoV, g: u32, emitted: &[(u64, u64)]) -> bool {
+fn past(l: &Lsm, t: &TopoV, g: u32, emitted: u64) -> bool {
     let last = t.0.last().map_or(0, |x| x.e);
-    let mut all = emitted.iter().copied().chain([sealed(l, g)]);
-    all.any(|(e, _)| e > last)
+    emitted > last || sealed(l, g).0 > last
 }
 
 /// Emitted wm of g: also covers the last emitted rev (later commits have higher revs).
@@ -1858,12 +1840,12 @@ pub mod machine {
         (e, fx, muts)
     }
 
-    /// Watch payloads are the exact encoded `Fx` heads, without the mutations.
-    pub(crate) fn events(data: &[u8]) -> Vec<(u64, &[u8])> {
-        if core::seal_of(data).is_some() {
-            return vec![];
-        }
-        view(data).1.into_iter().map(|f| (f.rev, f.head)).collect()
+    /// Borrow both the exact encoded `Fx` head and its scope from the checked
+    /// view. Neither replay nor live delivery needs to decode the key again.
+    pub(crate) fn events(data: &[u8]) -> impl ExactSizeIterator<Item = (u64, &[u8], &str)> {
+        let fx = if core::seal_of(data).is_some() { vec![] } else { view(data).1 };
+        fx.into_iter()
+            .map(|f| (f.rev, f.head, crate::node::stream::scope(f.key).unwrap_or_default()))
     }
 
     /// The `old` an effect carries: in full only for a delete (its DELETED frame is the old object),

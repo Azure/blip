@@ -889,6 +889,86 @@ fn open(d: &SimDisk) -> Lsm {
     Lsm::open(Box::new(d.clone()), Options::new(obj::merge, obj::filter)).unwrap()
 }
 
+#[test]
+fn source_replays_only_matching_effects_after_a_mid_batch_cursor() {
+    use super::Src;
+    use crate::node::machine::{Batch, Fx};
+    use crate::node::stream::Sub;
+    use crate::obj::TenantAccess::{Local, Managed};
+    use crate::repl::group::{Entry, Msg};
+    use crate::repl::host::Frame;
+
+    let t = super::TopoV::new(vec![Epoch { e: 0, ranges: vec![(0, 0)] }], [0, 0]);
+    let (mut host, lsm) = host2(t.0.clone());
+    let mut src = Src::default();
+    let sub = |sid| {
+        Frame::Sub(Sub {
+            sid,
+            g: 0,
+            typ: "x.io/items!/ns,x.io/items!b".into(),
+            from: Some(10),
+            n: 2,
+        })
+    };
+    src.frame(&host, &t, 0, 7, sub(1), |_, _| {});
+    let effect = |rev, typ, ns, access| {
+        let name = format!("k{rev}");
+        let mut r = obj::evaluate(&create(&name), &masters(), None, rev, "t").unwrap().record;
+        r.access = access;
+        let key = obj::data_key(typ, ns, &name);
+        let muts = vec![(3, key.clone().into(), vec![].into())];
+        Fx { rev, key, old: None, new: obj::encode_record(&r), muts }
+    };
+    let fx = vec![
+        effect(10, "x.io/items!b", "ns", Local), // before the cursor
+        effect(11, "x.io/items!a", "ns", Local), // private
+        effect(12, "x.io/items!a", "ns", Managed),
+        effect(13, "x.io/items!a", "other", Managed),
+        effect(14, "x.io/items!b", "other", Local),
+    ];
+    let data = crate::repl::encode(&Batch { e: 0, fx, muts: vec![] });
+    let mut ents = vec![Entry { rev: 10, data: Some(data) }];
+    ents.extend((11..=14).map(|rev| Entry { rev, data: None }));
+    let msg = Msg::Accept { bal: 1, from: 0, ents: ents.clone(), commit: ents.len(), gc: 0 };
+    host.handle(1, 2, Frame::Group(0, msg)).unwrap();
+    host.flush().unwrap();
+    let mut frames = vec![];
+    let mut send = |_, f| {
+        let Frame::Events(e) = f else { panic!("unexpected {f:?}") };
+        frames.push(e);
+    };
+    src.committed(1, 0, (0, &ents), 14, (&lsm.borrow(), &t), &mut send);
+    src.frame(&host, &t, 2, 8, sub(2), &mut send);
+    let [live, replay] = &frames[..] else { panic!("{frames:?}") };
+    assert_eq!(replay.start, Some(10));
+    assert_eq!(live.events, replay.events);
+    assert_eq!(replay.events.iter().map(|e| e.0).collect::<Vec<_>>(), [12, 14]);
+}
+
+#[test]
+fn watermark_uses_the_maximum_of_emitted_and_stored_seal_epochs() {
+    use super::{Src, held, seal_data, seal_key};
+    use crate::repl::group::Entry;
+    let mut l = open(&SimDisk::new(1));
+    let topo = |e| super::TopoV::new(vec![Epoch { e, ranges: vec![(0, 0)] }], [0]);
+    let mut src = Src::default();
+    // With no subscriptions, emit a long history, then re-emit an older prefix.
+    for (i, e) in (1..=1024).chain([1]).enumerate() {
+        let ents = [Entry { rev: e * 2, data: Some(seal_data(0, e).into()) }];
+        src.committed(1, 0, (i, &ents), 0, (&l, &topo(1)), |_, _| unreachable!());
+    }
+    assert_eq!(src.seal.len(), 1);
+    let highest = src.seal[&0];
+    assert!(held(&l, &topo(1023), 0, 1, highest));
+    assert!(!held(&l, &topo(1024), 0, 1, highest));
+    let stored = crate::repl::encode(&(1025u64, 3000u64)).into();
+    l.write(vec![Mutation::Put(seal_key(0), stored)]).unwrap();
+    assert!(held(&l, &topo(1024), 0, 1, highest));
+    assert!(held(&l, &topo(1024), 0, 1, 0)); // restart
+    assert!(!held(&l, &topo(1025), 0, 1, highest));
+    assert!(held(&l, &topo(1025), 0, 0, highest)); // merger still missing a group
+}
+
 /// g0 splits off new group 1 (epoch 1). A follower whose host has not yet
 /// accepted the State with epoch 1 emits g0's Seal at rev 10 but `try_apply` holds its
 /// apply (`e <= le`), so the LSM has no `e 0` row. The Seal batch's frame is capped at 10, but
@@ -908,7 +988,7 @@ fn stream_wm_capped_at_emitted_seal_while_apply_paused() {
         crate::repl::BUG.with(|x| x.set(b));
         let mut src = Src::default();
         let sub = Sub { sid: 1, g: 0, typ: String::new(), from: Some(0), n: 1 };
-        let _ = src.subs.sub(0, 7, sub, 0, |_| Some(Vec::<(u64, super::Ev)>::new()));
+        let _ = src.subs.sub(0, 7, sub, 0, |_, _| Some(Vec::<(u64, super::Ev)>::new()));
         let mut wms = vec![];
         let op = create("event");
         let key = op.key().data();
@@ -959,7 +1039,7 @@ fn committed_gap_resets_subs() {
         crate::repl::BUG.with(|x| x.set(b));
         let mut src = Src::default();
         let sub = Sub { sid: 1, g: 0, typ: String::new(), from: Some(0), n: 1 };
-        let _ = (src.subs).sub(0, 7, sub, 0, |_| Some(Vec::<(u64, super::Ev)>::new()));
+        let _ = src.subs.sub(0, 7, sub, 0, |_, _| Some(Vec::<(u64, super::Ev)>::new()));
         let mut gone = vec![];
         for (from, rev) in [(0, 1), (5, 6)] {
             let ents = [Entry { rev, data: None }];

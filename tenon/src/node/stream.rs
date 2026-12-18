@@ -23,7 +23,7 @@ const QUEUED_BYTES: usize = 128 << 20;
 pub struct Sub {
     pub sid: u64,
     pub g: u32,
-    /// The wanted scopes, comma-separated (`wants`).
+    /// The wanted scopes, comma-separated (`Scopes`).
     pub typ: String,
     pub from: Option<u64>,
     /// The merger's group count: a source holds its wm while it lacks a group (`core::held`).
@@ -54,7 +54,9 @@ pub struct Gone {
     pub typ: String,
 }
 
-/// Key-only prefilter for source log replay. A fleet scope also needs the record check in `sub`.
+/// Independent key-only oracle for the stream simulations. A fleet hit additionally
+/// requires a managed record on the production path.
+#[cfg(test)]
 pub fn wants(typ: &str, t: &str) -> bool {
     let has = |x: &str| {
         if let Some((base, rest)) = t.split_once('!') {
@@ -75,20 +77,28 @@ pub fn wants(typ: &str, t: &str) -> bool {
     typ.is_empty() || typ.split(',').any(has)
 }
 
+/// Borrow the type and namespace directly from a validated effect's data key.
+pub(super) fn scope(key: &[u8]) -> Option<&str> {
+    let k = std::str::from_utf8(key.strip_prefix(&[0, 0, 0, 0, b'd'])?).ok()?;
+    Some(k.rsplit_once('/')?.0)
+}
+
 /// Compiled once per subscription, shared across groups. Exact subscriptions are independent of
 /// management. A fleet subscription alone never ships a tenant's private objects to the merger.
 #[derive(Debug, Default)]
-struct Scopes {
+pub(crate) struct Scopes {
     /// Share the original wire string with every outgoing frame.
     typ: Arc<str>,
     exact: HashSet<String>,
     fleet: HashMap<String, HashSet<String>>,
+    cache_only: bool,
 }
 
 impl Scopes {
     fn new(typ: &str) -> Self {
-        let mut s = Self { typ: typ.into(), ..Self::default() };
+        let mut s = Self { typ: typ.into(), cache_only: true, ..Self::default() };
         for scope in typ.split(',') {
+            s.cache_only &= crate::api::CACHE_TYPES.contains(&scope);
             if let Some((base, rest)) = scope.split_once('!')
                 && (rest.is_empty() || rest.starts_with('/'))
             {
@@ -100,7 +110,7 @@ impl Scopes {
         s
     }
 
-    fn matches(&self, t: &str, data: &[u8]) -> bool {
+    pub(crate) fn matches(&self, t: &str, data: &[u8]) -> bool {
         if self.typ.is_empty() || self.exact.contains(t) {
             return true;
         }
@@ -155,36 +165,31 @@ pub struct Subs<D> {
 }
 
 impl<D: Clone + PartialEq> Subs<D> {
-    /// `wm` = the replica's emitted watermark of `s.g`; `replay(from)` = its committed events of
-    /// `s.typ` with rev > from in rev order, `None` if not retained (-> `Gone`).
-    pub fn sub<E: Payload>(
+    /// Replay uses the same compiled scopes as live delivery. Only keep matching
+    /// effects with rev > from, in rev order; `None` if not retained (-> `Gone`).
+    pub(crate) fn sub<E>(
         &mut self,
         now: u64,
         dest: D,
         s: Sub,
         wm: u64,
-        replay: impl FnOnce(u64) -> Option<Vec<(u64, E)>>,
+        replay: impl FnOnce(u64, &Scopes) -> Option<Vec<(u64, E)>>,
     ) -> Result<Events<E>, Gone> {
-        // One sub per (peer, group, type): an honest merger never holds two, so a new sid replaces.
-        self.subs.retain(|x| !(x.dest == dest && x.g == s.g && x.scopes.typ.as_ref() == s.typ));
-        let start = s.from.unwrap_or(wm);
-        let events = if s.from.is_none() && bug(202) { Some(vec![]) } else { replay(start) };
-        let Some(mut events) = events else {
-            return Err(Gone { sid: s.sid, g: s.g, typ: s.typ });
-        };
+        // Reuse even the subscription about to be replaced (e.g. after a gap).
         let scopes = self
             .subs
             .iter()
             .find(|x| x.scopes.typ.as_ref() == s.typ)
             .map_or_else(|| Arc::new(Scopes::new(&s.typ)), |x| x.scopes.clone());
-        if !scopes.fleet.is_empty() {
-            events.retain(|(_, e)| {
-                let d = e.data();
-                router::scope(d).is_some_and(|t| scopes.matches(t, d))
-            });
-        }
-        let coalesce = self.local.as_ref() != Some(&dest)
-            && s.typ.split(',').all(|t| crate::api::CACHE_TYPES.contains(&t));
+        // One sub per (peer, group, type): an honest merger never holds two, so a new sid replaces.
+        self.subs.retain(|x| !(x.dest == dest && x.g == s.g && x.scopes.typ.as_ref() == s.typ));
+        let start = s.from.unwrap_or(wm);
+        let events =
+            if s.from.is_none() && bug(202) { Some(vec![]) } else { replay(start, &scopes) };
+        let Some(events) = events else {
+            return Err(Gone { sid: s.sid, g: s.g, typ: s.typ });
+        };
+        let coalesce = self.local.as_ref() != Some(&dest) && scopes.cache_only;
         let mut src = Src {
             g: s.g,
             n: s.n,
@@ -806,15 +811,10 @@ mod router {
         })
     }
 
-    pub(super) fn scope(data: &[u8]) -> Option<&str> {
-        let ((_, key), _) = repl::decode_prefix::<(u64, &SBytes)>(data)?;
-        let k = std::str::from_utf8(key.strip_prefix(&[0, 0, 0, 0, b'd'])?).ok()?;
-        Some(k.rsplit_once('/')?.0)
-    }
-
     /// "type/namespace" of a stream event (its effect's data key), without decoding the record.
-    pub fn typ_of(data: &[u8]) -> Option<String> {
-        scope(data).map(String::from)
+    pub fn typ_of(data: &[u8]) -> Option<&str> {
+        let ((_, key), _) = repl::decode_prefix::<(u64, &SBytes)>(data)?;
+        super::scope(key)
     }
 
     /// Only an aggregate-only hit pays to inspect the new record (also for a tombstone).

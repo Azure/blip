@@ -200,7 +200,7 @@ async fn stream_ingress(seed: u64) {
     let (mut merger, start) = Merger::<Bytes>::new("items", 3, 0, 0);
     for out in start {
         let Out::Sub { sub, .. } = out else { panic!() };
-        let e = source.sub(0, 1, sub, 0, |_| Some(vec![])).unwrap();
+        let e = source.sub(0, 1, sub, 0, |_, _| Some(vec![])).unwrap();
         merger.on_events(0, e);
     }
     assert!(merger.ready);
@@ -268,7 +268,7 @@ async fn stream_ingress(seed: u64) {
                     let rows = &log[sub.g as usize];
                     assert!(sub.from.is_some(), "a gap must resume, not start at a new cut");
                     let e = source
-                        .sub(now, 1, sub, LAST, |from| {
+                        .sub(now, 1, sub, LAST, |from, _| {
                             Some(rows.iter().filter(|e| e.0 > from).cloned().collect())
                         })
                         .unwrap();
