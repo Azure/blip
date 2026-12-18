@@ -231,6 +231,14 @@ fn fragmented_reuse_keeps_the_tail_and_intersects_local_marks() {
         .unwrap();
     assert_eq!(local.have[65532..], [0, 0, 0, 1]);
     assert_eq!(local.have[..65532], marks[..65532]);
+    // A late, truncated digest must invalidate the entire candidate, even
+    // after decoding a usable prefix of the partial records.
+    let damaged = Reuse {
+        full: "01".into(),
+        partial: "01000000feffffffffffffff".into(),
+        hashes: "020000000100000000000000ab".into(),
+    };
+    assert!(parent(vec![1; 3]).reusable(damaged).is_none());
 }
 
 #[test]

@@ -827,12 +827,12 @@ fn fabric_save(volume: &str) -> mlua::Result<()> {
         assert_eq!(sim.slots()[i].node, n);
         let (uid, proof) = Reuse::published(&dst).unwrap();
         assert_eq!(uid, ["parent-uid", "parent-b", "parent-c"][i]);
-        let mut local = parent(
+        let local = parent(
             (0..CHUNKS)
                 .map(|j| u8::from(owners(j, 3).contains(&i)))
                 .collect(),
         );
-        proof.apply(&mut local).unwrap();
+        let mut local = local.reusable(Reuse::deserialize(proof).unwrap()).unwrap();
         local.verify_columns(&Job::default());
         assert_eq!(local.have[0], 0, "partial match cannot be inherited");
         assert_eq!(

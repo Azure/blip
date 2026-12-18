@@ -957,11 +957,19 @@ impl Parent {
         (p.dev.key == d.key).then_some(p)
     }
 
-    fn reusable(thin: &Thin, s: &Snapshot, node: &str, d: &Dev) -> Option<Self> {
+    // Pin the open parent and this watch's proof together. Only copy the
+    // potentially large strings if the local disk is a viable candidate.
+    fn candidate(thin: &Thin, s: &Snapshot, node: &str, d: &Dev) -> Option<(Self, Reuse)> {
         let (uid, proof) = Reuse::published(s)?;
-        let mut parent = Self::compatible(thin, uid, node, d)?;
-        proof.apply(&mut parent)?;
-        (parent.have.contains(&1) || !parent.partial.is_empty()).then_some(parent)
+        let parent = Self::compatible(thin, uid, node, d)?;
+        Some((parent, Reuse::deserialize(proof).ok()?))
+    }
+
+    // Decode and index evidence only in an admitted worker. Consume the
+    // candidate so a late parse failure cannot leave usable partial marks.
+    fn reusable(mut self, proof: Reuse) -> Option<Self> {
+        proof.apply(&mut self)?;
+        (self.have.contains(&1) || !self.partial.is_empty()).then_some(self)
     }
 
     // Resolve complete matches before deciding which inherited mappings to
@@ -1202,13 +1210,13 @@ struct Reuse {
 impl Reuse {
     // The frozen Volume identifies the parent. A stale hint can name a
     // different local shard with identical geometry and even the same key.
-    fn published(s: &Snapshot) -> Option<(&str, Self)> {
+    fn published(s: &Snapshot) -> Option<(&str, &Value)> {
         let reuse = &s.status["striping"]["reuse"];
         let uid = s.status["parentUID"].as_str()?;
         if s.spec.volume.is_empty() || uid == s.metadata.uid || reuse["uid"] != uid {
             return None;
         }
-        Some((uid, Self::deserialize(reuse).ok()?))
+        Some((uid, reuse))
     }
 
     // Intersect with this incarnation's durable marks before clearing them.
@@ -1875,16 +1883,21 @@ impl Snapshots {
                 && thin.pick(std::slice::from_ref(&seed.pool)).is_some()
             {
                 fork_seed(thin, uid, node, seed, target)?;
-            } else if let Some(mut p) = Parent::reusable(thin, s, node, &target)
+            } else if let Some((p, proof)) = Parent::candidate(thin, s, node, &target)
                 && pools.contains(&p.dev.pool)
                 && thin.pick(std::slice::from_ref(&p.dev.pool)).is_some()
             {
                 if let Err(wait) = self.start(uid, Kind::Fork, move |thin, job| {
-                    p.verify_columns(job);
-                    if job.stopped()
-                        || p.have.contains(&1)
+                    if let Some(mut p) = p.reusable(proof) {
+                        p.verify_columns(job);
+                        if !job.stopped()
+                            && p.have.contains(&1)
                             && p.fork_shard(thin, &new, &name, &fork, transfer.as_ref(), job)?
-                    {
+                        {
+                            return Ok(());
+                        }
+                    }
+                    if job.stopped() {
                         return Ok(());
                     }
                     thin.create(&new, &target, None)?;
@@ -2132,7 +2145,7 @@ impl Snapshots {
             }
             // Cross-pool saves and interrupted copies may still reuse local data.
             let parent = matches!(inputs.routes, Routes::Seed(_))
-                .then(|| Parent::reusable(thin, s, node, &d))
+                .then(|| Parent::candidate(thin, s, node, &d))
                 .flatten();
             // The ring may have become durable while this worker was down.
             // Peer repairs skip holes just like the initial seed copy.
@@ -2154,7 +2167,8 @@ impl Snapshots {
                         )
                     }
                     Routes::Seed(seed) => {
-                        let parent = parent.and_then(|p| {
+                        let parent = parent.and_then(|(p, proof)| {
+                            let p = p.reusable(proof)?;
                             if !dst.have.iter().enumerate().any(|(i, &b)| {
                                 b == 0 && (p.have[i] == 1 || p.partial.contains_key(&i))
                             }) {
