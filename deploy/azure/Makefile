@@ -16,12 +16,13 @@ help:
 	@echo '  test    Run local tests (Lua 5.4, Python 3.11+, asn1crypto, cryptography, PyYAML)'
 
 CONFIG ?= ../../.deploy.env
+cli := .local/venv/bin/python3 -B tenon-azure
 bootstrap: venv controllers
-	./bootstrap --config "$(CONFIG)"
+	$(cli) bootstrap --config "$(CONFIG)"
 
 release: WAIT = 45m
 release: venv controllers
-	./release --config "$(CONFIG)" --timeout "$(WAIT)" $(if $(DRY_RUN),--dry-run)
+	$(cli) release --config "$(CONFIG)" --timeout "$(WAIT)" $(if $(DRY_RUN),--dry-run)
 
 dependencies := asn1crypto==1.5.1 cryptography==46.0.5 PyYAML==6.0.3
 venv:
@@ -57,17 +58,14 @@ modules_sha := 724188657b98fa17f6d7119d19bacdc51128865e01434a7578255f8a92d0fee8
 	mkdir -p .local
 	../../blip/build-mshv.sh $@ kvm
 
+guest-assets: export MODULES := $(CURDIR)/.local/kernel/modules
 guest-assets: .local/kernel/$(kernel).ready .local/cloud-hypervisor
 	cd .local/kernel && sha256sum -c $(kernel).ready
-	MODULES=$(CURDIR)/.local/kernel/modules ../../blip/shim/build.sh --vsock
-	sha256sum .local/kernel/vmlinuz .local/cloud-hypervisor ../../blip/shim/target/guest.cpio
+	install -m 0644 "$$(../../blip/shim/build.sh --vsock)" .local/guest.cpio
+	sha256sum .local/kernel/vmlinuz .local/cloud-hypervisor .local/guest.cpio
 
-build-control:
-	$(MAKE) -C ../../tenon release
-	$(MAKE) -C ../../mortise release
-
-build: build-control
-	$(MAKE) -C ../../blip release
+build build-control:
+	cd ../.. && cargo build --locked --release -p tenon -p mortise $(if $(filter build,$@),-p blip)
 
 status:
 	test -f "$(KUBECONFIG)"

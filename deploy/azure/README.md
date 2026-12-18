@@ -17,9 +17,11 @@ make bootstrap
 make release
 ```
 
-These targets prepare the Python environment and controller manifests and run
-[`bootstrap`](bootstrap) and [`release`](release). Pass the same `CONFIG=path/to/test.env`
-to both commands to use a different target. `make release WAIT=60m` changes the
+These targets prepare the Python environment and controller manifests and invoke
+the corresponding [`tenon-azure`](tenon-azure) subcommand. Pass the same
+`CONFIG=path/to/test.env` to both commands to use a different target. Rust
+executables come from `release/` under `CARGO_TARGET_DIR` (default: the repo's
+`target/`). `make release WAIT=60m` changes the
 default 45-minute wait. `make release DRY_RUN=1` builds and validates publication
 without uploading blobs or changing live state. It does not provision or test VMs.
 
@@ -29,10 +31,14 @@ without uploading blobs or changing live state. It does not provision or test VM
   control APIs and waits for Mortise to reconcile the bootstrap release. There
   are no production pools or Blip hosts yet. Retry on the same workstation with
   the same inputs. Keep `~/.local/state/tenon-azure` private; its pending file
-  holds short-lived bootstrap credentials until setup completes.
+  holds short-lived bootstrap credentials until setup completes. A pending
+  retry checks the local artifacts against the upload checkpoint. Once setup
+  completes, `make bootstrap` just refreshes the admin kubeconfig.
 * **First release.** Run as the provisioning administrator. Initialize Blip
   fabric and guest assets if configured, and create pools once using the saved
-  bootstrap settings. The controllers grow the pools, move the three voters and
+  bootstrap settings. Guest uploads are checkpointed in the vault; retries
+  reuse the pins and resume any selected first release without rebuilding it.
+  The controllers grow the pools, move the three voters and
   retire the temporary machines. Readiness requires all temporary instances to
   be gone. The API address, workload issuer and signing keys survive replacement.
 * **Subsequent releases.** Build the binaries and executor, publish immutable
@@ -41,6 +47,16 @@ without uploading blobs or changing live state. It does not provision or test VM
   platform admin access. Only changed instance templates roll. The live pool
   counts and policies control capacity. A timed-out client leaves reconciliation
   running; repeat the release to wait for it. Matching digests are a no-op.
+
+The publisher hashes each executable and the reproducible Azure executor
+bundle before uploading. It compares against the current `ComponentRelease`
+and reuses an identical immutable candidate on retry. Only changed blobs are
+uploaded. This needs no storage listing or blob reads. Ordinary releases reuse
+the live guest pins, without reading the bootstrap configuration or rebuilding
+images. Control-only clusters build just Tenon and Mortise. The executor bundle
+contains the installers, including systemd templates, Blip storage scripts and
+udev rules. The release records install digests separately from executable
+hashes so the latter still match the running processes.
 
 ```sh
 export PATH="$PWD/deploy/azure/.local/venv/bin:$PATH"
@@ -71,7 +87,7 @@ failed operation, supply the **operation UID** and the **installed executor's
 SHA-256** from the AzureVM heartbeat:
 
 ```sh
-deploy/azure/release --config .deploy.env \
+deploy/azure/.local/venv/bin/python3 -B deploy/azure/tenon-azure release --config .deploy.env \
   --recover-operation "$OPERATION_UID" --expected-executor "$OLD_SHA"
 ```
 

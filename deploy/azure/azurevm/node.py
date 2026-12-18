@@ -17,9 +17,12 @@ from . import certs, cloud, monitoring
 HERE = Path(__file__).resolve().parent
 # On a seed these are part of the controller release, including for self-hashing.
 STORAGE = HERE / 'storage'
+UDEV = STORAGE / '59-blip.rules'
 if not STORAGE.is_dir():
     STORAGE = HERE.parents[2] / 'blip/deploy/storage'
+    UDEV = STORAGE.parent / '59-blip.rules'
 STORAGE_SCRIPTS = ('host.sh', 'check.sh')
+UNITS = {'tenon': ('tenon-node', 'tenon-coordinator'), 'mortise': ('mortise', 'azurevm'), 'blip': ('blip',)}
 DISK_API = '2023-10-02'
 # Each role has its own /22. A network allocation can be reused after retirement.
 SLOT_LIMIT = 1000
@@ -355,12 +358,28 @@ rm -f {' '.join(parts)}
 '''
 
 
+def install_files(role):
+    files = {f'systemd/{unit}.service.in': HERE / f'systemd/{unit}.service.in' for unit in UNITS[role]}
+    if role == 'blip':
+        files.update({'storage/' + name: STORAGE / name for name in STORAGE_SCRIPTS})
+        files['storage/59-blip.rules'] = UDEV
+    return files
+
+
+def install_digest(role):
+    # The bundle pins the executor on Mortise. Other pools also need to notice
+    # changes to their own installed files when their executable hasn't changed.
+    files = {name: sha256(path.read_bytes()).hexdigest() for name, path in install_files(role).items()}
+    return sha256(json.dumps(files, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
 def bundle():
     """Reproducible controller release, including both seed and worker installers."""
     buf = BytesIO()
     with tarfile.open(fileobj=buf, mode='w') as archive:
-        paths = {str(p.relative_to(HERE)): p for p in [*HERE.glob('*.py'), *HERE.glob('systemd/*')]}
-        paths.update({'storage/' + name: STORAGE / name for name in STORAGE_SCRIPTS})
+        paths = {p.name: p for p in HERE.glob('*.py')}
+        for role in UNITS:
+            paths.update(install_files(role))
         for name, path in sorted(paths.items()):
             entry = tarfile.TarInfo('azurevm/' + name)
             data = path.read_bytes()
@@ -547,11 +566,24 @@ def replica(config, local, member, files, run, instance):
     service_client(config, files, 'mortise', 'mortise:' + member, run)
     files['etc/azurevm/config.json'] = json.dumps(dict(controller_config(config), local=local, vmID=instance))
     flags = extensions(config, files, 'mortise', private_ip(local), run)
-    service_unit(files, 'mortise', name=member, extensions=flags)
-    service_unit(files, 'azurevm')
     script = service_user('mortise') + service_user('azurevm')
     script += binary(config, 'mortise') + binary(config, 'azurevm') + extract_controller(config['azurevm_sha'])
     script += link('mortise', config['mortise_sha']) + link('azurevm', config['azurevm_sha'])
+    # An incumbent executor installs its own successor. In a mixed rollout
+    # render the units from the verified target bundle on the new VM.
+    if config.get('executor_sha', config['azurevm_sha']) == config['azurevm_sha']:
+        service_unit(files, 'mortise', name=member, extensions=flags)
+        service_unit(files, 'azurevm')
+    else:
+        script += f'''python3 -I - <<'UNITS'
+from pathlib import Path
+source = Path('{ROOT}/active/azurevm/azurevm/systemd')
+for unit in ('mortise', 'azurevm'):
+    template = (source / (unit + '.service.in')).read_text()
+    text = template.format(name={member!r}, extensions={flags!r})
+    (Path('/etc/systemd/system') / (unit + '.service')).write_text(text)
+UNITS
+'''
     script += '''export DEBIAN_FRONTEND=noninteractive
 apt-get -qq update >/dev/null
 apt-get -qq install -y python3-asn1crypto python3-cryptography >/dev/null
@@ -570,7 +602,9 @@ def install_service(config, role, ordinal, run, instance):
     flags = extensions(config, files, role, private_ip(slot), run)
     sha = config[role + '_sha']
     script = service_user(role) + binary(config, role) + link(role, sha)
-    files['opt/tenon/59-blip.rules'] = config['udev']
+    # Earlier templates pin these rules in the bootstrap config. New ones
+    # select the same copy as their storage scripts via the executor bundle.
+    files['opt/tenon/59-blip.rules'] = UDEV.read_text() if 'blipInstall' in config['assets'] else config['udev']
     for name in STORAGE_SCRIPTS:
         files[f'opt/tenon/storage/{name}'] = (STORAGE / name).read_text()
     service_unit(files, role, name=slot, extensions=flags)

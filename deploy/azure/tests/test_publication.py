@@ -1,0 +1,257 @@
+"""Release publication against named in-memory objects and a write-only blob sink."""
+
+from hashlib import sha256
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from azurevm import node
+from tests.test_fleet import cli
+
+
+class PublicationTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(cli.os.environ, CARGO_TARGET_DIR=str(root), AZURE_STORAGE_KEY='ignored'))
+        self.bin = root / 'release'
+        self.bin.mkdir()
+        for name in ('tenon', 'mortise', 'blip'):
+            (self.bin / name).write_bytes(name.encode())
+        self.config = {name + '_sha': sha256(name.encode()).hexdigest() for name in ('tenon', 'mortise')}
+        self.config['azurevm_sha'] = node.bundle()[0]
+        self.args = SimpleNamespace(vault='demo-kv', rg_id='/subscriptions/sub/resourceGroups/demo', dry_run=False,
+                                    timeout=1)
+        self.plane = {'metadata': {'uid': 'plane', 'resourceVersion': '8'},
+                      'spec': {'release': 'old', 'blipCapacity': 0},
+                      'status': {'currentRelease': 'old', 'currentUID': 'old-uid', 'phase': 'Ready'}}
+        self.releases = {}
+        self.uploaded = []
+        self.writes = []
+        self.kube = self.enterContext(patch.object(cli.fabric, 'kubectl', side_effect=self.kubectl))
+        self.enterContext(patch.object(cli, 'az', side_effect=self.az))
+        self.enterContext(patch.object(cli, 'log'))
+        self.build = self.enterContext(patch.object(cli.subprocess, 'run'))
+        self.secret = self.enterContext(patch.object(node, 'secret', side_effect=AssertionError('admin secret read')))
+        self.vault = self.enterContext(patch.object(cli, 'vault_request', side_effect=AssertionError('vault write')))
+        self.install = self.enterContext(patch.object(cli.fleet, 'install'))
+        self.apply = self.enterContext(patch.object(cli.admin, '_kubectl'))
+        self.pools = self.enterContext(patch.object(cli, 'first_pools'))
+        self.current()
+
+    def current(self, name='old', *, blip=False):
+        self.plane['spec'].update(release=name, blipCapacity=4 if blip else 0)
+        self.plane['status'].update(currentRelease=name, currentUID=name + '-uid')
+        if blip:
+            self.config.update(blip_sha=sha256(b'blip').hexdigest(), assets=dict(kernel_sha='1' * 64,
+                               initramfs_sha='2' * 64, **{'cloud-hypervisor_sha': '3' * 64, 'mortise-rootfs_sha': '4' * 64}))
+        release = json.loads(cli.release(self.config, name))
+        release['metadata']['uid'] = name + '-uid'
+        self.releases[name] = release
+        return release['spec']
+
+    def az(self, *cmd, env):
+        self.assertEqual(cmd[:3], ('storage', 'blob', 'upload'))
+        self.assertEqual(cmd[-4:], ('--auth-mode', 'login', '--account-name', 'demokv'))
+        self.assertFalse(any(k.startswith('AZURE_STORAGE_') for k in env))
+        data = Path(cmd[cmd.index('--file') + 1]).read_bytes()
+        name, sha = cmd[cmd.index('-n') + 1].rsplit('-', 1)
+        self.assertEqual(sha, sha256(data).hexdigest())
+        self.uploaded.append(name)
+
+    def kubectl(self, k, verb, *args, objects=None):
+        dry = '--dry-run=server' in args
+        if verb == 'get':
+            kind, name = args[:2]
+            if kind == 'azurecontrolplane':
+                self.assertEqual(name, 'default')
+                return json.dumps(self.plane)
+            if kind == 'controller':
+                self.assertEqual(name, 'azure-blip-health')
+                return json.dumps({'spec': {'settings': {'hosts': {'blip-0': 'fixed'}}}})
+            self.assertEqual(kind, 'componentrelease')
+            return json.dumps(self.releases.get(name))
+        self.writes.append((verb, dry))
+        if verb == 'create':
+            obj, = objects
+            if not dry:
+                name = obj['metadata']['name']
+                self.assertNotIn(name, self.releases)
+                obj['metadata']['uid'] = name + '-uid'
+                self.releases[name] = obj
+        else:
+            self.assertEqual((verb, *args[:2]), ('patch', 'azurecontrolplane', 'default'))
+            change = json.loads(args[args.index('-p') + 1])
+            self.assertEqual(change['metadata']['resourceVersion'], '8')
+            if not dry:
+                name = change['spec']['release']
+                self.plane['spec']['release'] = name
+                self.plane['status'].update(currentRelease=name, currentUID=self.releases[name]['metadata']['uid'])
+
+    def publish(self):
+        cli.rollout(['kubectl', '--kubeconfig', 'operator'], self.args)
+        return self.releases[self.plane['spec']['release']]['spec']
+
+    def test_control_only_ignores_legacy_blip_binary_and_skips_identical_blobs(self):
+        self.releases['old']['spec']['blip'] = '0' * 64
+        (self.bin / 'blip').unlink()
+        self.publish()
+        self.assertEqual(self.build.call_args.args[0][-1], 'build-control')
+        self.assertEqual((self.uploaded, self.writes), ([], []))
+        (self.bin / 'tenon').write_bytes(b'tenon upgrade')
+        spec = self.publish()
+        self.assertNotIn('blip', spec)
+        self.assertEqual(spec['from'], 'old')
+        self.assertEqual(self.uploaded, ['tenon'])
+        self.assertEqual(self.writes, [('create', False), ('patch', False)])
+        self.apply.assert_not_called()
+        self.pools.assert_not_called()
+
+    def test_ordinary_blip_release_keeps_guest_pins_and_no_admin_writes(self):
+        old = self.current(blip=True)
+        (self.bin / 'blip').write_bytes(b'new blip')
+        spec = self.publish()
+        self.assertEqual(self.build.call_args.args[0][-1], 'build')
+        self.assertEqual(spec['assets'], old['assets'])
+        self.assertEqual(self.publish(), spec)
+        self.assertEqual(self.uploaded, ['blip'])
+        self.assertEqual(self.writes, [('create', False), ('patch', False)])
+        self.install.assert_not_called()
+        self.apply.assert_not_called()
+        self.pools.assert_not_called()
+
+    def test_only_install_inputs_changed_reuses_binaries_and_guest_blobs(self):
+        old = self.current(blip=True)
+        old['assets']['blipInstall'] = '0' * 64
+        old['azurevm'] = '1' * 64
+        spec = self.publish()
+        self.assertEqual(spec['assets']['tenonInstall'], node.install_digest('tenon'))
+        self.assertEqual(spec['assets']['blipInstall'], node.install_digest('blip'))
+        self.assertEqual(self.uploaded, ['azurevm'])
+        self.assertEqual(self.writes, [('create', False), ('patch', False)])
+        self.apply.assert_not_called()
+
+    def test_retry_after_controller_failure_reuses_release_and_host_bindings(self):
+        self.current(blip=True)['controllers'] = '0' * 64
+        (self.bin / 'mortise').write_bytes(b'mortise upgrade')
+        self.apply.side_effect = RuntimeError('failed applying controller')
+        with patch.object(cli.fleet, 'install_health') as health:
+            with self.assertRaisesRegex(RuntimeError, 'failed applying'):
+                self.publish()
+            self.assertEqual(self.writes, [('create', False)])
+            self.apply.side_effect = None
+            self.apply.reset_mock()
+            self.publish()
+            health.assert_called_with(Path('operator'), {'blip-0': 'fixed'})
+        self.assertEqual({Path(c.args[-1]).name for c in self.apply.call_args_list}, set(cli.CONTROLLERS))
+        self.assertEqual(self.uploaded, ['mortise'])
+        self.assertEqual(self.writes, [('create', False), ('patch', False)])
+        self.install.assert_not_called()
+        self.pools.assert_not_called()
+
+    def test_conflict_detected_before_any_blob_or_platform_write(self):
+        (self.bin / 'tenon').write_bytes(b'different')
+        self.plane['spec']['release'] = 'other'
+        with self.assertRaisesRegex(RuntimeError, 'already selected'):
+            self.publish()
+        self.assertEqual((self.uploaded, self.writes), ([], []))
+
+    def test_first_control_only_release_always_hands_off_even_with_identical_bits(self):
+        self.current('bootstrap')
+        self.secret.side_effect = None
+        self.secret.return_value = dict(vault=self.args.vault, rg_id=self.args.rg_id)
+        spec = self.publish()
+        self.assertEqual(spec['from'], 'bootstrap')
+        self.assertNotIn('blip', spec)
+        self.assertFalse(self.uploaded)
+        self.pools.assert_called_once()
+        self.install.assert_not_called()
+        self.publish()
+        self.secret.assert_called_once()
+        self.pools.assert_called_once()
+
+    def guest_setup(self):
+        self.current('bootstrap')
+        self.plane['spec']['blipCapacity'] = 4
+        self.secret.side_effect = None
+        self.secret.return_value = dict(vault=self.args.vault, rg_id=self.args.rg_id,
+                                        pools={'blip': {'replicas': 3}}, guest={'tag': None})
+        assets = {'kernel': self.bin / 'tenon', 'initramfs': self.bin / 'blip', 'cloud-hypervisor': self.bin / 'mortise'}
+        self.enterContext(patch.object(cli.fleet, 'assets', return_value=assets))
+
+    def test_first_dry_run_uses_only_server_dry_writes(self):
+        self.guest_setup()
+        self.args.dry_run = True
+        with patch.object(cli, 'guest_images') as images:
+            self.publish()
+            images.assert_not_called()
+        self.assertEqual(self.writes, [('create', True), ('patch', True)])
+        self.assertFalse(self.uploaded)
+        self.install.assert_not_called()
+        self.apply.assert_not_called()
+        self.pools.assert_not_called()
+
+    def test_guest_checkpoint_survives_failed_export_and_failed_fabric_install(self):
+        self.guest_setup()
+        saved = {}
+
+        def vault(config, key, body=None):
+            if body:
+                saved[key] = body
+            return saved.get(key)
+
+        self.vault.side_effect = vault
+        image = 'local/mortise@sha256:' + 'a' * 64
+        with patch.object(cli.fleet, 'image', side_effect=[RuntimeError('interrupted'), image]) as export:
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                self.publish()
+            self.secret.return_value = json.loads(saved['secrets/tenon-config']['value'])
+            self.install.side_effect = RuntimeError('fabric not ready')
+            with self.assertRaisesRegex(RuntimeError, 'fabric not ready'):
+                self.publish()
+            self.secret.return_value = json.loads(saved['secrets/tenon-config']['value'])
+            self.install.side_effect = None
+            spec = self.publish()
+            self.assertEqual(export.call_count, 2)
+        self.assertEqual(spec['assets']['mortise-rootfs_sha'], 'a' * 64)
+        self.assertEqual(self.uploaded, ['kernel', 'initramfs', 'cloud-hypervisor', 'blip'])
+        self.assertEqual(self.writes, [('create', False), ('patch', False)])
+        self.pools.assert_called_once()
+
+    def test_bootstrap_resume_validates_checkpoint_before_upload(self):
+        pending = self.bin / 'pending'
+        config = dict(rg_id=self.args.rg_id, vault=self.args.vault)
+        target = dict(self.config, storage_id=config['rg_id'] + '/providers/Microsoft.Storage/storageAccounts/demokv')
+        pending.write_text(json.dumps({'target': target}))
+        with patch.object(cli, 'ensure_resource'), patch.object(cli.cloud, 'storage_key') as key:
+            cli.artifacts(config, pending)
+            (self.bin / 'tenon').write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'artifacts differ'):
+                cli.artifacts(config, pending)
+            key.assert_not_called()
+        self.assertFalse(self.uploaded)
+
+
+class SettingsTest(unittest.TestCase):
+    def test_literal_settings_types_and_defaults(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'config'
+        admin = str(uuid4())
+        path.write_text(f'EXPECTED_TENANT={uuid4()}\nSUBSCRIPTION={uuid4()}\nADMIN={admin}, {uuid4()}\n'
+                        'RESOURCE_GROUP=demo\nVAULT=demo-kv\nLOCATION=eastus\nCREATE_GROUP=false\n'
+                        'ALLOWED_CIDR=192.0.2.0/24, 198.51.100.1/32\nBLIP_REPLICAS=3\nMON_NAME=ignored\n'
+                        'TENON_MIN_REPLICAS=3\nTENON_MAX_REPLICAS=5\nTENON_OBSERVE_ONLY=true\n'
+                        'GUEST_CMDLINE=--flag=$HOME # not a comment\n')
+        settings = cli.deployment_args(path)
+        args = cli.bootstrap_settings(settings)
+        self.assertEqual(args.admin[0], admin)
+        self.assertFalse(args.create_group)
+        self.assertEqual(args.allowed_cidr, ['192.0.2.0/24', '198.51.100.1/32'])
+        self.assertEqual(args.cells, 3)
+        self.assertTrue(args.fleet['pools']['tenon']['autoscaling']['observeOnly'])
+        self.assertEqual(args.fleet['guest']['cmdline'], '--flag=$HOME # not a comment')
+        for key, value in [('create_group', 'TRUE'), ('foo', 'bar'), ('allowed_cidr', '192.0.2.42/24'), ('cells', '25')]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                cli.bootstrap_settings(settings | {key: value})

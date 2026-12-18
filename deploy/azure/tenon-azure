@@ -109,43 +109,70 @@ def network(config, cidrs):
                 'enableTcpReset': True}} for k, p in ports.items()]})
 
 
-def artifacts(config, skip_build):
+def artifacts(config, pending):
     storage = config['rg_id'] + '/providers/Microsoft.Storage/storageAccounts/' + config['vault'].replace('-', '')
     config['storage_id'] = storage
     ensure_resource(config, storage, cloud.STORAGE, kind='StorageV2', sku={'name': 'Standard_LRS'}, properties={
         'allowBlobPublicAccess': False, 'minimumTlsVersion': 'TLS1_2', 'supportsHttpsTrafficOnly': True})
-    env = dict(os.environ, AZURE_STORAGE_ACCOUNT=storage.split('/')[-1],
+    if pending.exists():
+        # trust() checkpoints only after every blob is committed. Verify the
+        # local inputs before resuming, without rewriting pinned blobs.
+        saved = json.loads(pending.read_text())['target']
+        config.update({name + '_sha': file_digest(path) for name, path in binaries(False).items()})
+        config['azurevm_sha'] = node.bundle()[0]
+        if any(config[key] != saved[key] for key in ('storage_id', 'tenon_sha', 'mortise_sha', 'azurevm_sha')):
+            raise ValueError(f'bootstrap artifacts differ from {pending}')
+        return
+    env = dict(storage_env(), AZURE_STORAGE_ACCOUNT=storage.split('/')[-1],
                AZURE_STORAGE_KEY=cloud.storage_key(config), AZURE_STORAGE_AUTH_MODE='key')
-    for key in ('AZURE_STORAGE_CONNECTION_STRING', 'AZURE_STORAGE_SAS_TOKEN', 'AZURE_STORAGE_SERVICE_ENDPOINT'):
-        env.pop(key, None)
     az('storage', 'container', 'create', '-n', 'binaries', env=env)
+    upload = upload_artifacts(config, None, binaries(False), env)
+    upload()
 
-    return upload_artifacts(config, skip_build, None, env, bootstrap=True)
+
+def storage_env():
+    return {k: v for k, v in os.environ.items() if not k.startswith('AZURE_STORAGE_')}
 
 
-def upload_artifacts(config, skip_build, assets, env, *options, dry_run=False, bootstrap=False):
-    def upload(name, binary):
-        with binary.open('rb') as f:
-            digest = hashlib.file_digest(f, 'sha256').hexdigest()
-        if dry_run:
-            log(f'Would upload {name} ({digest[:12]})')
-            return digest
-        log(f'Uploading {name} ({digest[:12]})')
-        az('storage', 'blob', 'upload', '-c', 'binaries', '-n', name + '-' + digest, '--file', str(binary),
-           '--overwrite', 'true', '--no-progress', *options, env=env)
-        return digest
+def file_digest(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
 
-    for name in (('tenon', 'mortise') if bootstrap else ('tenon', 'mortise', 'blip')):
-        if not skip_build:
-            subprocess.run(['cargo', 'build', '--locked', '--release'], cwd=REPO / name, check=True)
-        config[name + '_sha'] = upload(name, REPO / name / 'target' / 'release' / name)
-    if assets:
-        config['assets'] = {name + '_sha': upload(name, path) for name, path in assets.items()}
-    with tempfile.NamedTemporaryFile() as f:
-        f.write(node.bundle()[1])
-        f.flush()
-        config['azurevm_sha'] = upload('azurevm', Path(f.name))
-    return upload
+
+def binaries(blip):
+    target = REPO / (os.environ.get('CARGO_TARGET_DIR') or 'target') / 'release'
+    names = ('tenon', 'mortise', 'blip') if blip else ('tenon', 'mortise')
+    return {name: target / name for name in names}
+
+
+def upload_blob(name, sha, path, env, *options):
+    log(f'Uploading {name} ({sha[:12]})')
+    az('storage', 'blob', 'upload', '-c', 'binaries', '-n', name + '-' + sha, '--file', str(path),
+       '--overwrite', 'true', '--no-progress', *options, env=env)
+
+
+def upload_artifacts(config, previous, files, env, *options, dry_run=False):
+    """Prepare uploads; commit them only after checking the immutable release."""
+    if previous is not None:
+        subprocess.run(['make', '-C', HERE, 'build' if 'blip' in files else 'build-control'], check=True)
+    digests = {name: file_digest(path) for name, path in files.items()}
+    digests['azurevm'], bundle = node.bundle()
+    config.update({name + '_sha': sha for name, sha in digests.items()})
+    changed = {name: sha for name, sha in digests.items() if not previous or previous.get(name) != sha}
+
+    def upload():
+        for name, sha in changed.items():
+            if dry_run:
+                log(f'Would upload {name} ({sha[:12]})')
+            elif name == 'azurevm':
+                with tempfile.NamedTemporaryFile() as f:
+                    f.write(bundle)
+                    f.flush()
+                    upload_blob(name, sha, Path(f.name), env, *options)
+            else:
+                upload_blob(name, sha, files[name], env, *options)
+
+    return upload if changed else None
 
 
 def guest_images(config, crane, upload):
@@ -246,8 +273,11 @@ def trust(config, pending):
         config['bootstrap_ca'] = (Path(temp) / 'ca.crt').read_text()
         boot = [(Path(temp) / name).read_text() for name in ('boot.crt', 'boot.key')]
     pending.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with pending.open('x') as f:
+    # Never expose a partial credential file or overwrite another bootstrap.
+    with tempfile.NamedTemporaryFile('w', dir=pending.parent) as f:
         json.dump(dict(target=target, trust={k: v for k, v in config.items() if k not in target}, bootstrap=boot), f)
+        f.flush()
+        os.link(f.name, pending)
     return boot
 
 
@@ -273,16 +303,15 @@ CONTROLLERS = ('capacity.yaml', 'rollout.yaml')
 
 def release(config, name, **extra):
     artifacts = {c: config[c + '_sha'] for c in ('tenon', 'mortise', 'azurevm', 'blip') if c + '_sha' in config}
-    if config.get('assets'):
-        # Host unit and worker identity changes require new Blip instances,
-        # independently of changes to the Blip binary or guest images.
-        unit = (HERE / 'azurevm/systemd/blip.service.in').read_bytes()
-        artifacts['assets'] = dict(config['assets'], unit_sha=hashlib.sha256(unit).hexdigest(),
-                                   workerIdentity='uri')
+    # Mortise already pins the complete, self-hashed executor. Other roles
+    # need separate install inputs without changing executable SHA-256s.
+    assets = dict(config.get('assets') or {})
     controllers = hashlib.sha256(b''.join((HERE / 'manifests' / f).read_bytes() for f in CONTROLLERS))
-    if config.get('assets'):
+    if assets:
+        assets.update(blipInstall=node.install_digest('blip'), workerIdentity='uri')
         controllers.update(fabric.compact(fleet.health_controller({})).encode())
-    return resource('ComponentRelease', name, controllers=controllers.hexdigest(), **artifacts, **extra)
+    assets['tenonInstall'] = node.install_digest('tenon')
+    return resource('ComponentRelease', name, assets=assets, controllers=controllers.hexdigest(), **artifacts, **extra)
 
 
 def rollout_api(config, apply):
@@ -349,7 +378,7 @@ def up(args, account):
     if not args.pending.exists() and cloud.arm('GET', seed, cloud.COMPUTE):
         raise ValueError('seed already exists; resume with the original pending bootstrap state')
     with ThreadPoolExecutor(2) as pool:
-        binaries = pool.submit(artifacts, config, args.skip_build)
+        binaries = pool.submit(artifacts, config, args.pending)
         network(config, args.allowed_cidr)
         binaries.result()
     if not args.defer_grants:
@@ -451,6 +480,77 @@ def first_pools(k, get, config, old):
                revision=old['metadata']['uid'], template=template)
 
 
+def release_inputs(args, plane, previous):
+    if plane['status']['currentRelease'] == 'bootstrap':
+        if plane['status']['phase'] != 'Ready' or plane['status'].get('targetRelease'):
+            raise RuntimeError('bootstrap control plane is not Ready')
+        config = node.secret({'vault': args.vault}, 'config')
+        if config['rg_id'].lower() != args.rg_id.lower() or config['vault'] != args.vault:
+            raise RuntimeError('bootstrap config does not match deployment')
+        return config
+
+    # Older publishers included an unused Blip binary on control-only
+    # deployments. The immutable network capacity identifies the fleet.
+    assets = dict(previous.get('assets') or {})
+    assets.pop('tenonInstall', None)
+    assets.pop('unit_sha', None)
+    if not plane['spec'].get('blipCapacity', assets):
+        return {}
+    if not assets:
+        raise RuntimeError('missing current Blip guest assets')
+    return {'assets': assets}
+
+
+def prepare_guests(config, env, options, dry_run):
+    """First release only. Checkpoint blobs before publishing the fabric that references them."""
+    guest = config['guest']
+    if config.get('assets') and config.get('execution_image'):
+        return
+    subprocess.run(['make', '-C', HERE, 'guest-assets'], check=True)
+    paths = fleet.assets(guest_paths(config['pools']['blip']['replicas'], guest['tag']))
+    assets = config.setdefault('assets', {})
+
+    def upload(name, path):
+        sha = file_digest(path)
+        if dry_run:
+            log(f'Would upload {name} ({sha[:12]})')
+        else:
+            upload_blob(name, sha, path, env, *options)
+        return sha
+
+    for name, path in paths.items():
+        key = name + '_sha'
+        # An interrupted export must not replace a previously committed pin,
+        # even if the same sources produce a different archive on retry.
+        if key not in assets:
+            assets[key] = upload(name, path)
+            if not dry_run:
+                vault_request(config, 'secrets/tenon-config', {'value': json.dumps(config)})
+    if dry_run:
+        return
+    if 'base' in guest and not vault_request(config, 'secrets/tenon-base'):
+        subprocess.run([REPO / 'blip/deploy/agent/build.sh', guest['base']], check=True)
+    guest_images(config, paths.get('crane'), upload)
+    vault_request(config, 'secrets/tenon-config', {'value': json.dumps(config)})
+
+
+def prepare_platform(k, get, config, old, spec, initial):
+    changed = old['spec'].get('controllers') != spec['controllers']
+    if not initial and not changed:
+        return
+    kube = Path(k[k.index('--kubeconfig') + 1])
+    if changed:
+        if not initial and config.get('assets'):
+            health = get('controller', 'azure-blip-health')
+            fleet.install_health(kube, health['spec']['settings']['hosts'])
+        for filename in CONTROLLERS:
+            admin._kubectl(kube, 'apply', '--validate=false', '-f', str(HERE / 'manifests' / filename))
+    if initial:
+        if 'guest' in config:
+            fleet.install(config, kube)
+        first_pools(k, get, config, old)
+
+
 def rollout(k, args):
     # Point reads only: the release role doesn't need list/watch on platform resources.
     def get(kind, name):
@@ -483,27 +583,13 @@ def rollout(k, args):
         if not args.dry_run:
             wait_release(plane, start['metadata']['uid'], active, args.timeout)
         return
-    config = {'assets': old['spec'].get('assets')}
-    assets = None
-    if initial:
-        config = node.secret({'vault': args.vault}, 'config')
-        if config['rg_id'].lower() != args.rg_id.lower() or config['vault'] != args.vault:
-            raise RuntimeError('bootstrap config does not match deployment')
-        if 'guest' in config and not config.get('assets'):
-            subprocess.run(['make', '-C', HERE, 'guest-assets'], check=True)
-            assets = fleet.assets(argparse.Namespace(blip_replicas=config['pools']['blip']['replicas'],
-                guest_kernel=HERE / '.local/kernel/vmlinuz', guest_initramfs=REPO / 'blip/shim/target/guest.cpio',
-                cloud_hypervisor=HERE / '.local/cloud-hypervisor', crane=None, mortise_image=config['guest']['tag']))
-    env = {key: value for key, value in os.environ.items() if not key.startswith('AZURE_STORAGE_')}
-    upload = upload_artifacts(config, True, assets, env, '--auth-mode', 'login', '--account-name',
-                              args.vault.replace('-', ''), dry_run=args.dry_run)
-    if assets and not args.dry_run:
-        if 'base' in config['guest']:
-            subprocess.run([REPO / 'blip/deploy/agent/build.sh', config['guest']['base']], check=True)
-        guest_images(config, assets.get('crane'), upload)
-        # The kernel archive and image exports are not reproducible. A retry
-        # before selection must use the same hashes as the fabric projections.
-        vault_request(config, 'secrets/tenon-config', {'value': json.dumps(config)})
+    config = release_inputs(args, start, old['spec'])
+    blip = 'guest' in config or 'assets' in config
+    env = storage_env()
+    options = ('--auth-mode', 'login', '--account-name', args.vault.replace('-', ''))
+    upload = upload_artifacts(config, old['spec'], binaries(blip), env, *options, dry_run=args.dry_run)
+    if 'guest' in config:
+        prepare_guests(config, env, options, args.dry_run)
     candidate = json.loads(release(config, '', **{'from': current}))
     spec = candidate['spec']
     # Include the compatibility edge: the same bits may be rolled back to from a different source.
@@ -523,26 +609,20 @@ def rollout(k, args):
             raise RuntimeError('control plane is not Ready; check its status before releasing')
         existing_release = get('componentrelease', name)
         if existing_release:
-            if existing_release['spec'] != spec or existing_release['metadata'].get('deletionTimestamp'):
+            meta = existing_release['metadata']
+            if (existing_release['spec'] != spec or meta.get('deletionTimestamp')
+                    or start['status'].get('targetUID') not in (None, meta['uid'])):
                 raise RuntimeError(f'conflicting immutable release {name}')
         elif active != current:
             raise RuntimeError(f'missing selected release {name}')
         else:
+            if upload:
+                upload()
             log(f'Publishing {name} compatible from {current}')
             fabric.kubectl(k, 'create', *dry, objects=[candidate])
     if active == current and name != current:
         if not args.dry_run:
-            kube = Path(k[k.index('--kubeconfig') + 1]) if initial or old['spec'].get('controllers') != spec['controllers'] else None
-            if old['spec'].get('controllers') != spec['controllers']:
-                if not initial and spec.get('assets'):
-                    health = get('controller', 'azure-blip-health')
-                    fleet.install_health(kube, health['spec']['settings']['hosts'])
-                for filename in CONTROLLERS:
-                    admin._kubectl(kube, 'apply', '--validate=false', '-f', str(HERE / 'manifests' / filename))
-            if initial:
-                if 'guest' in config:
-                    fleet.install(config, kube)
-                first_pools(k, get, config, old)
+            prepare_platform(k, get, config, old, spec, initial)
         # Re-read after uploads, then fence the patch against a concurrent rollout or pause.
         latest = plane()
         if (latest['metadata']['uid'] != start['metadata']['uid'] or latest['spec']['release'] != current
@@ -623,9 +703,8 @@ def recover_operation(k, args):
     with tempfile.NamedTemporaryFile() as f:
         f.write(bundle)
         f.flush()
-        env = {k: v for k, v in os.environ.items() if not k.startswith('AZURE_STORAGE_')}
-        az('storage', 'blob', 'upload', '--account-name', args.vault.replace('-', ''), '--auth-mode', 'login',
-           '-c', 'binaries', '-n', 'azurevm-' + sha, '--file', f.name, '--overwrite', 'true', '--no-progress', env=env)
+        upload_blob('azurevm', sha, Path(f.name), storage_env(), '--auth-mode', 'login', '--account-name',
+                    args.vault.replace('-', ''))
     if checked() != start:
         raise ValueError('control plane changed during recovery')
     if not re.fullmatch(r'[a-z0-9-]+', release_name):
@@ -695,26 +774,67 @@ def down(args):
 
 
 def deployment_args(path):
-    settings = deployment_settings(path)
-    flags = []
-    for key, value in settings.items():
-        if key in ('MON_RG', 'MON_NAME'):
-            continue  # Used only by monitoring/setup.py.
-        option = '--' + key.lower().replace('_', '-')
-        if key in ('CREATE_GROUP', 'DEFER_GRANTS', 'TENON_OBSERVE_ONLY', 'MORTISE_OBSERVE_ONLY', 'BLIP_OBSERVE_ONLY'):
-            if value not in ('true', 'false'):
-                raise ValueError(f'{path}: {key} must be true or false')
-            if value == 'true':
-                flags.append(option)
-        elif key in ('ALLOWED_CIDR', 'ADMIN'):
-            flags.extend(f'{option}={item.strip()}' for item in value.split(','))
-        else:
-            flags.append(f'{option}={value}')
-    if int(settings.get('BLIP_REPLICAS', 0)):
-        flags.extend([f'--guest-kernel={HERE}/.local/kernel/vmlinuz',
-                      f'--guest-initramfs={REPO}/blip/shim/target/guest.cpio',
-                      f'--cloud-hypervisor={HERE}/.local/cloud-hypervisor'])
-    return flags
+    return {k.lower(): v for k, v in deployment_settings(path).items() if k not in ('MON_RG', 'MON_NAME')}
+
+
+def guest_paths(replicas, tag):
+    local = HERE / '.local'
+    return argparse.Namespace(blip_replicas=replicas, mortise_image=tag, crane=None,
+                              guest_kernel=local / 'kernel/vmlinuz', guest_initramfs=local / 'guest.cpio',
+                              cloud_hypervisor=local / 'cloud-hypervisor')
+
+
+def bootstrap_settings(settings):
+    """Bind literal settings to the field types and defaults declared by fleet."""
+    fields = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    fields.add_argument('--subscription')
+    fields.add_argument('--expected-tenant')
+    fields.add_argument('--vault')
+    fields.add_argument('-g', '--resource-group')
+    fields.add_argument('--location')
+    fields.add_argument('--node-size', default='Standard_D4ds_v6')
+    fields.add_argument('--groups', type=int, default=24)
+    fields.add_argument('--cells', type=int)
+    fields.add_argument('--monitoring', type=Path)
+    fields.add_argument('--allowed-cidr', action='append')
+    fields.add_argument('--admin', action='append', default=[])
+    fields.add_argument('--defer-grants', action='store_true')
+    fields.add_argument('--create-group', action='store_true')
+    fleet.arguments(fields)
+    if isinstance(settings, dict):
+        for key in ('subscription', 'expected_tenant', 'resource_group', 'vault', 'location', 'allowed_cidr'):
+            if key not in settings:
+                raise ValueError(f'{key.upper()} is required')
+        defaults = vars(fields.parse_args(()))
+        values = {}
+        for key, value in settings.items():
+            if key not in defaults:
+                raise ValueError('unknown bootstrap setting: ' + key.upper())
+            if key in ('allowed_cidr', 'admin'):
+                value = [item.strip() for item in value.split(',')]
+            elif defaults[key] is False:
+                if value not in ('true', 'false'):
+                    raise ValueError(f'{key.upper()} must be true or false')
+                value = value == 'true'
+            values[key] = value
+        # argparse applies declared types to string defaults. No setting is
+        # reinterpreted as a command-line option, including values like --help.
+        fields.set_defaults(**values)
+        args = fields.parse_args(())
+        if args.blip_replicas:
+            vars(args).update(vars(guest_paths(args.blip_replicas, args.mortise_image)))
+    else:
+        # Compatibility with callers of the fleet argument interface.
+        args = fields.parse_args(settings)
+    args.allowed_cidr = [str(ipaddress.IPv4Network(cidr)) for cidr in args.allowed_cidr]
+    args.admin = [str(uuid.UUID(oid)) for oid in args.admin]
+    args.fleet = fleet.configure(args)
+    if args.cells is None:
+        args.cells = 3 if args.blip_replicas else 1
+    if not 1 <= args.cells <= min(args.groups, 256) or args.groups >= 2**24:
+        raise ValueError('expected 1..256 cells and at least that many groups (< 2^24)')
+    args.command = 'bootstrap'
+    return args
 
 
 def deploy(args, account):
@@ -738,17 +858,16 @@ def deploy(args, account):
             print(admin.kubeconfig(args.vault))
             return
 
-    # A pending bootstrap pins the exact binary and guest digests. Never rebuild over them.
+    # A pending bootstrap pins the exact binary and executor digests.
     if not args.pending.exists():
         subprocess.run(['make', '-C', HERE, 'build-control'], check=True, stdout=sys.stderr)
     up(args, account)
 
 
-def main():
+def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     automatic = commands.add_parser('bootstrap', help='prepare and bootstrap or reconnect using the repo-root .deploy.env')
-    automatic.add_argument('--config', type=Path, default=REPO / '.deploy.env')
     ship = commands.add_parser('release', help='build, publish and roll out a compatible release')
     ship.add_argument('--timeout', type=timeout_seconds, default='45m')
     ship.add_argument('--dry-run', action='store_true', help='build and validate Tenon writes without uploading or activating')
@@ -756,23 +875,9 @@ def main():
     ship.add_argument('--expected-executor', type=node.digest, help='installed executor SHA-256 for recovery')
     grant_release_cmd = commands.add_parser('grant-release', help='grant a trusted managed identity release and client CA signing access')
     grant_release_cmd.add_argument('--principal', type=uuid.UUID, required=True, help='managed identity principal object ID')
-    for command in (ship, grant_release_cmd):
+    for command in (automatic, ship, grant_release_cmd):
         command.add_argument('--config', type=Path, default=REPO / '.deploy.env')
-    create = argparse.ArgumentParser(prog='bootstrap configuration', allow_abbrev=False)
-    create.set_defaults(command='bootstrap', skip_build=True)
-    create.add_argument('--expected-tenant', type=uuid.UUID, help='require this Azure tenant ID before bootstrap')
-    create.add_argument('--create-group', action='store_true', help='create a dedicated deployment-tagged group or resume it')
-    create.add_argument('--location', required=True, help='Azure region with three availability zones')
-    create.add_argument('--allowed-cidr', type=lambda x: str(ipaddress.IPv4Network(x)), action='append',
-                        required=True, help='source for the public API; repeat for other networks')
-    create.add_argument('--node-size', default='Standard_D4ds_v6')
-    create.add_argument('--groups', type=int, default=24)
-    create.add_argument('--cells', type=int, help='default: 3 with Blip, 1 otherwise')
-    create.add_argument('--admin', type=uuid.UUID, action='append', default=[], help='additional Entra object ID')
-    create.add_argument('--defer-grants', action='store_true', help='use a preconfigured vault and assign Azure roles externally')
-    fleet.arguments(create)
     kube = commands.add_parser('kubeconfig', help='write a fresh one-hour admin kubeconfig and print its path')
-    create.add_argument('--monitoring', type=Path, help='monitoring settings JSON')
     tenant = commands.add_parser('tenant', help='manage tenant access').add_subparsers(dest='action', required=True)
     add = tenant.add_parser('add', help='enroll an Entra directory or Kubernetes front proxy')
     add.add_argument('--kubeconfig', type=Path, help='target Kubernetes cluster admin kubeconfig')
@@ -792,60 +897,54 @@ def main():
     destroy.add_argument('--yes', action='store_true', required=True)
     destroy.add_argument('--delete-empty-group', action='store_true', help='also delete the matching tagged group once empty')
     destroy.add_argument('--defer-grants', action='store_true', help='remove Azure roles externally')
-    for command in (create, destroy, kube, add, grant, revoke):
+    for command in (destroy, kube, add, grant, revoke):
         command.add_argument('--vault', required=True, help='Key Vault name identifying this deployment')
         command.add_argument('--subscription', help='Azure subscription (defaults to current)')
-    for command in (create, destroy):
-        command.add_argument('--resource-group', '-g', required=True)
+    destroy.add_argument('--resource-group', '-g', required=True)
     args = parser.parse_args()
     if args.command == 'bootstrap':
-        args = create.parse_args(deployment_args(args.config))
-    if args.command in ('release', 'grant-release'):
-        settings = deployment_settings(args.config)
-        args.expected_tenant = settings['EXPECTED_TENANT']
-        args.subscription = settings['SUBSCRIPTION']
-        args.resource_group = settings.get('RESOURCE_GROUP', '')
-        args.vault = settings.get('VAULT', '')
-        if not re.fullmatch(r'[\w.()-]{1,90}', args.resource_group):
-            parser.error('expected RESOURCE_GROUP in the deployment config')
+        args = bootstrap_settings(deployment_args(args.config))
+    elif args.command in ('release', 'grant-release'):
+        settings = deployment_args(args.config)
+        args.expected_tenant = settings['expected_tenant']
+        args.subscription = settings['subscription']
+        args.resource_group = settings.get('resource_group', '')
+        args.vault = settings.get('vault', '')
+    if hasattr(args, 'resource_group') and not re.fullmatch(r'[\w.()-]{1,90}', args.resource_group):
+        parser.error('expected a resource group name')
     if args.command == 'down' and args.delete_empty_group and not args.subscription:
         parser.error('--delete-empty-group requires --subscription')
     if not re.fullmatch(r'[a-z][a-z0-9-]{1,22}[a-z0-9]', args.vault) or '--' in args.vault:
         parser.error('expected a lowercase Key Vault name')
-    if args.command == 'bootstrap':
-        if args.create_group and not (args.subscription and args.expected_tenant):
-            parser.error('--create-group requires --subscription and --expected-tenant')
-        args.fleet = fleet.configure(args)
-        if args.cells is None:
-            args.cells = 3 if args.blip_replicas else 1
-        if not 1 <= args.cells <= min(args.groups, 256) or args.groups >= 2**24:
-            parser.error('expected 1..256 cells and at least that many groups (< 2^24)')
-        args.admin = [str(oid) for oid in args.admin]
+    if args.command == 'release' and (args.operation or args.expected_executor):
+        if not args.operation or not args.expected_executor or args.dry_run:
+            parser.error('recovery requires --recover-operation and --expected-executor, without --dry-run')
+    return args
+
+
+def main():
+    args = parse_args()
 
     account = ['az', 'account', 'show', '--only-show-errors', '-o', 'json']
     if args.subscription:
         account += ['--subscription', args.subscription]
     account = json.loads(subprocess.check_output(account))
-    if getattr(args, 'expected_tenant', None) and account.get('tenantId', '').lower() != str(args.expected_tenant):
-        raise ValueError('subscription is not in the expected Azure tenant')
-    cloud.CLI = account['id']
-    if args.command in ('release', 'grant-release'):
-        if cloud.CLI.lower() != args.subscription:
+    if getattr(args, 'expected_tenant', None):
+        if account.get('tenantId', '').lower() != args.expected_tenant:
+            raise ValueError('subscription is not in the expected Azure tenant')
+        if account['id'].lower() != args.subscription:
             raise ValueError('unexpected Azure subscription')
+    cloud.CLI = account['id']
+    if hasattr(args, 'resource_group'):
         args.rg_id = f'/subscriptions/{cloud.CLI}/resourceGroups/{args.resource_group}'
-        if args.command == 'grant-release':
-            return grant_release(args)
-        if args.operation or args.expected_executor:
-            if not args.operation or not args.expected_executor or args.dry_run:
-                parser.error('recovery requires --recover-operation and --expected-executor, without --dry-run')
-            with admin._operator(args.vault) as (k, _):
-                return recover_operation([*k, '--request-timeout=30s'], args)
-        subprocess.run(['make', '-C', HERE, 'build'], check=True)
+    if args.command == 'grant-release':
+        return grant_release(args)
+    if args.command == 'release':
+        action = recover_operation if args.operation else rollout
         with admin._operator(args.vault) as (k, _):
-            return rollout([*k, '--request-timeout=30s'], args)
+            return action([*k, '--request-timeout=30s'], args)
     if args.command in ('bootstrap', 'down'):
         os.umask(0o077)
-        args.rg_id = f'/subscriptions/{cloud.CLI}/resourceGroups/{args.resource_group}'
         args.pending = Path.home() / '.local/state/tenon-azure' / (args.vault + '.pending')
         if args.command == 'bootstrap':
             deploy(args, account)

@@ -1,6 +1,12 @@
 """Exercise ARM provisioning and interruption recovery without Azure credentials."""
 
 from copy import deepcopy
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +24,57 @@ TAGS = {'tenon-deploy': 'cluster', 'tenon-uid': 'node-uid'}
 VM = COMPUTE + 'virtualMachines/tenon-0'
 NIC = NETWORK + 'networkInterfaces/tenon-0-nic'
 DISK = COMPUTE + 'disks/tenon-0-osdisk'
+
+
+class InstallerTest(unittest.TestCase):
+    def test_incumbent_uses_successor_units_when_installing_new_executor(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        units = directory / 'systemd'
+        units.mkdir()
+        (directory / 'active').mkdir()
+        config = dict(executor_sha='0' * 64, azurevm_sha='1' * 64, mortise_sha='2' * 64)
+        target = directory / 'releases' / config['azurevm_sha'] / 'controller/azurevm/systemd'
+        target.mkdir(parents=True)
+        (target / 'mortise.service.in').write_text('successor {name}{extensions}')
+        (target / 'azurevm.service.in').write_text('new executor')
+        files = {}
+        with patch.object(node, 'ROOT', str(directory)), patch.object(node, 'service_client'), \
+                patch.object(node, 'service_user', return_value=''), patch.object(node, 'binary', return_value=''):
+            script = node.replica(config, 'mortise-1', 'mortise-1', files, None, 'instance')
+        self.assertFalse(any(name.startswith('etc/systemd/') for name in files))
+        script = script.replace('/etc/systemd/system', str(units))
+        subprocess.run(['bash', '-e'], input='apt-get() { :; }\n' + script, text=True, check=True)
+        self.assertEqual((units / 'mortise.service').read_text(), 'successor mortise-1')
+        self.assertEqual((units / 'azurevm.service').read_text(), 'new executor')
+
+    def test_role_inputs_are_the_files_shipped_in_the_self_hashed_bundle(self):
+        sha, data = node.bundle()
+        self.assertEqual(sha, sha256(data).hexdigest())
+        roles = ('tenon', 'mortise', 'blip')
+        expected = {role: node.install_digest(role) for role in roles}
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with tarfile.open(fileobj=BytesIO(data)) as bundle:
+            bundle.extractall(directory, filter='data')
+        root = directory / 'azurevm'
+        storage = root / 'storage'
+        self.enterContext(patch.multiple(node, HERE=root, STORAGE=storage, UDEV=storage / '59-blip.rules'))
+        self.assertEqual(node.bundle(), (sha, data))
+        for role, files in {
+            'tenon': ('systemd/tenon-node.service.in', 'systemd/tenon-coordinator.service.in'),
+            'mortise': ('systemd/mortise.service.in', 'systemd/azurevm.service.in'),
+            'blip': ('systemd/blip.service.in', 'storage/host.sh', 'storage/check.sh', 'storage/59-blip.rules'),
+        }.items():
+            for name in files:
+                with self.subTest(name=name):
+                    path = root / name
+                    original = path.read_bytes()
+                    path.write_bytes(original + b'\n# changed\n')
+                    self.assertNotEqual(node.bundle()[0], sha)
+                    self.assertEqual([r for r in roles if node.install_digest(r) != expected[r]], [role])
+                    path.write_bytes(original)
+        (root / 'controller.py').write_text('# executor only')
+        self.assertNotEqual(node.bundle()[0], sha)
+        self.assertEqual({r: node.install_digest(r) for r in roles}, expected)
 
 
 class ProvisionTest(unittest.TestCase):
