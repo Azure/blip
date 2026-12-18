@@ -2247,23 +2247,7 @@ pub fn now_rfc3339() -> String {
 }
 
 pub(crate) fn rfc3339(secs: u64) -> String {
-    let (y, m, d) = civil_from_days((secs / 86400) as i64);
-    let rem = secs % 86400;
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, (rem / 60) % 60, rem % 60)
-}
-
-/// Days since 1970-01-01 -> (year, month, day), Howard Hinnant's civil_from_days.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    (y + i64::from(m <= 2), m as u32, d as u32)
+    tenon_client::rfc3339(secs as i64)
 }
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);

@@ -80,6 +80,16 @@ fn es(o: &Oidc, k: &Keys, c: Value) -> Result<Identity, String> {
 }
 
 #[test]
+fn jwt_base64_requires_canonical_unpadded_url_encoding() {
+    assert_eq!(enc(&[0xfb, 0xff]), "-_8");
+    assert_eq!(b64("-_8").unwrap(), [0xfb, 0xff]);
+    // Standard alphabet, padding, whitespace, impossible length and nonzero spare bits.
+    for s in ["+/8", "-_8=", "AA==", "AA\n", "A", "AB", "-_9"] {
+        assert!(b64(s).is_none(), "{s:?}");
+    }
+}
+
+#[test]
 fn ca_files_and_store_are_validated() {
     let path = std::env::temp_dir().join(format!("tenon-authn-{}.pem", std::process::id()));
     std::fs::write(&path, "").unwrap();

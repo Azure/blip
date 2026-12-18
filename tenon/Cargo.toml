@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64 = "0.22"
 bincode = { version = "2", default-features = false, features = ["std", "serde"] }
 bytes = { workspace = true, features = ["serde"] }
 ciborium.workspace = true

@@ -1302,6 +1302,7 @@ dependencies = [
 name = "tenon"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bincode",
  "bytes",
  "ciborium",

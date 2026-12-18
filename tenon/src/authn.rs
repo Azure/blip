@@ -1,6 +1,7 @@
 //! Platform and tenant client certificates, OIDC bearer tokens and front-proxy request headers.
 
 use crate::api::Identity;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper::HeaderMap;
 use ring::signature::{self, RsaPublicKeyComponents, UnparsedPublicKey};
 use rustls::RootCertStore;
@@ -443,37 +444,11 @@ pub fn authenticate(
 }
 
 pub(crate) fn enc(b: &[u8]) -> String {
-    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut s = String::new();
-    for c in b.chunks(3) {
-        let n = c.iter().enumerate().fold(0u32, |n, (i, &x)| n | (x as u32) << (16 - 8 * i));
-        for i in 0..=c.len() {
-            s.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
-        }
-    }
-    s
+    URL_SAFE_NO_PAD.encode(b)
 }
 
 pub(crate) fn b64(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let (mut acc, mut bits) = (0u32, 0);
-    for c in s.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'-' => 62,
-            b'_' => 63,
-            _ => return None,
-        };
-        acc = (acc << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    (bits < 6 && acc & ((1 << bits) - 1) == 0).then_some(out)
+    URL_SAFE_NO_PAD.decode(s).ok()
 }
 
 /// Apply the same URL checks to configured endpoints and discovered JWKS URIs.
