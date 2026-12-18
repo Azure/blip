@@ -397,8 +397,6 @@ def cluster_connection(config):
 
 
 def up(args, account):
-    for role, pool in args.fleet['pools'].items():
-        node.local_size(pool['size'], args.blip_storage if role == 'blip' else 0)
     caller = admin.caller_oid()
     config = dict(rg_id=args.rg_id, vault=args.vault, location=args.location, defer_grants=args.defer_grants,
                   vault_id=args.rg_id + '/providers/Microsoft.KeyVault/vaults/' + args.vault,

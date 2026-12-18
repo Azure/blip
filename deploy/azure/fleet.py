@@ -13,7 +13,7 @@ import tempfile
 import time
 
 import admin
-from azurevm import node, operations
+from azurevm import node
 from azurevm.node import SLOT_LIMIT
 from blip.deploy import fabric, sandboxes
 from deployment_config import flag
@@ -28,6 +28,7 @@ def configure(settings, node_size):
     pools = {}
     blip = int(settings.pop('blip_replicas', 0))
     capacity = int(settings.pop('blip_capacity', blip))
+    storage = int(settings.pop('blip_storage', 40))
     if blip and blip < 3:
         raise ValueError('striped images require at least three active Blip hosts')
     if not blip <= capacity < SLOT_LIMIT or (not blip and capacity):
@@ -39,8 +40,6 @@ def configure(settings, node_size):
         minimum = 0 if role == 'blip' else 3
         if not minimum <= replicas <= limit:
             raise ValueError(f'{role.upper()}_REPLICAS must be in {minimum}..{limit}')
-        if not operations.valid_size(size):
-            raise ValueError(f'invalid {role} VM size')
         spec = dict(replicas=replicas, size=size, osDisk=node.LOCAL, zones=['1', '2', '3'])
         observe = flag(settings, role + '_observe_only')
         if observe or any(role + suffix in settings for suffix in ('_min_replicas', '_max_replicas', '_target_utilization')):
@@ -53,8 +52,8 @@ def configure(settings, node_size):
                 raise ValueError(f'{role.upper()}_TARGET_UTILIZATION must be in 0.1..0.95')
             spec['autoscaling'] = dict(minReplicas=low, maxReplicas=high, observeOnly=observe, targetUtilization=target)
         if replicas:
+            node.local_size(size, storage if role == 'blip' else 0)
             pools[role] = spec
-    storage = int(settings.pop('blip_storage', 40))
     if not blip:
         return dict(pools=pools)
     capacity += 1

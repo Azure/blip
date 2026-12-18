@@ -174,6 +174,16 @@ class FleetTest(unittest.TestCase):
             build.assert_not_called()
             self.assertEqual(up.call_count, 2)
 
+    def test_bootstrap_sizes_local_disks_before_provisioning(self):
+        settings = dict(blip_replicas=3, blip_size='Standard_D4ds_v6')
+        with self.assertRaisesRegex(ValueError, '189 GiB'):
+            self.parse(**settings, blip_storage=189)
+        args = self.parse(**settings, blip_storage=188)
+        with patch.object(admin, 'caller_oid', return_value='operator'), patch.object(cli, 'vault', return_value=True) as vault:
+            with self.assertRaisesRegex(ValueError, 'already bootstrapped'):
+                cli.up(args, {})
+        self.assertEqual(vault.call_args.args[0]['storage_gib'], 188)
+
     def parse(self, **settings):
         config = dict(location='eastus', vault='demo', resource_group='rg', allowed_cidr='192.0.2.23/32',
                       subscription='sub', expected_tenant='tenant')
