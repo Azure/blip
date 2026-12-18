@@ -10,6 +10,23 @@ Blip provides a Kubernetes-native platform for running workloads in isolated vir
 
 For [Azure deployment](deploy/azure/README.md#deploy-from-the-repo-root), configure `.deploy.env`, run `make bootstrap` once, then `make release` for the first and subsequent releases.
 
+## From a Sandbox to a VM
+
+The [getting started guide](docs/getting-started.md) and [API reference](docs/api/README.md)
+use the name **Joinery** for the platform. Follow a single `Sandbox` through the code:
+
+1. `kubectl` submits the resource to [Tenon](tenon/README.md), which stores it in
+   the customer's tenant. Controllers use the [Rust client](client/README.md)
+   to watch changes and commit conditional updates.
+2. [Mortise](mortise/README.md) runs the Lua [scheduler](blip/controllers/scheduler.lua).
+   It records a placement in the customer tenant, then creates an attempt and a VM
+   claim together in the host tenant. These records let it resume across cells.
+3. The [pool controller](blip/controllers/vm-pools.lua) binds a parked VM to the
+   claim, adding the root disk last. The [Blip host](blip/README.md) configures
+   storage and networking and reports the running VM.
+4. Deleting the Sandbox starts [shutdown and release](blip/SCHEDULING.md#sandbox-lifecycle-and-recovery).
+   Disks with `save` names become Snapshots that another Sandbox can clone.
+
 ## Development
 
 On Linux, install Rust (1.89 or newer, with rustfmt and Clippy), a C/C++
