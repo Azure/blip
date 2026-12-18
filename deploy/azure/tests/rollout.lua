@@ -438,6 +438,7 @@ workers.spec.replicas = 48
 prior = prepare("default")
 run("default")
 assert(not prior.commit() and #list("actions", "actions") == 16)
+assert(workers.status.readyReplicas == 48 and workers.status.updatedReplicas == 48)
 run("default")
 assert(workers.status.readyReplicas == 48 and #list("actions", "actions") == 16)
 
@@ -461,7 +462,7 @@ local storage = db.pools.tenon
 storage.spec.size = "larger"
 run("default")
 local canary = "tenon-4"
-assert(db.instances[canary].spec.canary and db.instances[canary].spec.zone == "2")
+assert(db.instances[canary].spec.canary and db.instances[canary].spec.zone == "2" and storage.status.replicas == 997)
 run(canary)
 run(canary)
 complete(db.actions[canary])

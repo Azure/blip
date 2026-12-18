@@ -167,6 +167,7 @@ local function allocate(ctx, p, surplus)
     canary = p.old > 0 and p.updated == 0}})
   if restore then patch("pools", key(p.obj), {status = {restore = null}}) end
   ctx.used[name] = true
+  p.replicas = p.replicas + 1
   p.distribution[zone] = (p.distribution[zone] or 0) + 1
   return true
 end
@@ -232,43 +233,48 @@ local function withdraw(ctx, p)
   chosen.retiring = true
   local z = chosen.instance.spec.zone
   if chosen.current then p.distribution[z] = p.distribution[z] - 1 end
+  if chosen.current and chosen.available then p.updated = p.updated - 1 end
   p.available = p.available - (chosen.available and 1 or 0)
   return true
 end
 
-local function reconcile_pool(ctx, p)
+local function schedule(ctx, p)
   local desired, role = p.spec.replicas, p.spec.role
   local surge = p.spec.maxSurge or 1
-  local n = #p.entries
-  local status = p.obj.status or {}
-  local done = not status.restore and p.updated == desired and n == desired
-  local phase = done and "Ready" or "Reconciling"
-  if status.phase ~= phase or status.replicas ~= n or status.readyReplicas ~= p.available
-      or status.updatedReplicas ~= p.updated then
-    patch("pools", key(p.obj), {status = {phase = phase, replicas = n,
-      readyReplicas = p.available, updatedReplicas = p.updated}})
-  end
-  if done then return true end
   if ctx.plane.paused or ctx.busy >= ctx.limit or role ~= "mortise" and p.retiring > 0 then return end
-  if status.restore then
+  if (p.obj.status or {}).restore then
     allocate(ctx, p, false)
     return
   end
   -- Replace a canary first. During an initial install fill deficits in parallel.
   local ceiling = math.min(desired + surge, desired + p.old)
   if p.old > 0 and p.updated == 0 then ceiling = math.min(ceiling, p.old + 1) end
-  while n < ceiling and ctx.busy < ctx.limit do
-    if not allocate(ctx, p, n >= desired) then break end
-    n = n + 1
+  while p.replicas < ceiling and ctx.busy < ctx.limit do
+    if not allocate(ctx, p, p.replicas >= desired) then break end
   end
   -- Finish membership changes one at a time. No new enrollment while checking
   -- exact Tenon membership. The temporary workers are serving until Mortise is up.
-  if role == "tenon" and (p.busy > 0 or n ~= #p.entries or not ctx.workers) then return end
+  if role == "tenon" and (p.busy > 0 or p.replicas ~= #p.entries or not ctx.workers) then return end
   if role == "blip" and (not ctx.workers or p.busy > 0) then return end
-  while ctx.busy < ctx.limit and n - p.retiring > desired and withdraw(ctx, p) do
+  while ctx.busy < ctx.limit and p.replicas - p.retiring > desired and withdraw(ctx, p) do
     p.retiring = p.retiring + 1
     if role ~= "mortise" then break end
   end
+end
+
+local function reconcile_pool(ctx, p)
+  local status, desired = p.obj.status or {}, p.spec.replicas
+  p.replicas = #p.entries
+  local done = not status.restore and p.updated == desired and p.replicas == desired
+  if not done then schedule(ctx, p) end
+  -- Publish the post-reservation inventory in the very same commit.
+  local phase = done and "Ready" or "Reconciling"
+  if status.phase ~= phase or status.replicas ~= p.replicas or status.readyReplicas ~= p.available
+      or status.updatedReplicas ~= p.updated then
+    patch("pools", key(p.obj), {status = {phase = phase, replicas = p.replicas,
+      readyReplicas = p.available, updatedReplicas = p.updated}})
+  end
+  return done
 end
 
 local function count(ctx, p, i, vm, lease)
