@@ -88,6 +88,7 @@ pub struct Guest {
     pub claim: String,
     pub path: std::path::PathBuf,
     pub workspace: bool,
+    pub init: bool,
     pub iface: Arc<crate::iface::Iface>,
 }
 
@@ -122,14 +123,14 @@ impl Relay {
             guest,
         };
         let mut retry = Duration::from_millis(25);
-        while live() && !host::displaced() {
+        while live.active() {
             let start = Instant::now();
             let Err(e) = agent.run(&mut status).await else {
                 break;
             };
             eprintln!("agent {vm}: {e}");
             if let Some(failure) = e.downcast_ref::<acp::Failure>() {
-                while live() && !host::displaced() {
+                while live.active() {
                     if agent
                         .call(json!({"op":"fail","reason":failure.reason()}))
                         .await
@@ -165,7 +166,7 @@ impl Agent<'_> {
 
     async fn exchange(&self, mut input: Value) -> Result<Value> {
         let (vm, uid, live) = (self.vm, self.uid, self.live);
-        if !live() || host::displaced() {
+        if !live.active() {
             return Err("inactive".into());
         }
         input["runner"] = json!(uid);
@@ -190,8 +191,7 @@ impl Agent<'_> {
                 .get("compute.tenon.io/claim-uid")
                 .map(String::as_str)
                 != c["metadata"]["uid"].as_str()
-            || !live()
-            || host::displaced()
+            || !live.active()
         {
             return Err("stale VM".into());
         }
@@ -204,7 +204,7 @@ impl Agent<'_> {
             .collect()
             .await?
             .to_bytes();
-        if !live() || host::displaced() || self.relay.local.session() != session {
+        if !live.active() || self.relay.local.session() != session {
             return Err("displaced".into());
         }
         let out = if status.is_success() {

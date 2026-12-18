@@ -9,6 +9,76 @@ fn streams() -> [Stream; 2] {
 }
 
 #[tokio::test]
+async fn every_connection_requires_this_boots_init_success() {
+    use crate::guest::Status;
+    let dir = tempfile::tempdir().unwrap();
+    let mut guest = Guest {
+        claim: "claim".into(),
+        path: dir.path().join("vsock.sock"),
+        workspace: false,
+        init: true,
+        iface: Arc::default(),
+    };
+    let live = Live::new(|| true);
+    let (tx, mut rx) = watch::channel(Status::default());
+    let boot = |exit| Status {
+        userspace: true,
+        exit,
+    };
+    let pending = std::os::unix::net::UnixListener::bind(&guest.path).unwrap();
+    pending.set_nonblocking(true).unwrap();
+    let listener = tokio::net::UnixListener::from_std(pending.try_clone().unwrap()).unwrap();
+    let probe = async || {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut line = String::new();
+        BufReader::new(&mut conn)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        assert_eq!(line, "CONNECT 29798\n");
+        conn
+    };
+
+    timeout(Duration::from_secs(3), async {
+        // Same VMM, same watch, multiple ACP sessions and boots.
+        for reboot_during_probe in [false, true] {
+            let mut wait = std::pin::pin!(Stream::wait_for_listener(&guest, &live, &mut rx));
+            for denied in [Status::default(), boot(None), boot(Some(1))] {
+                tx.send_replace(denied);
+                assert!(futures_util::poll!(&mut wait).is_pending());
+                assert_eq!(
+                    pending.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+            }
+            tx.send_replace(boot(Some(0)));
+            let serve = async {
+                if reboot_during_probe {
+                    let mut stale = probe().await;
+                    tx.send_replace(Status::default());
+                    stale.write_all(b"OK 1\n").await.unwrap();
+                    assert_eq!(stale.read(&mut [0]).await.unwrap(), 0);
+                    tx.send_replace(boot(Some(0)));
+                }
+                probe().await.write_all(b"OK 2\n").await.unwrap();
+            };
+            let (connected, ()) = tokio::join!(wait, serve);
+            assert!(connected.is_some());
+        }
+        // Guests without init need not run a bootstrap helper at all.
+        guest.init = false;
+        tx.send_replace(Status::default());
+        let (connected, ()) =
+            tokio::join!(Stream::wait_for_listener(&guest, &live, &mut rx), async {
+                probe().await.write_all(b"OK 3\n").await.unwrap()
+            });
+        assert!(connected.is_some());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn reconnect_negotiates_session_and_http_independently() {
     let http = json!({"mcpCapabilities":{"http":true}});
     for (egress, caps, method, mcp) in [

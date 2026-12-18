@@ -93,6 +93,7 @@ async fn lifecycle(proxy: &Proxy, seed: u64) {
                     path: dir.join("vsock.sock"),
                     claim: format!("claim-{uid}"),
                     workspace: false,
+                    init: true,
                     iface: Arc::default(),
                 })
             } else {
@@ -107,7 +108,7 @@ async fn lifecycle(proxy: &Proxy, seed: u64) {
                     _ => workload(),
                 };
                 proxy
-                    .serve(uid, dir, name, Arc::new(|| true), service, || {
+                    .serve(uid, dir, name, Live::new(|| true), service, || {
                         panic!("unexpected setup on {step:?}")
                     })
                     .unwrap();
@@ -127,7 +128,7 @@ async fn lifecycle(proxy: &Proxy, seed: u64) {
                         uid,
                         dir,
                         name,
-                        Arc::new(move || live.load(Ordering::Relaxed)),
+                        Live::new(move || live.load(Ordering::Relaxed)),
                         workload(),
                         || Bootstrap {
                             command: Some(command.clone()),
@@ -245,7 +246,7 @@ with socket.socket(socket.AF_UNIX) as conn:
                     "vm",
                     dir.path(),
                     "ns/virtualmachines/one".into(),
-                    Arc::new(|| true),
+                    Live::new(|| true),
                     Service::Workload,
                     || boot,
                 )
@@ -297,7 +298,7 @@ async fn relay_is_raw_bounded_and_drops_idle_streams_with_the_binding() {
                 "vm",
                 dir.path(),
                 "default/virtualmachines/one".into(),
-                Arc::new(move || flag.load(Ordering::Relaxed)),
+                Live::new(move || flag.load(Ordering::Relaxed)),
                 service,
                 || panic!("parked and isolated guests cannot run setup"),
             )

@@ -19,7 +19,19 @@ const TOKEN: &str = "vsock.sock_29797";
 const TENON: &str = "vsock.sock_29798";
 const CONNECTIONS: usize = 8;
 
-pub type Live = Arc<dyn Fn() -> bool + Send + Sync>;
+/// All services are fenced by both the guest binding and host ownership.
+#[derive(Clone)]
+pub struct Live(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl Live {
+    pub fn new(bound: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(bound))
+    }
+
+    pub fn active(&self) -> bool {
+        !crate::host::displaced() && (self.0)()
+    }
+}
 
 pub enum Service {
     /// A pool VM awaiting handoff gets only the workload token socket.
@@ -83,7 +95,7 @@ impl Proxy {
             && s.dir == dir
             && s.isolated == isolated
             && s.guest.is_some() == needs_setup
-            && (s.live)()
+            && s.live.active()
             && !s.task.is_finished()
             && dir.join(TOKEN).exists()
             && (!isolated || dir.join(TENON).exists())
@@ -101,15 +113,12 @@ impl Proxy {
         };
         let listener = bind(&dir.join(TOKEN))?;
         let api = isolated.then(|| bind(&dir.join(TENON))).transpose()?;
-        let (tx, mut rx) = watch::channel(Status::default());
+        let (tx, rx) = watch::channel(Status::default());
         let bootstrap = needs_setup
             .then(|| bind(&dir.join(SOCKET)))
             .transpose()?
             .map(|socket| (bootstrap(), socket));
         let guest = needs_setup.then(|| rx.clone());
-        let init = bootstrap
-            .as_ref()
-            .is_some_and(|(boot, _)| boot.command.is_some());
         // Keep the socket owner out of its tasks so dropping it aborts them all.
         let (id, current) = (uid.to_string(), live.clone());
         let (client, relay, servers) = (
@@ -130,10 +139,6 @@ impl Proxy {
                 if let Some(api) = api {
                     forward(api, &servers, &current).await;
                 } else if let (Service::Agent(guest), Some(relay)) = (service, relay) {
-                    // Setup may install the ACP server itself.
-                    if init && rx.wait_for(|s| s.exit == Some(0)).await.is_err() {
-                        return;
-                    }
                     relay.run(&client, guest, &name, &id, &current, rx).await;
                 } else {
                     std::future::pending().await
@@ -203,8 +208,7 @@ impl Proxy {
             .read_line(&mut line)
             .await?;
         let req: Value = serde_json::from_str(&line)?;
-        let live = || !crate::host::displaced() && live();
-        let reply = if !live() || !line.ends_with('\n') {
+        let reply = if !live.active() || !line.ends_with('\n') {
             json!({"error":"workload is not running"})
         } else if let Some(body) = token_request(uid, &req, isolated) {
             match client
@@ -216,7 +220,7 @@ impl Proxy {
                 )
                 .await
             {
-                Ok(v) if live() => v,
+                Ok(v) if live.active() => v,
                 _ => json!({"error":"token request denied or unavailable"}),
             }
         } else {
@@ -237,7 +241,7 @@ fn token_request(uid: &str, req: &Value, isolated: bool) -> Option<Value> {
 // preamble or host credentials. Dropping this future closes even idle streams.
 async fn forward(listener: UnixListener, servers: &[String], live: &Live) {
     let mut streams = FuturesUnordered::new();
-    while !crate::host::displaced() && live() {
+    while live.active() {
         tokio::select! {
             _ = sleep(Duration::from_millis(250)) => (),
             _ = streams.next(), if !streams.is_empty() => (),
@@ -293,7 +297,6 @@ impl Bootstrap {
         live: &Live,
         status: &watch::Sender<Status>,
     ) -> io::Result<()> {
-        let active = || !crate::host::displaced() && live();
         let publish = |exit| {
             status.send_replace(Status {
                 userspace: true,
@@ -303,7 +306,7 @@ impl Bootstrap {
         };
         let mut hello = [0; 7];
         timeout(Duration::from_secs(5), conn.read_exact(&mut hello)).await??;
-        if &hello != b"BLIP/1\n" || !active() {
+        if &hello != b"BLIP/1\n" || !live.active() {
             return Ok(());
         }
         publish(None);
@@ -317,7 +320,7 @@ impl Bootstrap {
                 .read_line(&mut line)
                 .await?;
             let code = line.strip_suffix('\n').and_then(|s| s.parse::<u8>().ok());
-            if code.is_none() || !active() {
+            if code.is_none() || !live.active() {
                 return Ok(());
             }
             publish(code);

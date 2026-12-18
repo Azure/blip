@@ -30,14 +30,21 @@ impl Stream {
         // Serving begins before disk hotplug. Probe even without a bootstrap
         // helper, but give the socket a fresh fast window on root handoff.
         let mut start = Instant::now();
-        status.borrow_and_update();
-        while live() && !host::displaced() {
-            if let Ok(Ok(stream)) = timeout(Duration::from_secs(1), Self::connect(guest)).await {
-                return Some(stream);
+        while live.active() {
+            // Init can install the listener. A reboot in the same VMM revokes
+            // its success, even during a probe or between ACP connections.
+            let boot = *status.borrow_and_update();
+            let eligible = !guest.init || (boot.userspace && boot.exit == Some(0));
+            if eligible
+                && let Ok(Ok(stream)) = timeout(Duration::from_secs(1), Self::connect(guest)).await
+                && (!guest.init || matches!(status.has_changed(), Ok(false)))
+            {
+                return live.active().then_some(stream);
             }
             // Spread the probe budget across slow boots instead of jumping
             // from 25 ms straight to the non-agent interval after five seconds.
             let ms = match start.elapsed().as_secs() {
+                _ if !eligible => 2000,
                 0 => 25,
                 1..=4 => 100,
                 5..=19 => 200,
@@ -45,8 +52,9 @@ impl Stream {
             };
             tokio::select! {
                 _ = sleep(Duration::from_millis(ms)) => (),
-                Ok(()) = status.changed() => {
-                    if status.borrow_and_update().userspace {
+                changed = status.changed() => {
+                    changed.ok()?;
+                    if status.borrow().userspace {
                         start = Instant::now();
                     }
                 }
@@ -187,7 +195,7 @@ impl Agent<'_> {
         let mut delay = Duration::from_millis(25);
         loop {
             let result = self.call(json!({"op":"hello"})).await;
-            if result.is_ok() || start.elapsed() >= WAIT || !(self.live)() || host::displaced() {
+            if result.is_ok() || start.elapsed() >= WAIT || !self.live.active() {
                 return result;
             }
             sleep(delay).await;
@@ -203,9 +211,6 @@ impl Agent<'_> {
         else {
             return Ok(());
         };
-        if !(self.live)() || host::displaced() {
-            return Ok(());
-        }
         let deadline = Instant::now() + Duration::from_secs(120);
         let Some((hello, caps)) =
             tokio::time::timeout_at(deadline, stream.initialize(self.hello())).await??

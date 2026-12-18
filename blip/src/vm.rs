@@ -315,6 +315,7 @@ impl Vm {
                 claim: claim.clone(),
                 path: dir.join("vsock.sock"),
                 workspace: self.spec.disks.iter().any(|d| d.serial == "work"),
+                init: self.spec.init.is_some(),
                 iface: i.clone(),
             })));
         }
@@ -430,7 +431,7 @@ impl Vms {
                     })
             }
         });
-        let live = Arc::new(move || {
+        let live = guest::Live::new(move || {
             inf.get(&key)
                 .is_some_and(|v| bound(&v) && pin.as_ref().is_none_or(|valid| valid(&key, &v)))
         });
