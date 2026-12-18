@@ -954,6 +954,38 @@ fn follower_persists_only_new_entries() {
     }
 }
 
+#[test]
+fn short_best_promise_keeps_quorum_until_adoption() {
+    let e = |rev| Entry { rev, data: Some(Bytes::from_static(b"x")) };
+    let mut acc = Acceptor::default();
+    acc.apply(&Persist::Accept { bal: 1, from: 0, ents: vec![e(1), e(2), e(3)] });
+    acc.apply(&Persist::Commit(3));
+    acc.apply(&Persist::Gc(1));
+    let mut g = Group::new(0, vec![0, 1, 2], acc, M, 3);
+    g.void = (3, 5);
+    g.on_config(0, 0, 4);
+    let promise = |lbal, from, log, len, commit| Msg::Promise {
+        bal: 4,
+        lbal,
+        from,
+        log,
+        commit,
+        w: false,
+        len,
+        cut: false,
+    };
+    // A higher ballot with a forged short log cannot cover our commit.
+    assert_eq!(seq(g.handle(0, 1, promise(2, 2, vec![], 2, 2))), None);
+    assert_eq!(g.lead.as_ref().unwrap().promises.len(), 2);
+    assert_eq!(seq(g.handle(0, 2, promise(3, 3, vec![e(4)], 5, 4))), None);
+    let acts = g.handle(0, 2, promise(3, 4, vec![e(5)], 5, 4));
+    assert!(matches!(seq(acts), Some(SeqReq::Epoch { .. })));
+    let l = g.lead.unwrap();
+    assert!(l.promises.is_empty());
+    assert_eq!((l.log.gc, l.log.rev, l.commit), (1, 1, 4));
+    assert_eq!(l.log.v, [e(2), e(3), e(4), Entry { rev: 5, data: None }]);
+}
+
 /// Promise chunks are refused if they carry a rev-0 entry or extend past the promiser's
 /// reported length; a chunk of a different (lbal, len) does not extend the old promise.
 #[test]
@@ -1189,6 +1221,8 @@ fn long_suffix_promise_is_chunked() {
     n.ticks(&[1, 2]);
     let l = n.gs[2].lead.as_ref().unwrap();
     assert_eq!(l.st, St::Reg, "n2 stuck in phase 1");
+    assert_eq!(l.log, n.gs[1].acc.log, "adopted only part of the suffix");
+    assert!(l.promises.is_empty(), "leader retained Phase 1 suffixes");
     let req = l.req;
     n.run(2, |g, t| g.on_epoch(t, 2, req, 1));
     assert!(n.gs[2].is_leader(), "n2 stuck in phase 1");

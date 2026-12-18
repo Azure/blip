@@ -1003,7 +1003,7 @@ impl<M: Machine> Group<M> {
                         sends.push((to, m.clone()));
                     }
                 }
-                if let Some((to, commit)) = pull(l) {
+                if let Some((to, Some(commit))) = best_promise(l) {
                     if (l.pulled.0, l.pulled.1) != (to, commit) {
                         l.pulled = (to, commit, now);
                     }
@@ -1350,11 +1350,11 @@ impl<M: Machine> Group<M> {
                 // Nobody starts waiting during our P1 (only our Accepts install the position): a
                 // Promise of this ballot is never stale and may clear the mark.
                 mark(l, from, w, Some(if w { 0 } else { usize::MAX }));
-                // `best` copies our own log up to `k` <= our commit (checked at insert).
+                let Some((to, more)) = best_promise(l) else { return };
                 // Pull the rest of the best log (Promise is chunked).
                 // Only a chunk that extended a promise pulls: each duplicate or overlapping chunk
                 // re-Preparing (WINDOW chunks each) grows the traffic exponentially.
-                if let Some((to, commit)) = pull(l) {
+                if let Some(commit) = more {
                     // bug(118) guard: only a Promise chunk that grew the pull sends a Prepare.
                     // Likewise only the last chunk owed by a pull from `to` pulls on: pulling per
                     // chunk re-requests WINDOW overlapping chunks each.
@@ -1367,27 +1367,24 @@ impl<M: Machine> Group<M> {
                     return;
                 }
                 if quorum(l, [&self.members, &self.prev], None) {
-                    // Phase 1: adopt the log with the highest (lbal, length). It contains
-                    // every chosen entry, so its first prep_commit slots equal our committed prefix
-                    // A chunked Promise must preserve the committed prefix of that log.
-                    let (_, k, suf, ..) = l
-                        .promises
-                        .values()
-                        // best = highest (lbal, len, pulled end), as in `pull`.
-                        .max_by_key(|p| (p.0, p.4, p.1 + p.2.len()))
-                        .unwrap();
+                    let c = l.promises.values().map(|p| p.3).max().unwrap_or(0);
+                    let (_, k, suf, ..) = l.promises.get_mut(&to).unwrap();
                     let a = &self.acc.log;
-                    let mut best = Log {
-                        gc: a.gc,
-                        rev: a.rev,
-                        v: a.v.iter().take(k.saturating_sub(a.gc)).cloned().collect(),
-                    };
-                    best.v.extend(suf.iter().skip(a.gc.saturating_sub(*k)).cloned());
-                    // Honest promisers' best log holds our committed (chosen) prefix; else forged.
-                    if best.len() < self.acc.commit {
+                    // k <= our commit (checked at insert). Keep every promise until we know
+                    // the pulled log covers our committed prefix; a forged one may fall short.
+                    if a.gc.max(*k + suf.len()) < self.acc.commit {
                         return;
                     }
-                    let c = l.promises.values().map(|p| p.3).max().unwrap_or(0);
+                    // Adopt the suffix in place, skipping slots since GC'd and prepending
+                    // only the committed slots omitted by the promiser.
+                    let mut v = VecDeque::from(std::mem::take(suf));
+                    v.drain(..a.gc.saturating_sub(*k).min(v.len()));
+                    let prefix = a.v.iter().take(k.saturating_sub(a.gc));
+                    v.reserve(prefix.len());
+                    for e in prefix.rev() {
+                        v.push_front(e.clone());
+                    }
+                    let mut best = Log { gc: a.gc, rev: a.rev, v };
                     l.commit = c.min(best.len()).max(self.acc.commit);
                     // bug(220) guard: voided revisions commit empty (watch fences passed them).
                     let (a, b) = self.void;
@@ -1398,6 +1395,7 @@ impl<M: Machine> Group<M> {
                     }
                     l.last_rev = best.last_rev();
                     (l.base, l.log, l.st) = (best.len(), best, St::Reg);
+                    l.promises.clear();
                     l.req += 1;
                     let req = l.req;
                     self.emit(Out::Seq(SeqReq::Epoch { bal, req }));
@@ -1753,12 +1751,12 @@ fn quorum<M: Machine>(l: &Leader<M>, cfgs: [&[NodeId]; 2], x: Option<NodeId>) ->
     })
 }
 
-/// The promiser with the highest (lbal, len) and where its log is pulled up to, if not complete.
-fn pull<M: Machine>(l: &Leader<M>) -> Option<(NodeId, usize)> {
+/// Highest (lbal, len, pulled end), and where to pull next if incomplete.
+fn best_promise<M: Machine>(l: &Leader<M>) -> Option<(NodeId, Option<usize>)> {
     let (&m, p) = l.promises.iter().max_by_key(|(_, p)| (p.0, p.4, p.1 + p.2.len()))?;
     let end = p.1 + p.2.len();
     // bug(18) guard: a partially pulled Promise is not complete.
-    (end < p.4 && !bug(18)).then_some((m, end))
+    Some((m, (end < p.4 && !bug(18)).then_some(end)))
 }
 
 /// Accepts for `l.log[from..]`, at most `max` messages of <= MAX_MSG entry bytes (>= 1 entry).
