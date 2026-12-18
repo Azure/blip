@@ -14,22 +14,24 @@ spec:
   - {name: streams, apiVersion: tenon.io/v1, resource: tenonstreams, passive: true}
   script: |
     do -- controllers/lib/policy.lua
+    -- Hard serving limits apply to both new decisions and decline rollbacks.
+    function capacity_limit(s, plane)
+      if s.role == "tenon" then
+        return 996 -- reserve a free storage ordinal in every rack
+      elseif s.role == "mortise" then
+        return 64 -- one global shard per worker at saturation
+      end
+      return (plane.blipCapacity or 0) - (s.maxSurge or 1)
+    end
+
     -- Recheck the envelope in the same transaction as the desired-count write.
     function capacity_policy(pool, plane)
       local s, p = pool.spec, pool.spec.autoscaling
-      local lo, hi = 0, 1000
+      local hi = capacity_limit(s, plane)
       local zones = s.zones or {"1", "2", "3"}
-      if s.role == "tenon" then
-        lo, hi = 3, 996 -- reserve a free storage ordinal in every rack
-      elseif s.role == "blip" then
-        hi = (plane.blipCapacity or 0) - (s.maxSurge or 1)
-        lo = 3
-      else
-        lo, hi = 3, 64 -- one global shard per worker at saturation
-      end
       local stamp = table.concat({s.replicas, s.size, s.osDisk or "", table.concat(zones), p.minReplicas,
         p.maxReplicas, p.targetUtilization or 0.70, tostring(p.observeOnly or false), hi}, ":")
-      if p.minReplicas < lo or p.minReplicas > p.maxReplicas then return stamp, "InvalidBounds" end
+      if p.minReplicas < 3 or p.minReplicas > p.maxReplicas then return stamp, "InvalidBounds" end
       if p.maxReplicas > hi then return stamp, "UnpreparedCapacity" end
       return stamp
     end
@@ -152,17 +154,28 @@ spec:
     end
 
     local function schedulers(o, reports)
-      local byShard, count, claims = {}, nil, {}
+      -- Several scheduler shards can share one Mortise home. Read each claim
+      -- once, including absent ones; its holder must have a live member report.
+      local requests, index = {}, {}
       for _, r in ipairs(reports) do
         for _, g in ipairs(r.state.schedulers or {}) do
-          if g.synced == 1 and g.shard and g.home and fresh(o, g.at) and fresh(o, r.at) then
-            local name = "mortise.shard." .. g.home
-            if not claims[name] then claims[name] = begin(""):get("leases", name) end
-            local claim = claims[name]
-            if claim and not claim.metadata.deletionTimestamp and claim.spec.holder == r.holder then
-              if byShard[g.shard] or count and g.shards ~= count then return end
-              byShard[g.shard], count = g, g.shards
-            end
+          if g.synced == 1 and g.shard and g.home and not index[g.home] then
+            if math.tointeger(g.home) ~= g.home or g.home < 0 or g.home >= 64 then return end
+            requests[#requests+1] = {"leases", "mortise.shard." .. g.home}
+            index[g.home] = #requests
+          end
+        end
+      end
+      if #requests == 0 then return end
+      local claims = {begin(""):reads(table.unpack(requests))}
+      local byShard, count = {}, nil
+      for _, r in ipairs(reports) do
+        for _, g in ipairs(r.state.schedulers or {}) do
+          local claim = claims[index[g.home]]
+          if g.synced == 1 and g.shard and claim and not claim.metadata.deletionTimestamp
+              and (claim.spec or {}).holder == r.holder and fresh(o, g.at) and fresh(o, r.at) then
+            if byShard[g.shard] or count and g.shards ~= count then return end
+            byShard[g.shard], count = g, g.shards
           end
         end
       end
@@ -181,21 +194,55 @@ spec:
     local function idle(uid)
       local tx = begin(uid)
       local pools = tx:list("guests", "gc-virtualmachinepools", "default")
+      if #pools == 0 then return false end
       for _, p in ipairs(pools) do
         local s = p.status or {}
         if p.metadata.deletionTimestamp or not s.healthy or s.claimed ~= 0 or s.backlog ~= 0
-            or not s.heartbeat or now() - s.heartbeat >= 30 then return false end
+            or not s.heartbeat or s.heartbeat > now() + 2 or now() - s.heartbeat >= 30 then return false end
       end
       -- Stripe replicas can evacuate; a source snapshot (including the runtime
       -- image) or a single-copy volume would cause the drain to be declined.
       for _, snapshot in ipairs(tx:list("snapshots", "gc-snapshots", "default")) do
         if not (snapshot.metadata.labels or {})["blip.tenon.io/stripe-uid"] then return false end
       end
-      return #pools > 0
+      return true
+    end
+
+    -- Walk in a stable order across restarts and changes in list order. Resume
+    -- after a miss, but recheck an idle binding first throughout stabilization.
+    -- A failed tenant read consumes the same budget as a busy host.
+    local function nominate(o, prev, candidates, counts, largest)
+      local names, eligible = {}, {}
+      for _, vm in ipairs(candidates) do
+        local b = vm.status.blip
+        if counts[vm.spec.zone] == largest and largest > 1 and (vm.status.retryAfter or 0) <= now()
+            and o.claimedCPUs < o.cpus - b.cpus and o.claimedMemoryMiB < o.memoryMiB - b.memoryMiB
+            and o.storageMiB - o.freeMiB < (o.storageMiB - 1024 * b.sizeGiB) * 0.7 then
+          names[#names+1], eligible[key(vm)] = key(vm), vm
+        end
+      end
+      table.sort(names)
+      local i = #names
+      while i > 0 and prev.idleAfter and names[i] >= prev.idleAfter
+          and eligible[names[i]].metadata.uid ~= prev.tailUID do i = i - 1 end
+      for _ = 1, math.min(8, #names) do
+        if i == 0 then i = #names end
+        local vm = eligible[names[i]]
+        o.idleAfter = names[i]
+        local ok, empty = pcall(idle, vm.status.blip.tenantUID)
+        if ok and empty then
+          o.tailIdle, o.tailUID = true, vm.metadata.uid
+          return true
+        end
+        i = i - 1
+      end
+      return false
     end
 
     local function blip(pool, slots, reports)
       local o, candidates, counts, largest = sample(pool), {}, {}, 0
+      local prev = ((pool.status or {}).autoscaling or {}).observation or {}
+      o.tailIdle, o.idleAfter = false, prev.idleAfter
       o.cpus, o.memoryMiB, o.storageMiB, o.freeMiB = 0, 0, 0, 0
       nodes(pool, slots, o, function(vm, b)
         if not b.tenantUID or not b.hostUID or not b.poolUID or (b.expires or 0) <= now()
@@ -215,35 +262,19 @@ spec:
       o.claimedCPUs, o.claimedMemoryMiB = inv.claimed_cpus, inv.claimed_memory_mib
       o.utilization = math.max(o.claimedCPUs / o.cpus, o.claimedMemoryMiB / o.memoryMiB,
         1 - o.freeMiB / o.storageMiB, (o.claimed + o.waiting) / math.max(1, o.claimed + o.parked))
-      o.tailIdle = false
-      if o.waiting > 0 or o.backlog > 0 or o.replicas <= pool.spec.autoscaling.minReplicas then return o end
-      -- Shrink a surplus ring. An occupied host must not prevent a different,
-      -- idle host in the same ring from draining. Pin the observed binding UID.
-      for n = #candidates, 1, -1 do
-        local vm = candidates[n]
-        local b = vm.status.blip
-        if counts[vm.spec.zone] == largest and largest > 1 and (vm.status.retryAfter or 0) <= now()
-            and o.claimedCPUs < o.cpus - b.cpus and o.claimedMemoryMiB < o.memoryMiB - b.memoryMiB
-            and o.storageMiB - o.freeMiB < (o.storageMiB - 1024 * b.sizeGiB) * 0.7 then
-          local ok, empty = pcall(idle, b.tenantUID)
-          if ok and empty then
-            o.tailIdle, o.tailUID = true, vm.metadata.uid
-            break
-          end
-        end
-      end
-      return o
+      -- Tenant discovery is only needed for a plausible shrink recommendation.
+      return o, function() return nominate(o, prev, candidates, counts, largest) end
     end
 
     function observations(pools, slots)
-      local out = {}
+      local out, findIdle = {}, nil
       if pools.tenon then out.tenon = tenon(pools.tenon, slots) end
       if pools.mortise or pools.blip then
         local reports = members(slots)
         if pools.mortise then out.mortise = mortise(pools.mortise, reports) end
-        if pools.blip then out.blip = blip(pools.blip, slots, reports) end
+        if pools.blip then out.blip, findIdle = blip(pools.blip, slots, reports) end
       end
-      return out
+      return out, findIdle
     end
     end
     do -- controllers/lib/scaling.lua
@@ -301,7 +332,7 @@ spec:
         idle = idle and o.runnable == 0
       else
         if o.waiting > 0 then return math.max(want, n+1), "WaitingForCapacity" end
-        if want < n and not o.tailIdle then return n, "TailBusy" end
+        if want < n and o.backlog > 0 then return n, "TailBusy" end
       end
       if want < n then
         if not idle then return n, "Stable" end
@@ -310,7 +341,7 @@ spec:
       return want, want == n and "Stable" or reason
     end
 
-    function recommend(pool, cp, o, history, recovered)
+    function recommend(pool, cp, o, history, recovered, findIdle)
       local spec, prev = pool.spec, (pool.status or {}).autoscaling or {}
       local p, role, r = spec.autoscaling, spec.role, spec.replicas
       local tuning = settings[role]
@@ -319,7 +350,7 @@ spec:
       local rec = {policy = stamp, replicas = r, ready = false, tracking = false, reason = invalid or "Incomplete", since = o.at}
       o.target, o.provisioningP90Seconds = target, horizon(history.durations)
       o.demand, o.mean, o.trend, o.integral, o.forecast, o.runway = 0, 0, 0, 0, 0, -1
-      if invalid or o.coverage ~= 1 or o.ready < r then return rec end
+      if invalid or o.coverage ~= 1 or o.ready ~= r then return rec end
       local old, last = prev.recommendation or {}, prev.observation
       if old.policy ~= stamp then last = nil end
       if last and (last.coverage ~= 1 or last.ready ~= r or o.at - last.at > 35 or o.at <= last.at
@@ -341,10 +372,15 @@ spec:
       elseif desired == r and need < n then reason = "AtMinimum" end
       rec.reason, rec.replicas = reason, math.min(r + tuning.step, math.max(r - 1, desired))
       if desired == r then return rec end
-      if not active or desired < r and (pool.status.phase ~= "Ready" or cp.status.phase ~= "Ready") then
+      if not active or desired < r and (pool.status.phase ~= "Ready" or cp.status.phase ~= "Ready"
+          or (prev.lastDecision or {}).result == "Pending") then
         rec.reason = "RolloutBusy"; return rec
       end
       if desired < r and not history.continuous then rec.reason = "HistoryGap"; return rec end
+      if desired < r and role == "blip" and not findIdle() then
+        rec.replicas, rec.reason = r, r > p.maxReplicas and "AboveMaximum" or "TailBusy"
+        return rec
+      end
       local growing = desired > r
       if last and last == prev.observation and old.tracking and (old.replicas - r) * (desired - r) > 0 then
         rec.since = old.since
@@ -411,14 +447,16 @@ spec:
       return h, recovered
     end
 
-    local function publish(tx, pool, cp, o, batches)
+    local function publish(pool, cp, o, batches, findIdle)
       local prev = (pool.status or {}).autoscaling or {}
       local ok, h, recovered = pcall(replay, pool, prev.history or {})
       if not ok or not h then
         h = {uid = "", cursor = 0, continuous = false, durations = array({})}
         recovered = nil
       end
-      local rec = recommend(pool, cp, o, h, recovered)
+      local rec = recommend(pool, cp, o, h, recovered, findIdle)
+      -- Merge patches must explicitly retire the previous sample's nomination.
+      if not o.tailUID and (prev.observation or {}).tailUID then o.tailUID = null end
       local state = {observation = o, recommendation = rec, history = h}
       if h.uid ~= "" then
         local batch = batches[h.uid] or array({})
@@ -444,41 +482,75 @@ spec:
                previousReplicas = d.previousReplicas, desiredReplicas = d.desiredReplicas})
         end
       end
+      return state
+    end
+
+    local function update(tx, pool, cp, state)
+      local s, policy = pool.status or {}, pool.spec.autoscaling
+      local d = (s.autoscaling or {}).lastDecision
       local change = {status = {autoscaling = state}}
-      local d = prev.lastDecision
-      if pool.status and pool.status.declinedUID then change.status.declinedUID = null end
-      if d and d.result == "Pending" then
-        if d.candidateUID and d.candidateUID == pool.status.declinedUID and pool.spec.replicas == d.desiredReplicas then
-          change.spec = {replicas = d.previousReplicas}
-          state.lastDecision = {result = "Declined", finished = o.at}
-        elseif pool.spec.replicas ~= d.desiredReplicas or (pool.status.phase == "Ready" and o.ready == d.desiredReplicas) then
-          state.lastDecision = {result = pool.spec.replicas == d.desiredReplicas and "Ready" or "Superseded", finished = o.at}
+      if not policy then
+        -- Manual control retains the desired count and discards the old window,
+        -- including any nomination that would otherwise constrain withdrawal.
+        if not s.autoscaling and not s.declinedUID then return end
+        change.status.autoscaling = null
+      elseif d and d.result == "Pending" then
+        local result
+        if policy.observeOnly or pool.spec.replicas ~= d.desiredReplicas then
+          result = "Superseded"
+        elseif not state then
+          return
+        elseif d.candidateUID and d.candidateUID == s.declinedUID then
+          -- A surge change may have reserved the allocation since nomination.
+          if d.previousReplicas == d.desiredReplicas + 1 and d.previousReplicas <= capacity_limit(pool.spec, cp.spec) then
+            change.spec = {replicas = d.previousReplicas}
+            result = "Declined"
+          else
+            result = "Superseded"
+          end
+        elseif s.phase == "Ready" and state.observation.ready == d.desiredReplicas then
+          result = "Ready"
         end
-      elseif rec.ready and not pool.spec.autoscaling.observeOnly then
+        if result then
+          local autoscaling = state or {}
+          autoscaling.lastDecision = {result = result, finished = state and state.observation.at or now(), candidateUID = null}
+          change.status.autoscaling = autoscaling
+        end
+      elseif state and state.recommendation.ready and not policy.observeOnly then
+        local rec, o = state.recommendation, state.observation
         change.spec = {replicas = rec.replicas}
         state.lastDecision = {started = o.at, previousReplicas = pool.spec.replicas,
           desiredReplicas = rec.replicas, reason = rec.reason, result = "Pending", finished = null,
           candidateUID = rec.replicas < pool.spec.replicas and o.tailUID or null}
       end
+      if s.declinedUID then change.status.declinedUID = null end
+      if not next(change.status) then return end
       tx:expect("pools", key(pool), pool.metadata.resourceVersion)
       tx:patch("pools", key(pool), change)
     end
 
     function reconcile(k)
       local tx, pools, batches = begin(""), {}, {}
-      for _, pool in ipairs(tx:list("pools", "pools")) do
+      local all = tx:list("pools", "pools")
+      for _, pool in ipairs(all) do
         if pool.spec.autoscaling and not pool.metadata.deletionTimestamp then pools[pool.spec.role] = pool end
       end
       local cp = next(pools) and tx:get("planes", "default")
+      local samples, findIdle = {}
       if cp and cp.status and not cp.metadata.deletionTimestamp then
-        local samples = observations(pools, tx:list("slots", "slots"))
-        for role, pool in pairs(pools) do publish(tx, pool, cp, samples[role], batches) end
-        local ok, code = tx:commit()
-        if not ok and code == 409 then return queue(k, 1) end
-        assert(ok, code)
-        -- The object transaction owns the estimates and cursor. One best-effort
-        -- append after commit; a lost reply never repeats a scale operation.
-        for uid, rows in pairs(batches) do pcall(append, "", "streams", STREAM, {uid = uid, records = rows}) end
+        samples, findIdle = observations(pools, tx:list("slots", "slots"))
       end
+      for _, pool in ipairs(all) do
+        if not pool.metadata.deletionTimestamp then
+          local o = samples[pool.spec.role]
+          update(tx, pool, cp, o and publish(pool, cp, o, batches, findIdle))
+        end
+      end
+      local ok, code = tx:commit()
+      if not ok and code == 409 then return queue(k, 1) end
+      assert(ok, code)
+      -- The object transaction owns the estimates and cursor. One best-effort
+      -- append after commit; a lost reply never repeats a scale operation.
+      for uid, rows in pairs(batches) do pcall(append, "", "streams", STREAM, {uid = uid, records = rows}) end
       queue(k, 15)
     end

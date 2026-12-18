@@ -52,7 +52,7 @@ local function pressure(role, o, last, n, want, target)
     idle = idle and o.runnable == 0
   else
     if o.waiting > 0 then return math.max(want, n+1), "WaitingForCapacity" end
-    if want < n and not o.tailIdle then return n, "TailBusy" end
+    if want < n and o.backlog > 0 then return n, "TailBusy" end
   end
   if want < n then
     if not idle then return n, "Stable" end
@@ -61,7 +61,7 @@ local function pressure(role, o, last, n, want, target)
   return want, want == n and "Stable" or reason
 end
 
-function recommend(pool, cp, o, history, recovered)
+function recommend(pool, cp, o, history, recovered, findIdle)
   local spec, prev = pool.spec, (pool.status or {}).autoscaling or {}
   local p, role, r = spec.autoscaling, spec.role, spec.replicas
   local tuning = settings[role]
@@ -70,7 +70,7 @@ function recommend(pool, cp, o, history, recovered)
   local rec = {policy = stamp, replicas = r, ready = false, tracking = false, reason = invalid or "Incomplete", since = o.at}
   o.target, o.provisioningP90Seconds = target, horizon(history.durations)
   o.demand, o.mean, o.trend, o.integral, o.forecast, o.runway = 0, 0, 0, 0, 0, -1
-  if invalid or o.coverage ~= 1 or o.ready < r then return rec end
+  if invalid or o.coverage ~= 1 or o.ready ~= r then return rec end
   local old, last = prev.recommendation or {}, prev.observation
   if old.policy ~= stamp then last = nil end
   if last and (last.coverage ~= 1 or last.ready ~= r or o.at - last.at > 35 or o.at <= last.at
@@ -92,10 +92,15 @@ function recommend(pool, cp, o, history, recovered)
   elseif desired == r and need < n then reason = "AtMinimum" end
   rec.reason, rec.replicas = reason, math.min(r + tuning.step, math.max(r - 1, desired))
   if desired == r then return rec end
-  if not active or desired < r and (pool.status.phase ~= "Ready" or cp.status.phase ~= "Ready") then
+  if not active or desired < r and (pool.status.phase ~= "Ready" or cp.status.phase ~= "Ready"
+      or (prev.lastDecision or {}).result == "Pending") then
     rec.reason = "RolloutBusy"; return rec
   end
   if desired < r and not history.continuous then rec.reason = "HistoryGap"; return rec end
+  if desired < r and role == "blip" and not findIdle() then
+    rec.replicas, rec.reason = r, r > p.maxReplicas and "AboveMaximum" or "TailBusy"
+    return rec
+  end
   local growing = desired > r
   if last and last == prev.observation and old.tracking and (old.replicas - r) * (desired - r) > 0 then
     rec.since = old.since

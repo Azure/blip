@@ -115,17 +115,28 @@ local function mortise(pool, reports)
 end
 
 local function schedulers(o, reports)
-  local byShard, count, claims = {}, nil, {}
+  -- Several scheduler shards can share one Mortise home. Read each claim
+  -- once, including absent ones; its holder must have a live member report.
+  local requests, index = {}, {}
   for _, r in ipairs(reports) do
     for _, g in ipairs(r.state.schedulers or {}) do
-      if g.synced == 1 and g.shard and g.home and fresh(o, g.at) and fresh(o, r.at) then
-        local name = "mortise.shard." .. g.home
-        if not claims[name] then claims[name] = begin(""):get("leases", name) end
-        local claim = claims[name]
-        if claim and not claim.metadata.deletionTimestamp and claim.spec.holder == r.holder then
-          if byShard[g.shard] or count and g.shards ~= count then return end
-          byShard[g.shard], count = g, g.shards
-        end
+      if g.synced == 1 and g.shard and g.home and not index[g.home] then
+        if math.tointeger(g.home) ~= g.home or g.home < 0 or g.home >= 64 then return end
+        requests[#requests+1] = {"leases", "mortise.shard." .. g.home}
+        index[g.home] = #requests
+      end
+    end
+  end
+  if #requests == 0 then return end
+  local claims = {begin(""):reads(table.unpack(requests))}
+  local byShard, count = {}, nil
+  for _, r in ipairs(reports) do
+    for _, g in ipairs(r.state.schedulers or {}) do
+      local claim = claims[index[g.home]]
+      if g.synced == 1 and g.shard and claim and not claim.metadata.deletionTimestamp
+          and (claim.spec or {}).holder == r.holder and fresh(o, g.at) and fresh(o, r.at) then
+        if byShard[g.shard] or count and g.shards ~= count then return end
+        byShard[g.shard], count = g, g.shards
       end
     end
   end
@@ -144,21 +155,55 @@ end
 local function idle(uid)
   local tx = begin(uid)
   local pools = tx:list("guests", "gc-virtualmachinepools", "default")
+  if #pools == 0 then return false end
   for _, p in ipairs(pools) do
     local s = p.status or {}
     if p.metadata.deletionTimestamp or not s.healthy or s.claimed ~= 0 or s.backlog ~= 0
-        or not s.heartbeat or now() - s.heartbeat >= 30 then return false end
+        or not s.heartbeat or s.heartbeat > now() + 2 or now() - s.heartbeat >= 30 then return false end
   end
   -- Stripe replicas can evacuate; a source snapshot (including the runtime
   -- image) or a single-copy volume would cause the drain to be declined.
   for _, snapshot in ipairs(tx:list("snapshots", "gc-snapshots", "default")) do
     if not (snapshot.metadata.labels or {})["blip.tenon.io/stripe-uid"] then return false end
   end
-  return #pools > 0
+  return true
+end
+
+-- Walk in a stable order across restarts and changes in list order. Resume
+-- after a miss, but recheck an idle binding first throughout stabilization.
+-- A failed tenant read consumes the same budget as a busy host.
+local function nominate(o, prev, candidates, counts, largest)
+  local names, eligible = {}, {}
+  for _, vm in ipairs(candidates) do
+    local b = vm.status.blip
+    if counts[vm.spec.zone] == largest and largest > 1 and (vm.status.retryAfter or 0) <= now()
+        and o.claimedCPUs < o.cpus - b.cpus and o.claimedMemoryMiB < o.memoryMiB - b.memoryMiB
+        and o.storageMiB - o.freeMiB < (o.storageMiB - 1024 * b.sizeGiB) * 0.7 then
+      names[#names+1], eligible[key(vm)] = key(vm), vm
+    end
+  end
+  table.sort(names)
+  local i = #names
+  while i > 0 and prev.idleAfter and names[i] >= prev.idleAfter
+      and eligible[names[i]].metadata.uid ~= prev.tailUID do i = i - 1 end
+  for _ = 1, math.min(8, #names) do
+    if i == 0 then i = #names end
+    local vm = eligible[names[i]]
+    o.idleAfter = names[i]
+    local ok, empty = pcall(idle, vm.status.blip.tenantUID)
+    if ok and empty then
+      o.tailIdle, o.tailUID = true, vm.metadata.uid
+      return true
+    end
+    i = i - 1
+  end
+  return false
 end
 
 local function blip(pool, slots, reports)
   local o, candidates, counts, largest = sample(pool), {}, {}, 0
+  local prev = ((pool.status or {}).autoscaling or {}).observation or {}
+  o.tailIdle, o.idleAfter = false, prev.idleAfter
   o.cpus, o.memoryMiB, o.storageMiB, o.freeMiB = 0, 0, 0, 0
   nodes(pool, slots, o, function(vm, b)
     if not b.tenantUID or not b.hostUID or not b.poolUID or (b.expires or 0) <= now()
@@ -178,33 +223,17 @@ local function blip(pool, slots, reports)
   o.claimedCPUs, o.claimedMemoryMiB = inv.claimed_cpus, inv.claimed_memory_mib
   o.utilization = math.max(o.claimedCPUs / o.cpus, o.claimedMemoryMiB / o.memoryMiB,
     1 - o.freeMiB / o.storageMiB, (o.claimed + o.waiting) / math.max(1, o.claimed + o.parked))
-  o.tailIdle = false
-  if o.waiting > 0 or o.backlog > 0 or o.replicas <= pool.spec.autoscaling.minReplicas then return o end
-  -- Shrink a surplus ring. An occupied host must not prevent a different,
-  -- idle host in the same ring from draining. Pin the observed binding UID.
-  for n = #candidates, 1, -1 do
-    local vm = candidates[n]
-    local b = vm.status.blip
-    if counts[vm.spec.zone] == largest and largest > 1 and (vm.status.retryAfter or 0) <= now()
-        and o.claimedCPUs < o.cpus - b.cpus and o.claimedMemoryMiB < o.memoryMiB - b.memoryMiB
-        and o.storageMiB - o.freeMiB < (o.storageMiB - 1024 * b.sizeGiB) * 0.7 then
-      local ok, empty = pcall(idle, b.tenantUID)
-      if ok and empty then
-        o.tailIdle, o.tailUID = true, vm.metadata.uid
-        break
-      end
-    end
-  end
-  return o
+  -- Tenant discovery is only needed for a plausible shrink recommendation.
+  return o, function() return nominate(o, prev, candidates, counts, largest) end
 end
 
 function observations(pools, slots)
-  local out = {}
+  local out, findIdle = {}, nil
   if pools.tenon then out.tenon = tenon(pools.tenon, slots) end
   if pools.mortise or pools.blip then
     local reports = members(slots)
     if pools.mortise then out.mortise = mortise(pools.mortise, reports) end
-    if pools.blip then out.blip = blip(pools.blip, slots, reports) end
+    if pools.blip then out.blip, findIdle = blip(pools.blip, slots, reports) end
   end
-  return out
+  return out, findIdle
 end
